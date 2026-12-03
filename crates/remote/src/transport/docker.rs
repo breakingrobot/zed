@@ -31,24 +31,13 @@ use rpc::proto::Envelope;
 
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform,
+    RemotePlatform, SshConnectionOptions, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
 };
 
-#[derive(
-    Debug,
-    Default,
-    Clone,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    serde::Serialize,
-    serde::Deserialize,
-)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DockerConnectionOptions {
     pub name: String,
     pub container_id: String,
@@ -56,9 +45,90 @@ pub struct DockerConnectionOptions {
     pub upload_binary_over_docker_exec: bool,
     pub use_podman: bool,
     pub remote_env: BTreeMap<String, String>,
+    /// The machine whose container engine runs the container.
+    /// `None` means the engine is reachable from the machine Zed runs on.
+    pub host: Option<DockerHost>,
+}
+
+/// A remote machine that runs the container engine for a dev container.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum DockerHost {
+    Ssh(SshConnectionOptions),
+    Wsl(WslConnectionOptions),
+}
+
+impl DockerHost {
+    pub fn from_connection_options(options: &RemoteConnectionOptions) -> Option<Self> {
+        match options {
+            RemoteConnectionOptions::Ssh(options) => Some(Self::Ssh(options.clone())),
+            RemoteConnectionOptions::Wsl(options) => Some(Self::Wsl(options.clone())),
+            RemoteConnectionOptions::Docker(_) => None,
+            #[cfg(any(test, feature = "test-support"))]
+            RemoteConnectionOptions::Mock(_) => None,
+        }
+    }
+
+    pub fn connection_options(&self) -> RemoteConnectionOptions {
+        match self {
+            Self::Ssh(options) => RemoteConnectionOptions::Ssh(options.clone()),
+            Self::Wsl(options) => RemoteConnectionOptions::Wsl(options.clone()),
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        self.connection_options().display_name()
+    }
+
+    /// A copy that is safe to write to disk.
+    pub fn without_secrets(&self) -> Self {
+        match self {
+            Self::Ssh(options) => Self::Ssh(SshConnectionOptions {
+                password: None,
+                ..options.clone()
+            }),
+            Self::Wsl(options) => Self::Wsl(options.clone()),
+        }
+    }
+}
+
+/// Builds an invocation of the container engine CLI, routed through `host`
+/// when the engine lives on another machine.
+fn docker_command_template(
+    docker_cli: &str,
+    host: Option<&Arc<dyn RemoteConnection>>,
+    args: Vec<String>,
+    interactive: Interactive,
+) -> Result<CommandTemplate> {
+    match host {
+        Some(host) => host.build_command(
+            Some(docker_cli.to_string()),
+            &args,
+            &HashMap::default(),
+            None,
+            None,
+            interactive,
+        ),
+        None => Ok(CommandTemplate {
+            program: docker_cli.to_string(),
+            args,
+            env: HashMap::default(),
+        }),
+    }
+}
+
+fn new_docker_command(
+    docker_cli: &str,
+    host: Option<&Arc<dyn RemoteConnection>>,
+    args: Vec<String>,
+) -> Result<util::command::Command> {
+    let template = docker_command_template(docker_cli, host, args, Interactive::No)?;
+    let mut command = util::command::new_command(template.program);
+    command.args(template.args).envs(template.env);
+    Ok(command)
 }
 
 pub(crate) struct DockerExecConnection {
+    host: Option<Arc<dyn RemoteConnection>>,
     remote_dir_for_server: String,
     remote_binary_relpath: Option<Arc<RelPath>>,
     connection_options: DockerConnectionOptions,
@@ -83,10 +153,16 @@ impl DockerExecConnection {
 
     pub async fn new(
         connection_options: DockerConnectionOptions,
+        host: Option<Arc<dyn RemoteConnection>>,
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            connection_options.host.is_some() == host.is_some(),
+            "a connection to the dev container host is required exactly when a host is configured"
+        );
         let mut this = Self {
+            host,
             remote_dir_for_server: "/".to_string(),
             remote_binary_relpath: None,
             connection_options,
@@ -451,6 +527,7 @@ impl DockerExecConnection {
     /// other entries are not supported, and empty directories are not created.
     async fn upload_directory_as_remote_user(
         docker_cli: String,
+        host: Option<Arc<dyn RemoteConnection>>,
         connection_options: DockerConnectionOptions,
         src_path: PathBuf,
         dst_path: String,
@@ -478,6 +555,7 @@ impl DockerExecConnection {
         }
 
         let docker_cli = docker_cli.as_str();
+        let host = host.as_ref();
         let connection_options = &connection_options;
         let executor = &executor;
         futures::stream::iter(files.into_iter().map(anyhow::Ok))
@@ -486,6 +564,7 @@ impl DockerExecConnection {
                 |(local_path, remote_path)| async move {
                     Self::upload_file_as_remote_user(
                         docker_cli,
+                        host,
                         connection_options,
                         &local_path,
                         &remote_path,
@@ -500,6 +579,7 @@ impl DockerExecConnection {
 
     async fn upload_file_as_remote_user(
         docker_cli: &str,
+        host: Option<&Arc<dyn RemoteConnection>>,
         connection_options: &DockerConnectionOptions,
         src_path: &Path,
         dst_path: &str,
@@ -516,27 +596,33 @@ impl DockerExecConnection {
         } else {
             Some(file)
         };
-        let mut command = util::command::new_command(docker_cli);
+        let mut args = vec!["exec".to_string()];
+        if content.is_some() {
+            args.push("-i".to_string());
+        }
+        args.extend(
+            [
+                "-u",
+                connection_options.remote_user.as_str(),
+                connection_options.container_id.as_str(),
+                "sh",
+                "-c",
+                r#"umask 077 && mkdir -p "${1%/*}" && cat > "$1""#,
+                "sh",
+                dst_path,
+            ]
+            .map(str::to_string),
+        );
+        let mut command = new_docker_command(docker_cli, host, args)?;
         command
             .kill_on_drop(true)
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .arg("exec");
+            .stderr(Stdio::piped());
         if content.is_some() {
-            command.stdin(Stdio::piped()).arg("-i");
+            command.stdin(Stdio::piped());
         } else {
             command.stdin(Stdio::null());
         }
-        command.args([
-            "-u",
-            connection_options.remote_user.as_str(),
-            connection_options.container_id.as_str(),
-            "sh",
-            "-c",
-            r#"umask 077 && mkdir -p "${1%/*}" && cat > "$1""#,
-            "sh",
-            dst_path,
-        ]);
         async move {
             let mut child = command.spawn()?;
             let stdin = child.stdin.take();
@@ -585,12 +671,14 @@ impl DockerExecConnection {
         let full_server_path = format!("{}/{}", remote_dir_for_server, dest_path_str);
 
         let docker_cli = self.docker_cli().to_string();
+        let host = self.host.clone();
         let connection_options = self.connection_options.clone();
         let src_path = src_path.to_path_buf();
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
             Self::upload_file_as_remote_user(
                 &docker_cli,
+                host.as_ref(),
                 &connection_options,
                 &src_path,
                 &full_server_path,
@@ -607,11 +695,9 @@ impl DockerExecConnection {
         subcommand: &str,
         args: &[impl AsRef<str>],
     ) -> Result<String> {
-        let mut command = util::command::new_command(self.docker_cli());
-        command.arg(subcommand);
-        for arg in args {
-            command.arg(arg.as_ref());
-        }
+        let mut command_args = vec![subcommand.to_string()];
+        command_args.extend(args.iter().map(|arg| arg.as_ref().to_string()));
+        let mut command = new_docker_command(self.docker_cli(), self.host.as_ref(), command_args)?;
         let output = command.output().await?;
         log::debug!(
             "{}: {:?}",
@@ -791,13 +877,16 @@ impl RemoteConnection for DockerExecConnection {
         if reconnect {
             docker_args.push("--reconnect".to_string());
         }
-        let mut command = util::command::new_command(self.docker_cli());
+        let mut command =
+            match new_docker_command(self.docker_cli(), self.host.as_ref(), docker_args) {
+                Ok(command) => command,
+                Err(error) => return Task::ready(Err(error)),
+            };
         command
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .args(docker_args);
+            .stderr(Stdio::piped());
 
         let Ok(child) = command.spawn() else {
             return Task::ready(Err(anyhow::anyhow!(
@@ -831,6 +920,7 @@ impl RemoteConnection for DockerExecConnection {
     ) -> Task<Result<()>> {
         let upload_task = Self::upload_directory_as_remote_user(
             self.docker_cli().to_string(),
+            self.host.clone(),
             self.connection_options.clone(),
             src_path,
             dest_path.to_string(),
@@ -845,7 +935,9 @@ impl RemoteConnection for DockerExecConnection {
     }
 
     fn has_been_killed(&self) -> bool {
-        false
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.has_been_killed())
     }
 
     fn tcp_proxy_commands(
@@ -940,12 +1032,13 @@ impl RemoteConnection for DockerExecConnection {
 
         docker_args.append(&mut inner_program);
 
-        Ok(CommandTemplate {
-            program: self.docker_cli().to_string(),
-            args: docker_args,
-            // Docker-exec pipes in environment via the "-e" argument
-            env: Default::default(),
-        })
+        // Docker-exec pipes in environment via the "-e" argument
+        docker_command_template(
+            self.docker_cli(),
+            self.host.as_ref(),
+            docker_args,
+            interactive,
+        )
     }
 
     fn build_stdio_command(
@@ -988,11 +1081,7 @@ impl RemoteConnection for DockerExecConnection {
             String::from("exec"),
         ]);
         Ok((
-            CommandTemplate {
-                program: self.docker_cli().to_string(),
-                args,
-                env: HashMap::default(),
-            },
+            docker_command_template(self.docker_cli(), self.host.as_ref(), args, Interactive::No)?,
             command.encode()?,
         ))
     }
@@ -1397,6 +1486,7 @@ mod tests {
         assert_eq!(
             smol::block_on(DockerExecConnection::upload_directory_as_remote_user(
                 directory_docker_cli.clone(),
+                None,
                 connection_options.clone(),
                 extension,
                 remote_extension_path.clone(),
@@ -1475,6 +1565,7 @@ mod tests {
         assert_eq!(
             smol::block_on(DockerExecConnection::upload_file_as_remote_user(
                 &failing_docker_cli,
+                None,
                 &connection_options,
                 &large_server,
                 &remote_server,
@@ -1491,6 +1582,7 @@ mod tests {
         assert_eq!(
             smol::block_on(DockerExecConnection::upload_file_as_remote_user(
                 &quiet_docker_cli,
+                None,
                 &connection_options,
                 &large_server,
                 &remote_server,
@@ -1511,6 +1603,7 @@ mod tests {
         assert_eq!(
             smol::block_on(DockerExecConnection::upload_file_as_remote_user(
                 &hanging_docker_cli,
+                None,
                 &connection_options,
                 &large_server,
                 &remote_server,
@@ -1530,6 +1623,7 @@ mod tests {
         assert_eq!(
             smol::block_on(DockerExecConnection::upload_file_as_remote_user(
                 &closing_docker_cli,
+                None,
                 &connection_options,
                 &large_server,
                 &remote_server,
@@ -1544,8 +1638,194 @@ mod tests {
         Ok(())
     }
 
+    /// A host that prefixes every command with `host-shell --`, standing in
+    /// for the SSH and WSL transports.
+    struct FakeHost {
+        killed: bool,
+    }
+
+    #[async_trait(?Send)]
+    impl RemoteConnection for FakeHost {
+        fn start_proxy(
+            &self,
+            _unique_identifier: String,
+            _reconnect: bool,
+            _incoming_tx: UnboundedSender<Envelope>,
+            _outgoing_rx: UnboundedReceiver<Envelope>,
+            _connection_activity_tx: Sender<()>,
+            _delegate: Arc<dyn RemoteClientDelegate>,
+            _cx: &mut AsyncApp,
+        ) -> Task<Result<i32>> {
+            Task::ready(Err(anyhow!("not supported")))
+        }
+
+        fn upload_directory(
+            &self,
+            _src_path: PathBuf,
+            _dest_path: RemotePathBuf,
+            _cx: &App,
+        ) -> Task<Result<()>> {
+            Task::ready(Err(anyhow!("not supported")))
+        }
+
+        async fn kill(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn has_been_killed(&self) -> bool {
+            self.killed
+        }
+
+        fn build_command(
+            &self,
+            program: Option<String>,
+            args: &[String],
+            _env: &HashMap<String, String>,
+            _working_dir: Option<String>,
+            _port_forward: Option<(u16, String, u16)>,
+            interactive: Interactive,
+        ) -> Result<CommandTemplate> {
+            let mut host_args = vec![match interactive {
+                Interactive::Yes => "--tty".to_string(),
+                Interactive::No => "--no-tty".to_string(),
+            }];
+            host_args.push("--".to_string());
+            host_args.extend(program);
+            host_args.extend(args.iter().cloned());
+            Ok(CommandTemplate {
+                program: "host-shell".to_string(),
+                args: host_args,
+                env: HashMap::default(),
+            })
+        }
+
+        fn build_forward_ports_command(
+            &self,
+            _forwards: Vec<(u16, String, u16)>,
+        ) -> Result<CommandTemplate> {
+            Err(anyhow!("not supported"))
+        }
+
+        fn connection_options(&self) -> RemoteConnectionOptions {
+            RemoteConnectionOptions::Wsl(WslConnectionOptions {
+                distro_name: "Ubuntu".to_string(),
+                user: None,
+            })
+        }
+
+        fn path_style(&self) -> PathStyle {
+            PathStyle::Unix
+        }
+
+        fn remote_platform(&self) -> RemotePlatform {
+            RemotePlatform {
+                os: RemoteOs::Linux,
+                arch: RemoteArch::X86_64,
+            }
+        }
+
+        fn remote_os_version(&self) -> Option<String> {
+            None
+        }
+
+        fn shell(&self) -> String {
+            "sh".to_string()
+        }
+
+        fn default_system_shell(&self) -> String {
+            "/bin/sh".to_string()
+        }
+
+        fn has_wsl_interop(&self) -> bool {
+            false
+        }
+    }
+
+    fn hosted_connection(killed: bool) -> DockerExecConnection {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath =
+            Some(RelPath::from_unix_str("remote-server").unwrap().into());
+        connection.host = Some(Arc::new(FakeHost { killed }));
+        connection.connection_options.host = Some(DockerHost::Wsl(WslConnectionOptions {
+            distro_name: "Ubuntu".to_string(),
+            user: None,
+        }));
+        connection
+    }
+
+    #[test]
+    fn runs_the_engine_on_the_container_host() -> Result<()> {
+        let connection = hosted_connection(false);
+
+        let terminal = connection.build_command(
+            Some("ls".to_string()),
+            &["-la".to_string()],
+            &HashMap::default(),
+            Some("/workspace".to_string()),
+            None,
+            Interactive::Yes,
+        )?;
+        assert_eq!(terminal.program, "host-shell");
+        assert_eq!(
+            terminal.args,
+            [
+                "--tty",
+                "--",
+                "docker",
+                "exec",
+                "-u",
+                "user",
+                "-w",
+                "/workspace",
+                "-it",
+                "container_id",
+                "ls",
+                "-la"
+            ]
+        );
+
+        let (stdio, _) = connection.build_stdio_command(RemoteCommand {
+            program: "cat".to_string(),
+            args: Vec::new(),
+            env: HashMap::default(),
+            working_dir: None,
+        })?;
+        assert_eq!(stdio.program, "host-shell");
+        assert_eq!(
+            stdio.args,
+            [
+                "--no-tty",
+                "--",
+                "docker",
+                "exec",
+                "-u",
+                "user",
+                "-i",
+                "container_id",
+                "/tmp/zed/remote-server",
+                "exec"
+            ]
+        );
+
+        let command = new_docker_command(
+            connection.docker_cli(),
+            connection.host.as_ref(),
+            vec!["inspect".to_string()],
+        )?;
+        assert_eq!(command.get_program(), "host-shell");
+        Ok(())
+    }
+
+    #[test]
+    fn is_killed_together_with_its_host() {
+        assert!(!connection(&[]).has_been_killed());
+        assert!(!hosted_connection(false).has_been_killed());
+        assert!(hosted_connection(true).has_been_killed());
+    }
+
     fn connection(remote_env: &[(&str, &str)]) -> DockerExecConnection {
         DockerExecConnection {
+            host: None,
             remote_dir_for_server: "/tmp/zed".to_string(),
             remote_binary_relpath: None,
             connection_options: DockerConnectionOptions {
@@ -1558,6 +1838,7 @@ mod tests {
                     .iter()
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect(),
+                host: None,
             },
             remote_platform: None,
             os_version: None,
