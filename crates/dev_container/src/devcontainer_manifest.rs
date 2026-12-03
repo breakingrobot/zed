@@ -3277,7 +3277,9 @@ fn get_remote_user_from_config(
         return Ok(user.clone());
     }
     if let Some(metadata) = &docker_config.config.labels.metadata {
-        for metadatum in metadata {
+        // Later entries come from layers closer to the final image and
+        // override earlier ones.
+        for metadatum in metadata.iter().rev() {
             if let Some(remote_user) = metadatum.get("remoteUser") {
                 if let Some(remote_user_str) = remote_user.as_str() {
                     return Ok(remote_user_str.to_string());
@@ -3302,7 +3304,7 @@ fn get_container_user_from_config(
         return Ok(user.to_string());
     }
     if let Some(metadata) = &docker_config.config.labels.metadata {
-        for metadatum in metadata {
+        for metadatum in metadata.iter().rev() {
             if let Some(container_user) = metadatum.get("containerUser") {
                 if let Some(container_user_str) = container_user.as_str() {
                     return Ok(container_user_str.to_string());
@@ -3674,6 +3676,42 @@ mod test {
         assert_eq!(
             get_container_user_from_config(&docker_config, &devcontainer_manifest).unwrap(),
             "root"
+        );
+    }
+
+    #[gpui::test]
+    async fn should_get_container_user_from_the_last_metadata_entry(cx: &mut TestAppContext) {
+        let (_, devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, "{}").await.unwrap();
+        let docker_config = DockerInspect {
+            id: "docker_id".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels {
+                    metadata: Some(vec![
+                        HashMap::from([(
+                            "containerUser".to_string(),
+                            Value::String("base".to_string()),
+                        )]),
+                        HashMap::from([(
+                            "containerUser".to_string(),
+                            Value::String("feature".to_string()),
+                        )]),
+                        HashMap::from([(
+                            "remoteUser".to_string(),
+                            Value::String("unrelated".to_string()),
+                        )]),
+                    ]),
+                },
+                image_user: Some("root".to_string()),
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+
+        assert_eq!(
+            get_container_user_from_config(&docker_config, &devcontainer_manifest).unwrap(),
+            "feature"
         );
     }
 
@@ -5084,6 +5122,75 @@ chmod +x ./install.sh
 
         assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
         assert!(!arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_builds_from_legacy_dockerfile_properties(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-legacy-dockerfile",
+                "dockerFile": "Dockerfile.dev",
+                "context": ".."
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile.dev"),
+                "FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm".to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let build = test_dependencies
+            .command_runner
+            .commands_by_program("docker")
+            .into_iter()
+            .find(|command| command.args.iter().any(|argument| argument == "build"))
+            .expect("the engine should have been asked to build an image");
+        let dockerfile_argument = build
+            .args
+            .iter()
+            .position(|argument| argument == "-f")
+            .and_then(|index| build.args.get(index + 1))
+            .expect("the build should name a Dockerfile");
+        let built_dockerfile = test_dependencies
+            .fs
+            .load(Path::new(dockerfile_argument))
+            .await
+            .unwrap();
+        assert!(
+            built_dockerfile
+                .contains("FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm"),
+            "the image should be built from the legacy Dockerfile, got:\n{built_dockerfile}"
+        );
+        assert_eq!(
+            build.args.last(),
+            Some(&format!("{TEST_PROJECT_PATH}/.devcontainer/.."))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_user_comes_from_the_last_image_metadata_entry(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "podman",
+            EngineKind::Podman,
+            r#"{ "name": "cli-engine-test", "image": "layered_metadata_image:latest" }"#,
+        )
+        .await;
+
+        // Podman keeps the user namespace only for a non-root remote user, and
+        // the image's last metadata entry declares `vscode`.
+        assert!(arguments.contains(&"--userns=keep-id".to_string()));
     }
 
     #[gpui::test]
@@ -7899,6 +8006,33 @@ RUN echo $RUBY_VERSION2
                         },
                         image_user: Some("root".to_string()),
                         env: Vec::new(),
+                    },
+                    mounts: None,
+                    state: None,
+                });
+            }
+            if id == "layered_metadata_image:latest" {
+                return Ok(DockerInspect {
+                    id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc106"
+                        .to_string(),
+                    config: DockerInspectConfig {
+                        labels: DockerConfigLabels {
+                            metadata: Some(vec![
+                                HashMap::from([
+                                    ("remoteUser".to_string(), Value::String("root".to_string())),
+                                    (
+                                        "containerUser".to_string(),
+                                        Value::String("root".to_string()),
+                                    ),
+                                ]),
+                                HashMap::from([(
+                                    "remoteUser".to_string(),
+                                    Value::String("vscode".to_string()),
+                                )]),
+                            ]),
+                        },
+                        env: Vec::new(),
+                        image_user: Some("root".to_string()),
                     },
                     mounts: None,
                     state: None,

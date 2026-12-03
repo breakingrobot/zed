@@ -336,12 +336,42 @@ pub(crate) fn deserialize_devcontainer_json_to_value(
 }
 
 pub(crate) fn deserialize_devcontainer_json_from_value(
-    json: serde_json_lenient::Value,
+    mut json: serde_json_lenient::Value,
 ) -> Result<DevContainer, DevContainerError> {
+    fold_legacy_build_properties(&mut json);
     serde_json_lenient::from_value(json).map_err(|e| {
         log::error!("Unable to deserialize devcontainer from json values: {e}");
         DevContainerError::DevContainerParseFailed
     })
+}
+
+/// Older configurations declare `dockerFile` and `context` at the top level
+/// instead of `build.dockerfile` and `build.context`.
+fn fold_legacy_build_properties(json: &mut serde_json_lenient::Value) {
+    let Some(config) = json.as_object_mut() else {
+        return;
+    };
+    let legacy_dockerfile = config.remove("dockerFile");
+    let legacy_context = config.remove("context");
+    if legacy_dockerfile.is_none() && legacy_context.is_none() {
+        return;
+    }
+    let build = config
+        .entry("build")
+        .or_insert_with(|| serde_json_lenient::Value::Object(Default::default()));
+    let Some(build) = build.as_object_mut() else {
+        return;
+    };
+    for (key, legacy_value) in [
+        ("dockerfile", legacy_dockerfile),
+        ("context", legacy_context),
+    ] {
+        if let Some(legacy_value) = legacy_value
+            && !build.contains_key(key)
+        {
+            build.insert(key.to_string(), legacy_value);
+        }
+    }
 }
 
 pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, DevContainerError> {
