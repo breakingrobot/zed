@@ -1321,36 +1321,75 @@ impl RemoteConnection for DockerExecConnection {
     }
 
     fn close(&self) -> futures::future::BoxFuture<'static, Result<()>> {
-        let (arguments, failure) = match &self.shutdown_action {
-            ShutdownAction::None => return future::ready(Ok(())).boxed(),
-            ShutdownAction::StopContainer => (
-                vec![
-                    "stop".to_string(),
-                    self.connection_options.container_id.clone(),
-                ],
-                "stopping the dev container",
-            ),
-            ShutdownAction::StopCompose { project } => (
-                vec![
+        let docker_cli = self.docker_cli().to_string();
+        let host = self.host.clone();
+        let run = move |arguments: Vec<String>| {
+            let command = new_docker_command(&docker_cli, host.as_ref(), arguments);
+            async move { anyhow::Ok(command?.output().await?) }
+        };
+        match self.shutdown_action.clone() {
+            ShutdownAction::None => future::ready(Ok(())).boxed(),
+            ShutdownAction::StopContainer => {
+                let container_id = self.connection_options.container_id.clone();
+                async move {
+                    let output = run(vec!["stop".to_string(), container_id])
+                        .await
+                        .context("stopping the dev container")?;
+                    anyhow::ensure!(
+                        output.status.success(),
+                        "stopping the dev container: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    Ok(())
+                }
+                .boxed()
+            }
+            ShutdownAction::StopCompose { project } => async move {
+                let failure = "stopping the services of the dev container";
+                let output = run(vec![
                     "compose".to_string(),
                     "-p".to_string(),
                     project.clone(),
                     "stop".to_string(),
-                ],
-                "stopping the services of the dev container",
-            ),
-        };
-        let command = new_docker_command(self.docker_cli(), self.host.as_ref(), arguments);
-        async move {
-            let output = command?.output().await.context(failure)?;
-            anyhow::ensure!(
-                output.status.success(),
-                "{failure}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
+                ])
+                .await
+                .context(failure)?;
+                if output.status.success() {
+                    return Ok(());
+                }
+                // An engine without a `compose` command, whose project was
+                // started by a standalone Docker Compose, can still stop the
+                // containers of the project.
+                let compose_failure = String::from_utf8_lossy(&output.stderr).into_owned();
+                let listed = run(vec![
+                    "ps".to_string(),
+                    "-q".to_string(),
+                    "--filter".to_string(),
+                    format!("label=com.docker.compose.project={project}"),
+                ])
+                .await
+                .context(failure)?;
+                let containers: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+                    .lines()
+                    .map(|line| line.trim().to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                anyhow::ensure!(
+                    listed.status.success() && !containers.is_empty(),
+                    "{failure}: {compose_failure}"
+                );
+                let mut arguments = vec!["stop".to_string()];
+                arguments.extend(containers);
+                let output = run(arguments).await.context(failure)?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{failure}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(())
+            }
+            .boxed(),
         }
-        .boxed()
     }
 
     fn forwarded_ports(&self) -> Vec<ForwardedPort> {
@@ -2609,10 +2648,20 @@ mod tests {
         inspect: &str,
         use_connection: impl AsyncFnOnce(&mut DockerExecConnection) -> Result<()>,
     ) -> Result<Vec<String>> {
-        let docker_cli = fake_docker_cli(
+        engine_calls_with_behaviour(
             directory,
             &format!("[ \"$1\" = inspect ] && cat <<'INSPECT'\n{inspect}\nINSPECT\nexit 0"),
-        )?;
+            use_connection,
+        )
+    }
+
+    #[cfg(unix)]
+    fn engine_calls_with_behaviour(
+        directory: &Path,
+        behaviour: &str,
+        use_connection: impl AsyncFnOnce(&mut DockerExecConnection) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let docker_cli = fake_docker_cli(directory, behaviour)?;
         let mut connection = connection(&[]);
         connection.connection_options.engine = Some(docker_cli.clone());
 
@@ -2853,6 +2902,35 @@ exit 0"#,
                 r#"{"com.docker.compose.project":"shop","devcontainer.local_folder":"/projects/shop"}"#
             )?,
             ["compose -p shop stop "]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_the_containers_of_a_compose_project_when_the_engine_has_no_compose_command()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let calls = engine_calls_with_behaviour(
+            directory.path(),
+            r#"case "$1" in
+inspect) echo '{"State":{"Running":true},"Config":{"Labels":{"com.docker.compose.project":"shop","devcontainer.local_folder":"/projects/shop"}}}' ;;
+compose) echo "docker: 'compose' is not a docker command." >&2; exit 1 ;;
+ps) printf 'one\ntwo\n' ;;
+esac
+exit 0"#,
+            async |connection| {
+                connection.resume_container().await?.await?;
+                connection.close().await
+            },
+        )?;
+        assert_eq!(
+            calls,
+            [
+                "compose -p shop stop ",
+                "ps -q --filter label=com.docker.compose.project=shop ",
+                "stop one two "
+            ]
         );
         Ok(())
     }

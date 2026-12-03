@@ -26,6 +26,7 @@ use crate::{
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
         DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
+        compose_command,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     oci::{
@@ -2442,7 +2443,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         resources: &DockerComposeResources,
         behavior: ComposeUpBehavior,
     ) -> Result<(), DevContainerError> {
-        let mut command = Command::new(self.docker_client.docker_cli());
+        let mut command = compose_command(&self.docker_client.compose_command());
         let project_name = self.project_name().await?;
         let compose_services = match self.dev_container().run_services.as_ref() {
             Some(run_services) => {
@@ -2451,7 +2452,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
             None => None,
         };
-        command.args(&["compose", "--project-name", &project_name]);
+        command.args(&["--project-name", &project_name]);
         for docker_compose_file in &resources.files {
             command.args(&["-f", &docker_compose_file.display().to_string()]);
         }
@@ -6692,6 +6693,72 @@ ENV DOCKER_BUILDKIT=1
     }
 
     #[gpui::test]
+    async fn test_runs_the_standalone_compose_program_when_the_engine_has_no_compose_command(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.standalone_compose = true;
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{
+                "name": "Rust and PostgreSQL",
+                "dockerComposeFile": "docker-compose.yml",
+                "service": "app",
+                "workspaceFolder": "/workspaces/project"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/docker-compose.yml"),
+                r#"
+services:
+    app:
+        image: mcr.microsoft.com/devcontainers/rust:2-1-bookworm
+        command: sleep infinity
+    db:
+        image: postgres:14.1
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                "FROM mcr.microsoft.com/devcontainers/rust:2-1-bookworm".to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let compose_commands = test_dependencies
+            .command_runner
+            .commands_by_program("docker-compose");
+        let compose_up = compose_commands
+            .iter()
+            .find(|command| command.args.iter().any(|argument| argument == "up"))
+            .expect("docker-compose up command recorded");
+        assert_eq!(
+            compose_up.args.first().map(String::as_str),
+            Some("--project-name")
+        );
+    }
+
+    #[gpui::test]
     async fn test_rebuild_without_cache_bypasses_the_compose_build_cache(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         env_logger::try_init().ok();
@@ -10135,6 +10202,7 @@ RUN echo $RUBY_VERSION2
         user_environment_probes: Mutex<Vec<UserEnvProbe>>,
         has_buildx: bool,
         gpu_support: bool,
+        standalone_compose: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
         /// duplicate-container error path.
@@ -10153,6 +10221,7 @@ RUN echo $RUBY_VERSION2
                 engine_kind: EngineKind::Docker,
                 has_buildx: true,
                 gpu_support: false,
+                standalone_compose: false,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
@@ -10642,6 +10711,13 @@ RUN echo $RUBY_VERSION2
         }
         fn docker_cli(&self) -> String {
             self.engine_cli.clone()
+        }
+        fn compose_command(&self) -> Vec<String> {
+            if self.standalone_compose {
+                vec!["docker-compose".to_string()]
+            } else {
+                vec![self.engine_cli.clone(), "compose".to_string()]
+            }
         }
         fn engine_kind(&self) -> EngineKind {
             self.engine_kind

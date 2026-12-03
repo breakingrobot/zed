@@ -14,6 +14,8 @@ If your repository includes a `.devcontainer/devcontainer.json` file, Zed can op
 - A container engine must be installed and available in your `PATH`: Docker, Podman or, on Windows, `wslc`. See [Container engines](#container-engines) to choose one.
 - Your project must contain a `.devcontainer/devcontainer.json` directory/file.
 
+Docker Compose configurations (`dockerComposeFile`) run through `docker compose`, or through the standalone `docker-compose` program when Docker lacks the Compose plugin.
+
 By default Zed builds dev container images with BuildKit when the `docker buildx` plugin is available. If your Docker-compatible engine lacks an integrated BuildKit (for example, Apple Container accessed through a Docker-API bridge), set `"dev_container_use_buildkit": false` in your settings.json to use the classic Docker builder instead.
 
 ## Using Dev Containers in Zed

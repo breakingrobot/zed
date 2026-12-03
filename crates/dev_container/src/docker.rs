@@ -224,9 +224,38 @@ impl EngineKind {
     }
 }
 
+const STANDALONE_COMPOSE: &str = "docker-compose";
+
+/// Docker without the Compose plugin can still have the Compose that was
+/// distributed as a program of its own.
+async fn standalone_compose(docker_cli: &str, kind: EngineKind) -> Option<String> {
+    if kind != EngineKind::Docker {
+        return None;
+    }
+    let succeeds = async |mut command: Command| {
+        command
+            .output()
+            .await
+            .is_ok_and(|output| output.status.success())
+    };
+    let mut plugin = Command::new(docker_cli);
+    plugin.args(["compose", "version"]);
+    if succeeds(plugin).await {
+        return None;
+    }
+    let mut standalone = Command::new(STANDALONE_COMPOSE);
+    standalone.arg("version");
+    succeeds(standalone)
+        .await
+        .then(|| STANDALONE_COMPOSE.to_string())
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
     kind: EngineKind,
+    /// The standalone Docker Compose program, when the engine has no
+    /// `compose` command of its own.
+    standalone_compose: Option<String>,
     has_buildx: bool,
 }
 
@@ -272,6 +301,7 @@ impl Docker {
         Self {
             docker_cli: docker_cli.to_string(),
             kind,
+            standalone_compose: standalone_compose(docker_cli, kind).await,
             has_buildx,
         }
     }
@@ -379,8 +409,7 @@ impl Docker {
     }
 
     fn create_docker_compose_config_command(&self, config_files: &Vec<PathBuf>) -> Command {
-        let mut command = Command::new(&self.docker_cli);
-        command.arg("compose");
+        let mut command = compose_command(&self.compose_command());
         for file_path in config_files {
             command.args(&["-f", &file_path.display().to_string()]);
         }
@@ -422,7 +451,7 @@ impl DockerClient for Docker {
         services: Option<&Vec<String>>,
         no_cache: bool,
     ) -> Result<(), DevContainerError> {
-        let mut command = Command::new(&self.docker_cli);
+        let mut command = compose_command(&self.compose_command());
         if !self.is_podman() {
             if self.has_buildx {
                 command.env("DOCKER_BUILDKIT", "1");
@@ -434,7 +463,7 @@ impl DockerClient for Docker {
                 command.env("COMPOSE_DOCKER_CLI_BUILD", "0");
             }
         }
-        command.args(&["compose", "--project-name", project_name]);
+        command.args(&["--project-name", project_name]);
         for docker_compose_file in config_files {
             command.args(&["-f", &docker_compose_file.display().to_string()]);
         }
@@ -603,6 +632,13 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
 
     fn docker_cli(&self) -> String {
         self.docker_cli.clone()
+    }
+
+    fn compose_command(&self) -> Vec<String> {
+        match &self.standalone_compose {
+            Some(program) => vec![program.clone()],
+            None => vec![self.docker_cli.clone(), "compose".to_string()],
+        }
     }
 
     fn supports_compose_buildkit(&self) -> bool {
@@ -869,6 +905,21 @@ pub(crate) trait DockerClient: Send + Sync {
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
     fn docker_cli(&self) -> String;
+    /// The program that runs Docker Compose, followed by the arguments that
+    /// select Compose when it is a command of the engine.
+    fn compose_command(&self) -> Vec<String>;
+}
+
+/// Starts a Docker Compose invocation from what `DockerClient::compose_command`
+/// returned.
+pub(crate) fn compose_command(program_and_arguments: &[String]) -> Command {
+    let (program, arguments) = match program_and_arguments.split_first() {
+        Some((program, arguments)) => (program.as_str(), arguments),
+        None => ("docker", [].as_slice()),
+    };
+    let mut command = Command::new(program);
+    command.args(arguments);
+    command
 }
 
 const USER_ENVIRONMENT_MARKER: &str = "zed-user-environment-73c1f6c2";
@@ -1283,6 +1334,7 @@ mod test {
     fn should_create_docker_inspect_command() {
         let docker = Docker {
             kind: EngineKind::Docker,
+            standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
         };
@@ -1304,6 +1356,7 @@ mod test {
     fn lists_the_running_containers_of_each_engine() {
         let docker = Docker {
             kind: EngineKind::Docker,
+            standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
         };
@@ -1316,6 +1369,7 @@ mod test {
         );
         let wslc = Docker {
             kind: EngineKind::Wslc,
+            standalone_compose: None,
             docker_cli: "wslc".to_string(),
             has_buildx: false,
         };
@@ -1414,6 +1468,7 @@ mod test {
     fn wslc_is_queried_without_go_templates() {
         let wslc = Docker {
             kind: EngineKind::Wslc,
+            standalone_compose: None,
             docker_cli: "wslc".to_string(),
             has_buildx: false,
         };
@@ -1511,6 +1566,7 @@ mod test {
     fn docker_exec_returns_error_on_nonzero_exit() {
         let docker = Docker {
             kind: EngineKind::Docker,
+            standalone_compose: None,
             docker_cli: "false".to_string(),
             has_buildx: false,
         };
