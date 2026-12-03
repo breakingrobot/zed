@@ -16,11 +16,13 @@ use walkdir::WalkDir;
 use worktree::Snapshot;
 
 use crate::{
-    DevContainerBuildMode, DevContainerContext, DevContainerFeature, DevContainerHost,
-    DevContainerTemplate,
+    ContainerEngine, DevContainerBuildMode, DevContainerContext, DevContainerFeature,
+    DevContainerHost, DevContainerTemplate,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
-    devcontainer_templates_repository, get_latest_oci_manifest, get_oci_token, ghcr_registry,
+    devcontainer_templates_repository,
+    docker::{Docker, RunningContainer},
+    get_latest_oci_manifest, get_oci_token, ghcr_registry,
     oci::download_oci_tarball,
 };
 
@@ -360,6 +362,44 @@ async fn start_dev_container_on_host(
         remote_env: response.remote_env.into_iter().collect(),
     };
     Ok((connection, response.remote_workspace_folder))
+}
+
+/// Attaching to a container builds nothing, so there is no need to ask the
+/// engine whether it has BuildKit.
+const SKIP_BUILDKIT_PROBE: Option<bool> = Some(true);
+
+/// The containers that are running on this machine.
+pub async fn running_containers(
+    engine: &ContainerEngine,
+) -> Result<Vec<RunningContainer>, DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .running_containers()
+        .await
+}
+
+/// How to connect to a running container, and the folder to open in it.
+pub async fn attach_to_container(
+    engine: &ContainerEngine,
+    container: &RunningContainer,
+) -> Result<(DevContainerConnection, String), DevContainerError> {
+    let cli = engine.cli();
+    let target = Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .attach_target(&container.id)
+        .await?;
+    let connection = DevContainerConnection {
+        name: container.name.clone(),
+        container_id: container.id.clone(),
+        use_podman: engine.use_podman,
+        engine: engine.engine.clone(),
+        remote_user: target.remote_user,
+        extension_ids: Vec::new(),
+        remote_env: Default::default(),
+    };
+    Ok((connection, target.workspace_folder))
 }
 
 async fn check_for_docker(engine_cli: &str) -> Result<(), DevContainerError> {
