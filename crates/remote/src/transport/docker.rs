@@ -141,7 +141,8 @@ pub(crate) struct DockerExecConnection {
     shell: String,
     shutdown_action: ShutdownAction,
     forward_ports: Vec<u16>,
-    port_forwards: Vec<Task<()>>,
+    port_forwards: Arc<parking_lot::Mutex<BTreeMap<u16, Task<()>>>>,
+    executor: BackgroundExecutor,
 }
 
 /// How long a forwarded connection waits for the port to accept it.
@@ -189,7 +190,8 @@ impl DockerExecConnection {
             shell: "sh".to_owned(),
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
-            port_forwards: Vec::new(),
+            port_forwards: Default::default(),
+            executor: cx.background_executor().clone(),
         };
         let (release_channel, version, commit) = cx.update(|cx| {
             (
@@ -235,7 +237,7 @@ impl DockerExecConnection {
             )
             .await?,
         );
-        this.start_port_forwards(cx).await;
+        this.start_port_forwards().await;
 
         Ok(this)
     }
@@ -816,27 +818,16 @@ impl DockerExecConnection {
     /// Makes the ports the container asks to forward reachable on this
     /// machine. Engines running here already publish them; an engine on
     /// another machine publishes them over there, out of reach.
-    async fn start_port_forwards(&mut self, cx: &AsyncApp) {
+    async fn start_port_forwards(&self) {
         if self.host.is_none() {
             return;
         }
-        for port in self.forward_ports.clone() {
-            let proxy_command = match self.port_forward_command(port) {
-                Ok(proxy_command) => proxy_command,
-                Err(error) => {
-                    log::warn!("Not forwarding port {port}: {error:#}");
-                    continue;
-                }
-            };
-            match smol::net::TcpListener::bind(("127.0.0.1", port)).await {
-                Ok(listener) => {
-                    log::info!("Forwarding port {port} of the dev container");
-                    self.port_forwards
-                        .push(cx.background_spawn(forward_connections(listener, proxy_command)));
-                }
+        for port in &self.forward_ports {
+            match self.forward_port(*port).await {
+                Ok(()) => log::info!("Forwarding port {port} of the dev container"),
                 // Typically the port is already served here, for instance by
                 // the localhost forwarding of WSL.
-                Err(error) => log::info!("Not forwarding port {port}: {error}"),
+                Err(error) => log::info!("Not forwarding port {port}: {error:#}"),
             }
         }
     }
@@ -1116,6 +1107,36 @@ impl RemoteConnection for DockerExecConnection {
             Ok(())
         }
         .boxed()
+    }
+
+    fn forwarded_ports(&self) -> Vec<u16> {
+        self.port_forwards.lock().keys().copied().collect()
+    }
+
+    fn forward_port(&self, port: u16) -> futures::future::BoxFuture<'static, Result<()>> {
+        let proxy_command = self.port_forward_command(port);
+        let port_forwards = self.port_forwards.clone();
+        let executor = self.executor.clone();
+        async move {
+            let proxy_command = proxy_command?;
+            anyhow::ensure!(
+                !port_forwards.lock().contains_key(&port),
+                "port {port} is already forwarded"
+            );
+            let listener = smol::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .with_context(|| format!("listening on local port {port}"))?;
+            port_forwards.lock().insert(
+                port,
+                executor.spawn(forward_connections(listener, proxy_command)),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn stop_forwarding_port(&self, port: u16) {
+        self.port_forwards.lock().remove(&port);
     }
 
     fn has_been_killed(&self) -> bool {
@@ -2490,6 +2511,49 @@ exit 0"#,
     }
 
     #[test]
+    fn forwards_and_stops_forwarding_ports_on_demand() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        let free_port = |taken: &[u16]| -> Result<u16> {
+            loop {
+                let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                    .local_addr()?
+                    .port();
+                if !taken.contains(&port) {
+                    return Ok(port);
+                }
+            }
+        };
+        let first_port = free_port(&[])?;
+        let second_port = free_port(&[first_port])?;
+
+        smol::block_on(connection.forward_port(second_port))?;
+        smol::block_on(connection.forward_port(first_port))?;
+        let mut expected_ports = vec![first_port, second_port];
+        expected_ports.sort();
+        assert_eq!(connection.forwarded_ports(), expected_ports);
+
+        let error = smol::block_on(connection.forward_port(first_port))
+            .expect_err("the port is already forwarded");
+        assert!(
+            format!("{error:#}").contains(&first_port.to_string()),
+            "{error:#}"
+        );
+
+        connection.stop_forwarding_port(second_port);
+        // Lets the cancelled task release its listener.
+        dispatcher.run_until_parked();
+        assert_eq!(connection.forwarded_ports(), [first_port]);
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", second_port)).is_ok(),
+            "the local port is free again"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn is_killed_together_with_its_host() {
         assert!(!connection(&[]).has_been_killed());
         assert!(!hosted_connection(false).has_been_killed());
@@ -2520,7 +2584,8 @@ exit 0"#,
             shell: "/bin/sh".to_string(),
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
-            port_forwards: Vec::new(),
+            port_forwards: Default::default(),
+            executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }
     }
 

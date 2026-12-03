@@ -1568,6 +1568,19 @@ pub trait RemoteConnection: Send + Sync {
     fn close(&self) -> BoxFuture<'static, Result<()>> {
         futures::future::ready(Ok(())).boxed()
     }
+    /// The ports of the remote that are relayed to the same port of this
+    /// machine, in increasing order.
+    fn forwarded_ports(&self) -> Vec<u16> {
+        Vec::new()
+    }
+    /// Makes `port` of the remote reachable on the same port of this machine.
+    fn forward_port(&self, _port: u16) -> BoxFuture<'static, Result<()>> {
+        futures::future::ready(Err(anyhow!(
+            "this kind of connection cannot forward ports on demand"
+        )))
+        .boxed()
+    }
+    fn stop_forwarding_port(&self, _port: u16) {}
     fn has_been_killed(&self) -> bool;
     fn shares_network_interface(&self) -> bool {
         false
