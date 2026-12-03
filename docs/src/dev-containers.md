@@ -99,6 +99,7 @@ Zed leaves containers it did not create as dev containers running.
 
 Zed runs the lifecycle commands of `devcontainer.json`, after the ones declared by the image and by the Features it installs, in the order the specification defines: `initializeCommand` on the host, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand`, `postStartCommand` and `postAttachCommand` in the container.
 A command written as an object runs its named entries in parallel.
+Commands run in the container get the environment of the user's shell, started the way `userEnvProbe` says (a login interactive shell by default), so tools that the shell startup files put on the `PATH` are found. `remoteEnv` overrides it.
 
 Zed connects to the container as soon as the command named by `waitFor` has finished, which is `updateContentCommand` unless you set it.
 The commands after it keep running in the background, so a `postStartCommand` that starts a long-running process does not hold up the editor. Their failures are reported in the Zed log (`zed: open log`).

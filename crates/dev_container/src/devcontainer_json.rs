@@ -379,6 +379,15 @@ pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, 
 }
 
 impl DevContainer {
+    /// How to start the shell whose environment lifecycle commands run with.
+    /// `inherited` is the choice of the image metadata, if any.
+    pub(crate) fn user_env_probe(&self, inherited: Option<UserEnvProbe>) -> UserEnvProbe {
+        self.user_env_probe
+            .clone()
+            .or(inherited)
+            .unwrap_or(UserEnvProbe::LoginInteractiveShell)
+    }
+
     /// The last lifecycle command to finish before the editor connects.
     /// `inherited` is the one named by the image metadata, if any.
     pub(crate) fn wait_for(&self, inherited: Option<LifecycleCommand>) -> LifecycleCommand {

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Debug,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -2586,12 +2586,52 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             .count();
         let deferred_stages = stages.split_off(awaited_count);
 
+        let mut remote_env = devcontainer_up.remote_env.clone();
+        if !stages.is_empty() || !deferred_stages.is_empty() {
+            let inherited_probe = metadata.iter().rev().find_map(|entry| {
+                serde_json_lenient::from_value(entry.get("userEnvProbe")?.clone()).ok()
+            });
+            let user_environment = self
+                .docker_client
+                .probe_user_environment(
+                    &devcontainer_up.container_id,
+                    &devcontainer_up.remote_user,
+                    self.dev_container().user_env_probe(inherited_probe),
+                )
+                .await;
+            match user_environment {
+                Ok(user_environment) => {
+                    // `remoteEnv` is set on purpose, so it wins over whatever
+                    // the startup files of the shell export.
+                    let configured_names: HashSet<&str> = metadata
+                        .iter()
+                        .filter_map(|entry| entry.get("remoteEnv")?.as_object())
+                        .flat_map(|remote_env| remote_env.keys().map(String::as_str))
+                        .chain(
+                            self.dev_container()
+                                .remote_env
+                                .iter()
+                                .flat_map(|remote_env| remote_env.keys().map(String::as_str)),
+                        )
+                        .collect();
+                    for (name, value) in user_environment {
+                        if !configured_names.contains(name.as_str()) {
+                            remote_env.insert(name, value);
+                        }
+                    }
+                }
+                Err(error) => log::warn!(
+                    "Running lifecycle commands without the environment of the user: {error}"
+                ),
+            }
+        }
+
         let lifecycle_runner = LifecycleRunner {
             docker_client: self.docker_client.clone(),
             container_id: devcontainer_up.container_id.clone(),
             remote_folder: self.remote_workspace_folder()?.display().to_string(),
             remote_user: devcontainer_up.remote_user.clone(),
-            remote_env: devcontainer_up.remote_env.clone(),
+            remote_env,
         };
         lifecycle_runner.run(stages).await?;
 
@@ -3664,7 +3704,7 @@ mod test {
         DevContainerBuildMode, DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
         devcontainer_api::{DevContainerError, DevContainerUp},
-        devcontainer_json::MountDefinition,
+        devcontainer_json::{MountDefinition, UserEnvProbe},
         devcontainer_manifest::{
             ConfigStatus, DevContainerManifest, DockerBuildResources, DockerComposeResources,
             DockerInspect, dockerfile_inject_alias, escape_compose_interpolation,
@@ -7704,6 +7744,103 @@ chmod +x ./install.sh
     }
 
     #[gpui::test]
+    async fn test_lifecycle_commands_run_with_the_environment_of_the_user_shell(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-user-env-probe-test",
+                "image": "test_image:latest",
+                "remoteEnv": { "EDITOR": "zed --wait" },
+                "onCreateCommand": "npm install"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_user_environment(&[
+            ("PATH", "/home/node/.nvm/bin:/usr/bin"),
+            ("NVM_DIR", "/home/node/.nvm"),
+            ("EDITOR", "vi"),
+        ]);
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let exec_commands = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap();
+        let environment = &exec_commands.first().expect("onCreateCommand ran").env;
+        assert_eq!(
+            environment.get("PATH").map(String::as_str),
+            Some("/home/node/.nvm/bin:/usr/bin"),
+            "the shell of the user knows where its tools are"
+        );
+        assert_eq!(
+            environment.get("NVM_DIR").map(String::as_str),
+            Some("/home/node/.nvm")
+        );
+        assert_eq!(
+            environment.get("EDITOR").map(String::as_str),
+            Some("zed --wait"),
+            "remoteEnv overrides the environment of the shell"
+        );
+        assert_eq!(
+            *test_dependencies
+                .docker
+                .user_environment_probes
+                .lock()
+                .unwrap(),
+            [UserEnvProbe::LoginInteractiveShell]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_user_env_probe_comes_from_the_configuration_or_the_image(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        for (configuration, expected_probe) in [
+            (r#""userEnvProbe": "none","#, UserEnvProbe::None),
+            ("", UserEnvProbe::LoginShell),
+        ] {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_default_devcontainer_manifest(
+                    cx,
+                    &format!(
+                        r#"{{
+                            "name": "cli-user-env-probe-source-test",
+                            "image": "test_image:latest",
+                            {configuration}
+                            "onCreateCommand": "npm install"
+                        }}"#
+                    ),
+                )
+                .await
+                .unwrap();
+            test_dependencies.docker.set_metadata(
+                "test_image:latest",
+                r#"[{ "userEnvProbe": "interactiveShell" }, { "userEnvProbe": "loginShell" }]"#,
+            );
+
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+
+            assert_eq!(
+                *test_dependencies
+                    .docker
+                    .user_environment_probes
+                    .lock()
+                    .unwrap(),
+                [expected_probe]
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_named_initialize_commands_run_in_parallel(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
@@ -8607,6 +8744,8 @@ RUN echo $RUBY_VERSION2
         /// containers with these IDs.
         metadata_overrides: Mutex<HashMap<String, Vec<HashMap<String, Value>>>>,
         running_container_ids: Mutex<Vec<String>>,
+        user_environment: Mutex<HashMap<String, String>>,
+        user_environment_probes: Mutex<Vec<UserEnvProbe>>,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
@@ -8630,6 +8769,8 @@ RUN echo $RUBY_VERSION2
                 most_concurrent_execs: AtomicUsize::new(0),
                 metadata_overrides: Mutex::new(HashMap::new()),
                 running_container_ids: Mutex::new(Vec::new()),
+                user_environment: Mutex::new(HashMap::new()),
+                user_environment_probes: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
                 removed_container_ids: Mutex::new(Vec::new()),
@@ -8670,6 +8811,13 @@ RUN echo $RUBY_VERSION2
                 id.to_string(),
                 serde_json_lenient::from_str(metadata).expect("valid metadata"),
             );
+        }
+
+        fn set_user_environment(&self, environment: &[(&str, &str)]) {
+            *self.user_environment.lock().unwrap() = environment
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
         }
 
         fn set_running(&self, container_id: &str) {
@@ -9061,6 +9209,15 @@ RUN echo $RUBY_VERSION2
             .await;
             self.running_execs.fetch_sub(1, Ordering::SeqCst);
             Ok(())
+        }
+        async fn probe_user_environment(
+            &self,
+            _container_id: &str,
+            _user: &str,
+            probe: UserEnvProbe,
+        ) -> Result<HashMap<String, String>, DevContainerError> {
+            self.user_environment_probes.lock().unwrap().push(probe);
+            Ok(self.user_environment.lock().unwrap().clone())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
             Err(DevContainerError::DockerNotAvailable)
