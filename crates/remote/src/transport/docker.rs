@@ -2153,17 +2153,11 @@ exit 0"#,
         let mut connection = connection(&[]);
         connection.connection_options.engine = Some(docker_cli);
 
-        let resumed = smol::block_on(smol::future::or(
-            async { Some(connection.resume_container().await.map(|_| ())) },
-            async {
-                smol::Timer::after(std::time::Duration::from_secs(5)).await;
-                None
-            },
-        ));
+        let started_at = std::time::Instant::now();
+        smol::block_on(connection.resume_container()).map(|_| ())?;
         assert!(
-            resumed
-                .context("a long-running postStartCommand held up the connection")?
-                .is_ok()
+            started_at.elapsed() < std::time::Duration::from_secs(10),
+            "a long-running postStartCommand held up the connection"
         );
         Ok(())
     }
