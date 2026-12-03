@@ -332,9 +332,11 @@ pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, 
 
 impl DevContainer {
     /// The last lifecycle command to finish before the editor connects.
-    pub(crate) fn wait_for(&self) -> LifecycleCommand {
+    /// `inherited` is the one named by the image metadata, if any.
+    pub(crate) fn wait_for(&self, inherited: Option<LifecycleCommand>) -> LifecycleCommand {
         self.wait_for
             .clone()
+            .or(inherited)
             .unwrap_or(LifecycleCommand::UpdateContentCommand)
     }
 

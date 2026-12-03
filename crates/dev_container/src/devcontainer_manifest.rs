@@ -946,7 +946,18 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             push_unique_string(&mut security_opt, &opt);
         }
 
-        let entrypoint_script = if dev_container.override_command() {
+        // The last metadata entry that sets it wins, and the configuration
+        // comes after the image.
+        let override_command = dev_container
+            .override_command
+            .or_else(|| {
+                metadata_entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.get("overrideCommand")?.as_bool())
+            })
+            .unwrap_or_else(|| dev_container.override_command());
+        let entrypoint_script = if override_command {
             let mut entrypoint_script_lines = vec![
                 "echo Container started".to_string(),
                 "trap \"exit 0\" 15".to_string(),
@@ -2492,7 +2503,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
-        let wait_for = self.dev_container().wait_for();
+        let metadata = existing_container
+            .and_then(|container| container.config.labels.metadata.as_deref())
+            .unwrap_or_else(|| self.root_image_metadata());
+        let inherited_wait_for = metadata
+            .iter()
+            .rev()
+            .find_map(|entry| serde_json_lenient::from_value(entry.get("waitFor")?.clone()).ok());
+        let wait_for = self.dev_container().wait_for(inherited_wait_for);
         let awaited_count = stages
             .iter()
             .take_while(|(hook, _)| wait_for.waits_for(*hook))
@@ -7014,9 +7032,7 @@ chmod +x ./install.sh
     }
 
     #[gpui::test]
-    async fn test_existing_container_uses_the_remote_env_of_its_metadata(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_existing_container_uses_the_remote_env_of_its_metadata(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
             cx,
@@ -7051,6 +7067,75 @@ chmod +x ./install.sh
                 .get("CARGO_HOME")
                 .map(String::as_str),
             Some("/usr/local/cargo")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_image_metadata_can_keep_the_command_of_the_image(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-override-command-test",
+                "image": "test_image:latest"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[{ "overrideCommand": true }, { "overrideCommand": false }]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let docker_commands = test_dependencies
+            .command_runner
+            .commands_by_program("docker");
+        let docker_run_command = docker_commands
+            .iter()
+            .find(|command| {
+                command
+                    .args
+                    .first()
+                    .is_some_and(|argument| argument == "run")
+            })
+            .expect("the container is run");
+        assert!(
+            !docker_run_command
+                .args
+                .contains(&"--entrypoint".to_string()),
+            "the image asks to keep its command: {:?}",
+            docker_run_command.args
+        );
+    }
+
+    #[gpui::test]
+    async fn test_image_metadata_can_name_the_command_to_wait_for(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-wait-for-test",
+                "image": "test_image:latest",
+                "postCreateCommand": "echo post-created"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[{ "waitFor": "postCreateCommand" }]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            ["'/bin/sh' '-c' 'echo post-created'"],
+            "the command is not left to run in the background"
         );
     }
 
