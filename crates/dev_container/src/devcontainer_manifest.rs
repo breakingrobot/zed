@@ -2194,7 +2194,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 "--security-opt=label=disable",
                 &mut command,
             );
-            run_if_missing("--userns", "--userns=keep-id", &mut command);
+            // Mapping the host user onto itself only helps a non-root remote
+            // user, and conflicts with ID mappings the configuration asks for.
+            let remote_user = get_remote_user_from_config(&build_resources.image, self)?;
+            let maps_ids = run_args
+                .iter()
+                .any(|arg| arg.starts_with("--uidmap") || arg.starts_with("--gidmap"));
+            if !maps_ids && remote_user != "root" && remote_user != "0" {
+                run_if_missing("--userns", "--userns=keep-id", &mut command);
+            }
         }
 
         run_if_missing("--sig-proxy", "--sig-proxy=false", &mut command);
@@ -5036,6 +5044,38 @@ chmod +x ./install.sh
 
         assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
         assert!(arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_podman_keeps_the_user_namespace_of_a_root_remote_user(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "podman",
+            EngineKind::Podman,
+            r#"{ "name": "cli-engine-test", "image": "test_image:latest", "remoteUser": "root" }"#,
+        )
+        .await;
+
+        assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
+        assert!(!arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_podman_respects_user_namespace_mappings_from_run_args(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "podman",
+            EngineKind::Podman,
+            r#"{
+                "name": "cli-engine-test",
+                "image": "test_image:latest",
+                "remoteUser": "vscode",
+                "runArgs": ["--uidmap=0:1000:1", "--gidmap", "0:1000:1"]
+            }"#,
+        )
+        .await;
+
+        assert!(!arguments.contains(&"--userns=keep-id".to_string()));
     }
 
     #[cfg(not(target_os = "windows"))]
