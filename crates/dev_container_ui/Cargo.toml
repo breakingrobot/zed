@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
+futures.workspace = true
 dev_container.workspace = true
 gpui.workspace = true
 log.workspace = true

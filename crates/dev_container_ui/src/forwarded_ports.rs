@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, SharedString, Task, WeakEntity, Window, actions,
+    FocusHandle, Focusable, SharedString, Task, TaskExt as _, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate};
 use remote::{ForwardedPort, RemoteConnection, RemoteConnectionOptions};
@@ -12,7 +13,12 @@ use ui::{
     KeyBinding, Label, LabelCommon, LabelSize, ListItem, ListItemSpacing, ParentElement, Render,
     Styled, Toggleable, Tooltip, h_flex, rems_from_px, v_flex,
 };
-use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr};
+use workspace::{
+    ModalView, Workspace,
+    notifications::{
+        DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
+    },
+};
 
 actions!(
     projects,
@@ -31,6 +37,7 @@ pub(crate) fn init(cx: &mut App) {
         if !is_dev_container {
             return;
         }
+        announce_detected_ports(workspace, cx);
         workspace.register_action(|workspace, _: &ForwardPort, window, cx| {
             let Some(connection) = workspace
                 .project()
@@ -46,6 +53,63 @@ pub(crate) fn init(cx: &mut App) {
         });
     })
     .detach();
+}
+
+fn local_url(forwarded: &ForwardedPort) -> String {
+    format!(
+        "{}://localhost:{}",
+        forwarded.protocol.scheme(),
+        forwarded.port
+    )
+}
+
+/// Tells the user about the ports that are forwarded because a program of
+/// the container started listening on them, or opens them in the browser
+/// when the configuration of the container asks for that.
+fn announce_detected_ports(workspace: &Workspace, cx: &mut Context<Workspace>) {
+    let Some(mut detected_ports) = workspace
+        .project()
+        .read(cx)
+        .remote_client()
+        .and_then(|client| client.read(cx).remote_connection())
+        .and_then(|connection| connection.detected_ports())
+    else {
+        return;
+    };
+    cx.spawn(async move |workspace, cx| {
+        while let Some(detected) = detected_ports.next().await {
+            let url = local_url(&detected.port);
+            if detected.open_in_browser {
+                cx.update(|cx| cx.open_url(&url));
+                continue;
+            }
+            let port = detected.port.port;
+            let message = match &detected.port.label {
+                Some(label) => format!(
+                    "{label} (port {port}) of the dev container is available on localhost:{port}."
+                ),
+                None => {
+                    format!("Port {port} of the dev container is available on localhost:{port}.")
+                }
+            };
+            struct PortDetected;
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_notification(
+                    NotificationId::composite::<PortDetected>(usize::from(port)),
+                    cx,
+                    |cx| {
+                        cx.new(|cx| {
+                            MessageNotification::new(message, cx)
+                                .primary_message("Open in Browser")
+                                .primary_on_click(move |_, cx| cx.open_url(&url))
+                        })
+                    },
+                );
+            })?;
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
 }
 
 struct ForwardedPortsModal {
@@ -204,11 +268,7 @@ impl PickerDelegate for ForwardedPortsDelegate {
                         self.stop_forwarding(forwarded.port, window, cx);
                     }
                 } else {
-                    cx.open_url(&format!(
-                        "{}://localhost:{}",
-                        forwarded.protocol.scheme(),
-                        forwarded.port
-                    ));
+                    cx.open_url(&local_url(&forwarded));
                     self.dismissed(window, cx);
                 }
             }

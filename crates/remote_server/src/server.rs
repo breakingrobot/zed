@@ -1,5 +1,6 @@
 mod global_skills;
 mod headless_project;
+mod listening_ports;
 mod tcp;
 
 #[cfg(test)]
@@ -96,6 +97,8 @@ pub enum Commands {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Writes the TCP ports that are listened on each time they change.
+    ListeningPorts,
     #[cfg(unix)]
     Exec,
     /// Serves SSH agent requests on a socket, relaying them over stdio to
@@ -183,6 +186,7 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             identifier,
             reconnect,
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
+        Commands::ListeningPorts => listening_ports::report(),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
         #[cfg(unix)]
