@@ -7,7 +7,7 @@ use util::command::Command;
 use crate::{
     command_json::{evaluate_json_command, evaluate_yaml_command},
     devcontainer_api::DevContainerError,
-    devcontainer_json::MountDefinition,
+    devcontainer_json::{MountDefinition, UserEnvProbe},
     devcontainer_manifest::command_to_shell_string,
 };
 
@@ -398,6 +398,33 @@ impl DockerClient for Docker {
 
         Ok(())
     }
+    async fn probe_user_environment(
+        &self,
+        container_id: &str,
+        user: &str,
+        probe: UserEnvProbe,
+    ) -> Result<HashMap<String, String>, DevContainerError> {
+        let shell_flags = match probe {
+            UserEnvProbe::None => return Ok(HashMap::new()),
+            UserEnvProbe::InteractiveShell => "-ic",
+            UserEnvProbe::LoginShell => "-lc",
+            UserEnvProbe::LoginInteractiveShell => "-lic",
+        };
+        // Startup files may print anything, so the environment is delimited.
+        let script = format!(
+            r#"shell=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)
+[ -x "$shell" ] || shell=/bin/sh
+exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/environ; echo {USER_ENVIRONMENT_MARKER}'"#
+        );
+        let mut command = Command::new(&self.docker_cli);
+        command.args(&["exec", "-u", user, container_id, "sh", "-c", &script]);
+
+        let output = command.output().await.map_err(|e| {
+            log::error!("Error probing the user environment: {e}");
+            DevContainerError::ContainerNotValid(container_id.to_string())
+        })?;
+        Ok(parse_user_environment(&output.stdout))
+    }
     async fn start_container(&self, id: &str) -> Result<(), DevContainerError> {
         let mut command = Command::new(&self.docker_cli);
 
@@ -504,6 +531,14 @@ pub(crate) trait DockerClient: Send + Sync {
         env: &HashMap<String, String>,
         inner_command: Command,
     ) -> Result<(), DevContainerError>;
+    /// The environment the shell of `user` sets up in the container, which is
+    /// where tools installed for that user are put on the `PATH`.
+    async fn probe_user_environment(
+        &self,
+        container_id: &str,
+        user: &str,
+        probe: UserEnvProbe,
+    ) -> Result<HashMap<String, String>, DevContainerError>;
     async fn start_container(&self, id: &str) -> Result<(), DevContainerError>;
     async fn find_process_by_filters(
         &self,
@@ -513,6 +548,27 @@ pub(crate) trait DockerClient: Send + Sync {
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
     fn docker_cli(&self) -> String;
+}
+
+const USER_ENVIRONMENT_MARKER: &str = "zed-user-environment-73c1f6c2";
+
+/// Reads the output of the script run by `probe_user_environment`.
+fn parse_user_environment(output: &[u8]) -> HashMap<String, String> {
+    let output = String::from_utf8_lossy(output);
+    let marker = format!("{USER_ENVIRONMENT_MARKER}\n");
+    let Some((_, environment)) = output.split_once(&marker) else {
+        return HashMap::new();
+    };
+    let Some((environment, _)) = environment.rsplit_once(&marker) else {
+        return HashMap::new();
+    };
+    environment
+        .split('\0')
+        .filter_map(|variable| variable.split_once('='))
+        // These describe the probing shell itself, not the user's setup.
+        .filter(|(name, _)| !matches!(*name, "PWD" | "OLDPWD" | "SHLVL" | "_"))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
 }
 
 fn deserialize_environment<'de, D>(
@@ -889,6 +945,42 @@ mod test {
                 OsStr::new(given_id)
             ]
         )
+    }
+
+    #[test]
+    fn reads_the_user_environment_between_the_markers() {
+        let output = [
+            "Welcome to the dev container!\n",
+            "zed-user-environment-73c1f6c2\n",
+            "PATH=/home/node/.nvm/bin:/usr/bin\0",
+            "PROMPT=line one\nline two\0",
+            "LS_COLORS=di=01;34:ln=01;36\0",
+            "EMPTY=\0",
+            "PWD=/home/node\0OLDPWD=/\0SHLVL=1\0_=/usr/bin/cat\0",
+            "zed-user-environment-73c1f6c2\n",
+            "logout\n",
+        ]
+        .concat();
+
+        let mut environment: Vec<(String, String)> =
+            super::parse_user_environment(output.as_bytes())
+                .into_iter()
+                .collect();
+        environment.sort();
+
+        assert_eq!(
+            environment,
+            [
+                ("EMPTY".to_string(), String::new()),
+                ("LS_COLORS".to_string(), "di=01;34:ln=01;36".to_string()),
+                (
+                    "PATH".to_string(),
+                    "/home/node/.nvm/bin:/usr/bin".to_string()
+                ),
+                ("PROMPT".to_string(), "line one\nline two".to_string()),
+            ]
+        );
+        assert!(super::parse_user_environment(b"sh: 1: getent: not found\n").is_empty());
     }
 
     #[cfg(not(target_os = "windows"))]
