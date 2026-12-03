@@ -104,7 +104,7 @@ Files are linked from your workspace into the container according to the dev con
 
 The ports listed in `forwardPorts` are reachable on `localhost` of the machine Zed runs on, wherever the container engine runs: on that machine, on a remote machine or in WSL.
 Zed listens on the same local port and relays each connection into the container, unless the port is already served locally, as it is when the container engine publishes it there.
-Ports of other Docker Compose services (`"service:port"`) are not relayed.
+A port of another Docker Compose service, written `"service:port"` (for example `"db:5432"`), is reached through the dev container and made available on the same port of `localhost`.
 
 To forward another port while you work, run {#action projects::ForwardPort} from the command palette and enter the port.
 The same command lists the forwarded ports: confirm one to open it in your browser, or stop forwarding it with {#kb menu::SecondaryConfirm}.
