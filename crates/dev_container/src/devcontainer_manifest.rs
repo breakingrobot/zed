@@ -27,8 +27,10 @@ use crate::{
         DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
-    get_oci_token,
-    oci::{TokenResponse, download_feature_tarball, download_oci_tarball, get_oci_manifest},
+    oci::{
+        TokenResponse, download_feature_tarball, download_oci_tarball, get_oci_manifest,
+        get_oci_token_with_credentials,
+    },
     safe_id_lower,
 };
 
@@ -443,6 +445,33 @@ impl DevContainerManifest {
         }
     }
 
+    /// The credentials that `docker login` saved for a registry, with which
+    /// the Features that are not public can be fetched.
+    async fn registry_credentials(&self, registry: &str) -> Option<String> {
+        let config_path = util::paths::home_dir().join(".docker").join("config.json");
+        if !self.fs.is_file(&config_path).await {
+            return None;
+        }
+        let contents = self.fs.load(&config_path).await.log_err()?;
+        let config: serde_json_lenient::Value = serde_json_lenient::from_str(&contents)
+            .map_err(|error| log::warn!("Ignoring {config_path:?}: {error}"))
+            .ok()?;
+        config
+            .get("auths")?
+            .as_object()?
+            .iter()
+            .find_map(|(server, login)| {
+                let host = server
+                    .strip_prefix("https://")
+                    .or_else(|| server.strip_prefix("http://"))
+                    .unwrap_or(server);
+                let host = host.split_once('/').map_or(host, |(host, _)| host);
+                (host == registry)
+                    .then(|| login.get("auth")?.as_str().map(String::from))
+                    .flatten()
+            })
+    }
+
     /// The digest of the manifest that the lockfile next to the configuration
     /// pins a Feature to, so that everyone gets the same version of it.
     ///
@@ -504,13 +533,18 @@ impl DevContainerManifest {
                 );
                 DevContainerError::DevContainerParseFailed
             })?;
-            let TokenResponse { token } =
-                get_oci_token(&oci_ref.registry, &oci_ref.path, &self.http_client)
-                    .await
-                    .map_err(|e| {
-                        log::error!("Failed to get OCI token for feature '{}': {e}", feature_ref);
-                        DevContainerError::ResourceFetchFailed
-                    })?;
+            let credentials = self.registry_credentials(&oci_ref.registry).await;
+            let TokenResponse { token } = get_oci_token_with_credentials(
+                &oci_ref.registry,
+                &oci_ref.path,
+                credentials.as_deref(),
+                &self.http_client,
+            )
+            .await
+            .map_err(|e| {
+                log::error!("Failed to get OCI token for feature '{}': {e}", feature_ref);
+                DevContainerError::ResourceFetchFailed
+            })?;
             let locked_digest = self.locked_feature_digest(feature_ref).await;
             let manifest = get_oci_manifest(
                 &oci_ref.registry,
@@ -7890,6 +7924,74 @@ chmod +x ./install.sh
             })
             .collect();
         assert_eq!(executed, ["echo tooling-from-tarball"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_logs_in_to_the_registry_of_a_feature_with_the_docker_credentials(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        // Stands for a registry that only gives tokens to `user:secret`.
+        let public_registry = fake_http_client();
+        let private_registry = FakeHttpClient::create(move |request| {
+            let public_registry = public_registry.clone();
+            async move {
+                let authorization = request
+                    .headers()
+                    .get("Authorization")
+                    .and_then(|authorization| authorization.to_str().ok());
+                if request.uri().path() == "/token"
+                    && authorization != Some("Basic dXNlcjpzZWNyZXQ=")
+                {
+                    return Ok(http::Response::builder()
+                        .status(401)
+                        .body(AsyncBody::from("unauthorized".to_string()))
+                        .unwrap());
+                }
+                public_registry.send(request).await
+            }
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::paths::home_dir().join(".docker"),
+            serde_json::json!({
+                "config.json": r#"{
+                    "auths": {
+                        "https://index.docker.io/v1/": { "auth": "b3RoZXI6b3RoZXI=" },
+                        "ghcr.io": { "auth": "dXNlcjpzZWNyZXQ=" }
+                    }
+                }"#,
+            }),
+        )
+        .await;
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            fs,
+            private_registry,
+            Arc::new(FakeDocker::new()),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{
+                "name": "cli-private-feature-test",
+                "image": "test_image:latest",
+                "features": { "ghcr.io/devcontainers/features/aws-cli:1": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let installed_features: Vec<String> = test_dependencies
+            .fs
+            .files()
+            .iter()
+            .filter(|path| path.ends_with("devcontainer-features-install.sh"))
+            .filter_map(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(installed_features, ["aws-cli_0"]);
     }
 
     #[cfg(not(target_os = "windows"))]

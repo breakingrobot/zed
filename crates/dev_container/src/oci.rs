@@ -37,11 +37,27 @@ pub(crate) async fn get_oci_token(
     repository_path: &str,
     client: &Arc<dyn HttpClient>,
 ) -> Result<TokenResponse, String> {
+    get_oci_token_with_credentials(registry, repository_path, None, client).await
+}
+
+/// Gets a bearer token like [`get_oci_token`], logging in with `credentials`
+/// when the registry has some: the base64 encoding of `user:password`, as
+/// `docker login` saves it.
+pub(crate) async fn get_oci_token_with_credentials(
+    registry: &str,
+    repository_path: &str,
+    credentials: Option<&str>,
+    client: &Arc<dyn HttpClient>,
+) -> Result<TokenResponse, String> {
     let url = format!(
         "https://{registry}/token?service={registry}&scope=repository:{repository_path}:pull",
     );
     log::debug!("Fetching OCI token from: {}", url);
-    get_deserialized_response("", &url, client)
+    let authorization = match credentials {
+        Some(credentials) => format!("Basic {credentials}"),
+        None => "Bearer ".to_string(),
+    };
+    get_authorized_response(&authorization, &url, client)
         .await
         .map_err(|e| {
             log::error!("OCI token request failed for {}: {e}", url);
@@ -186,8 +202,19 @@ pub(crate) async fn get_deserialized_response<T>(
 where
     T: for<'de> Deserialize<'de>,
 {
+    get_authorized_response(&format!("Bearer {token}"), url, client).await
+}
+
+async fn get_authorized_response<T>(
+    authorization: &str,
+    url: &str,
+    client: &Arc<dyn HttpClient>,
+) -> Result<T, String>
+where
+    T: for<'de> Deserialize<'de>,
+{
     let request = match Request::get(url)
-        .header("Authorization", format!("Bearer {}", token))
+        .header("Authorization", authorization)
         .header("Accept", "application/vnd.oci.image.manifest.v1+json")
         .body(AsyncBody::default())
     {

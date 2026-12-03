@@ -56,6 +56,8 @@ The commands after it keep running in the background, so a `postStartCommand` th
 
 When a `devcontainer-lock.json` file sits next to `devcontainer.json`, Zed installs the version of each Feature that the lockfile pins, rather than the newest version its reference matches. Zed does not write or update that file.
 
+Zed fetches the Features of a private registry with the credentials that `docker login` saved for it in `~/.docker/config.json`. Credentials that are kept in a credential helper are not used.
+
 ## Git
 
 When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own.
