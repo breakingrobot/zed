@@ -844,6 +844,30 @@ impl DevContainerManifest {
             fetched_features.push(Some((feature_ref, options, feature_dir, feature_json)));
         }
 
+        // A Feature that was renamed is still named by its former ids in the
+        // `installsAfter` of other Features and in configurations.
+        let renamed_features: HashMap<String, &str> = fetched_features
+            .iter()
+            .flatten()
+            .flat_map(|(feature_ref, _, _, feature_json)| {
+                let current_ref = feature_ref_without_version(feature_ref);
+                let namespace = current_ref
+                    .rsplit_once('/')
+                    .map_or("", |(namespace, _id)| namespace);
+                feature_json
+                    .legacy_ids
+                    .iter()
+                    .map(move |legacy_id| (format!("{namespace}/{legacy_id}"), current_ref))
+            })
+            .collect();
+        let current_feature_ref = |feature_ref: &String| {
+            renamed_features
+                .get(feature_ref_without_version(feature_ref))
+                .map_or_else(
+                    || feature_ref.clone(),
+                    |current_ref| current_ref.to_string(),
+                )
+        };
         let install_order = feature_install_order(
             &fetched_features
                 .iter()
@@ -853,15 +877,17 @@ impl DevContainerManifest {
                         .depends_on
                         .keys()
                         .chain(&feature_json.installs_after)
-                        .cloned()
+                        .map(current_feature_ref)
                         .collect();
                     (feature_ref.as_str(), installed_first)
                 })
                 .collect::<Vec<_>>(),
-            dev_container
+            &dev_container
                 .override_feature_install_order
-                .as_deref()
-                .unwrap_or_default(),
+                .iter()
+                .flatten()
+                .map(current_feature_ref)
+                .collect::<Vec<_>>(),
         );
 
         for (index, fetched_index) in install_order.into_iter().enumerate() {
@@ -7983,6 +8009,66 @@ chmod +x ./install.sh
             })
             .collect();
         assert_eq!(installed, ["beta", "gamma", "alpha"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_features_after_the_ones_they_name_by_a_legacy_id(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-legacy-ids-test",
+                "image": "test_image:latest",
+                "features": { "./alpha": {}, "./beta": {}, "./zeta": {} },
+                "overrideFeatureInstallOrder": ["./formerly-beta"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        let feature = |id: &str, legacy_ids: &[&str], installs_after: &[&str]| {
+            serde_json::json!({
+                "devcontainer-feature.json": serde_json::json!({
+                    "id": id,
+                    "version": "1.0.0",
+                    "legacyIds": legacy_ids,
+                    "installsAfter": installs_after,
+                    "onCreateCommand": format!("echo {id}"),
+                })
+                .to_string(),
+                "install.sh": "#!/bin/sh\nset -e",
+            })
+        };
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({
+                    "alpha": feature("alpha", &[], &["./formerly-zeta:1"]),
+                    "beta": feature("beta", &["formerly-beta"], &[]),
+                    "zeta": feature("zeta", &["first-zeta", "formerly-zeta"], &[]),
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let installed: Vec<String> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exec| {
+                let script = exec._inner_command.get_args().last()?.to_string_lossy();
+                Some(script.strip_prefix("echo ")?.to_string())
+            })
+            .collect();
+        assert_eq!(installed, ["beta", "zeta", "alpha"]);
     }
 
     #[cfg(not(target_os = "windows"))]

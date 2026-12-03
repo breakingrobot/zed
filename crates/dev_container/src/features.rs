@@ -48,6 +48,9 @@ pub(crate) struct DevContainerFeatureJson {
     pub(crate) post_create_command: Option<Value>,
     pub(crate) post_start_command: Option<Value>,
     pub(crate) post_attach_command: Option<Value>,
+    /// The names this Feature had before it was renamed.
+    #[serde(default)]
+    pub(crate) legacy_ids: Vec<String>,
     /// The Features this one needs, with the options to install them with
     /// when nothing else asks for them.
     #[serde(default)]
