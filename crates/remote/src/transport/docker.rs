@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use collections::HashMap;
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use semver::Version as SemanticVersion;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
@@ -26,7 +26,7 @@ use util::{
 
 use futures::channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
 use futures::future::{self, Either};
-use futures::{FutureExt as _, StreamExt, TryStreamExt};
+use futures::{AsyncBufReadExt as _, FutureExt as _, StreamExt, TryStreamExt};
 use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
@@ -154,7 +154,10 @@ struct PortForwards {
     /// The tasks relaying connections, by port.
     relayed: BTreeMap<u16, Task<()>>,
     /// The declared ports that something else serves on this machine.
-    served_locally: std::collections::BTreeSet<u16>,
+    served_locally: BTreeSet<u16>,
+    /// The ports that were forwarded because a program listens on them.
+    detected: BTreeSet<u16>,
+    detection: Option<Task<()>>,
 }
 
 /// How long a forwarded connection waits for the port to accept it.
@@ -252,6 +255,11 @@ impl DockerExecConnection {
             .await?,
         );
         this.start_port_forwards().await;
+        if this.path_style() != PathStyle::Windows
+            && let Err(error) = this.forward_detected_ports()
+        {
+            log::warn!("Not forwarding the ports that are listened on: {error:#}");
+        }
 
         Ok(this)
     }
@@ -848,6 +856,114 @@ impl DockerExecConnection {
     /// Makes the ports the container asks to forward reachable on this
     /// machine. A port that cannot be listened on is taken to be served
     /// already, as it is when a container engine running here publishes it.
+    /// Makes the ports that programs of the container start listening on
+    /// reachable on this machine, for as long as they are listened on. The
+    /// remote server writes the ports each time they change.
+    fn forward_detected_ports(&self) -> Result<()> {
+        let remote_server = self.remote_server_commands()?;
+        let template = remote_server.command(vec!["listening-ports".to_string()])?;
+        let mut command = util::command::new_command(template.program);
+        command
+            .args(template.args)
+            .envs(template.env)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = command
+            .spawn()
+            .context("asking the remote server for the ports that are listened on")?;
+        let output = process
+            .stdout
+            .take()
+            .context("the remote server has no output")?;
+        let declared: BTreeSet<u16> = self
+            .forward_ports
+            .iter()
+            .map(|target| target.port)
+            .collect();
+        let ports_attributes = self.ports_attributes.clone();
+        let port_forwards = self.port_forwards.clone();
+        let executor = self.executor.clone();
+        let detection = self.executor.spawn(async move {
+            // The remote server stops when its input is closed, which
+            // dropping the process with this task does.
+            let _process = process;
+            let mut lines = futures::io::BufReader::new(output).lines();
+            while let Some(Ok(line)) = lines.next().await {
+                let listening: BTreeSet<u16> = line
+                    .split_whitespace()
+                    .filter_map(|port| port.parse().ok())
+                    .collect();
+                let (closed, opened) = {
+                    let mut port_forwards = port_forwards.lock();
+                    let closed: Vec<u16> = port_forwards
+                        .detected
+                        .difference(&listening)
+                        .copied()
+                        .collect();
+                    for port in &closed {
+                        port_forwards.detected.remove(port);
+                        port_forwards.relayed.remove(port);
+                    }
+                    let opened: Vec<u16> = listening
+                        .iter()
+                        .copied()
+                        .filter(|port| {
+                            !declared.contains(port)
+                                && !port_forwards.detected.contains(port)
+                                && !port_forwards.relayed.contains_key(port)
+                                && ports_attributes.forwards_when_detected(*port)
+                        })
+                        .collect();
+                    // A port the user stops forwarding stays stopped until
+                    // it is listened on anew.
+                    port_forwards.detected.extend(opened.iter().copied());
+                    (closed, opened)
+                };
+                for port in closed {
+                    log::info!("Port {port} of the dev container is no longer listened on");
+                }
+                for port in opened {
+                    let address = SocketAddr::from(([127, 0, 0, 1], port)).to_string();
+                    let forwarded = match remote_server.command(vec![
+                        "tcp".to_string(),
+                        address,
+                        PORT_FORWARD_CONNECT_TIMEOUT.as_millis().to_string(),
+                    ]) {
+                        Ok(proxy_command) => {
+                            relay_port(port, proxy_command, &port_forwards, &executor).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match forwarded {
+                        Ok(()) => log::info!("Forwarding port {port} of the dev container"),
+                        Err(error) => log::info!("Not forwarding port {port}: {error:#}"),
+                    }
+                }
+            }
+        });
+        self.port_forwards.lock().detection = Some(detection);
+        Ok(())
+    }
+
+    fn remote_server_commands(&self) -> Result<RemoteServerCommands> {
+        let mut exec_arguments = vec![
+            "exec".to_string(),
+            "-u".to_string(),
+            self.connection_options.remote_user.clone(),
+        ];
+        push_environment(&mut exec_arguments, &self.connection_options.remote_env);
+        exec_arguments.push("-i".to_string());
+        exec_arguments.push(self.connection_options.container_id.clone());
+        exec_arguments.push(self.remote_binary_path()?);
+        Ok(RemoteServerCommands {
+            docker_cli: self.docker_cli().to_string(),
+            host: self.host.clone(),
+            exec_arguments,
+        })
+    }
+
     async fn start_port_forwards(&self) {
         for ForwardTarget { port, .. } in &self.forward_ports {
             match self.forward_port(*port).await {
@@ -1159,24 +1275,7 @@ impl RemoteConnection for DockerExecConnection {
         let proxy_command = self.port_forward_command(port);
         let port_forwards = self.port_forwards.clone();
         let executor = self.executor.clone();
-        async move {
-            let proxy_command = proxy_command?;
-            anyhow::ensure!(
-                !port_forwards.lock().relayed.contains_key(&port),
-                "port {port} is already forwarded"
-            );
-            let listener = smol::net::TcpListener::bind(("127.0.0.1", port))
-                .await
-                .with_context(|| format!("listening on local port {port}"))?;
-            let mut port_forwards = port_forwards.lock();
-            port_forwards.served_locally.remove(&port);
-            port_forwards.relayed.insert(
-                port,
-                executor.spawn(forward_connections(listener, proxy_command)),
-            );
-            Ok(())
-        }
-        .boxed()
+        async move { relay_port(port, proxy_command?, &port_forwards, &executor).await }.boxed()
     }
 
     fn stop_forwarding_port(&self, port: u16) {
@@ -1410,6 +1509,53 @@ struct ContainerMount {
 /// Serves every connection made to `listener` with a new process built from
 /// `proxy_command`, whose standard input and output are the two directions of
 /// the connection.
+/// Runs the remote server in the container for the tasks that outlive a
+/// borrow of the connection.
+#[derive(Clone)]
+struct RemoteServerCommands {
+    docker_cli: String,
+    host: Option<Arc<dyn RemoteConnection>>,
+    /// The arguments of the engine up to and including the remote server.
+    exec_arguments: Vec<String>,
+}
+
+impl RemoteServerCommands {
+    fn command(&self, arguments: Vec<String>) -> Result<CommandTemplate> {
+        let mut docker_arguments = self.exec_arguments.clone();
+        docker_arguments.extend(arguments);
+        docker_command_template(
+            &self.docker_cli,
+            self.host.as_ref(),
+            docker_arguments,
+            Interactive::No,
+        )
+    }
+}
+
+/// Listens on `port` of this machine and relays its connections through
+/// `proxy_command`.
+async fn relay_port(
+    port: u16,
+    proxy_command: CommandTemplate,
+    port_forwards: &Arc<parking_lot::Mutex<PortForwards>>,
+    executor: &BackgroundExecutor,
+) -> Result<()> {
+    anyhow::ensure!(
+        !port_forwards.lock().relayed.contains_key(&port),
+        "port {port} is already forwarded"
+    );
+    let listener = smol::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("listening on local port {port}"))?;
+    let mut port_forwards = port_forwards.lock();
+    port_forwards.served_locally.remove(&port);
+    port_forwards.relayed.insert(
+        port,
+        executor.spawn(forward_connections(listener, proxy_command)),
+    );
+    Ok(())
+}
+
 async fn forward_connections(listener: smol::net::TcpListener, proxy_command: CommandTemplate) {
     let mut connections = futures::stream::FuturesUnordered::new();
     loop {
@@ -1514,7 +1660,7 @@ fn forwarded_ports(labels: &HashMap<String, String>) -> Vec<ForwardTarget> {
 
 /// The `portsAttributes` and `otherPortsAttributes` a dev container was
 /// created with.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct PortsAttributes {
     by_ports: Vec<(RangeInclusive<u16>, PortAttributes)>,
     other: PortAttributes,
@@ -1524,6 +1670,7 @@ struct PortsAttributes {
 struct PortAttributes {
     label: Option<String>,
     protocol: PortProtocol,
+    ignored_when_detected: bool,
 }
 
 impl PortsAttributes {
@@ -1556,12 +1703,21 @@ impl PortsAttributes {
         ports_attributes
     }
 
-    fn describe(&self, port: u16, relayed: bool) -> ForwardedPort {
-        let attributes = self
-            .by_ports
+    fn attributes(&self, port: u16) -> &PortAttributes {
+        self.by_ports
             .iter()
             .find(|(ports, _)| ports.contains(&port))
-            .map_or(&self.other, |(_, attributes)| attributes);
+            .map_or(&self.other, |(_, attributes)| attributes)
+    }
+
+    /// Whether `onAutoForward` lets the port be forwarded once a program
+    /// listens on it.
+    fn forwards_when_detected(&self, port: u16) -> bool {
+        !self.attributes(port).ignored_when_detected
+    }
+
+    fn describe(&self, port: u16, relayed: bool) -> ForwardedPort {
+        let attributes = self.attributes(port);
         ForwardedPort {
             port,
             relayed,
@@ -1580,6 +1736,7 @@ impl PortAttributes {
                 Some("https") => PortProtocol::Https,
                 _ => PortProtocol::Http,
             },
+            ignored_when_detected: text("onAutoForward") == Some("ignore"),
         }
     }
 }
@@ -2823,6 +2980,74 @@ exit 0"#,
             );
             std::thread::yield_now();
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwards_the_ports_that_programs_of_the_container_listen_on() -> Result<()> {
+        let free_port = || -> Result<u16> {
+            Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port())
+        };
+        let (listening, closed, ignored) = (free_port()?, free_port()?, free_port()?);
+        let directory = tempfile::tempdir()?;
+        // Stands for the remote server, which writes the ports each time
+        // they change, until its input is closed.
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!(
+                "case \"$*\" in *listening-ports*) echo '{listening} {closed} {ignored}'; while [ ! -e \"$0.closed\" ]; do sleep 0.01; done; echo '{ignored} {listening}'; cat > /dev/null ;; esac\nexit 0"
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.ports_attributes = PortsAttributes::from_labels(&HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            serde_json::json!([{
+                "portsAttributes": { ignored.to_string(): { "onAutoForward": "ignore" } }
+            }])
+            .to_string(),
+        )]));
+
+        connection.forward_detected_ports()?;
+
+        let wait_for_relayed_ports = |mut expected: Vec<u16>| {
+            expected.sort();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                dispatcher.run_until_parked();
+                let relayed: Vec<u16> = connection
+                    .forwarded_ports()
+                    .into_iter()
+                    .filter(|forwarded| forwarded.relayed)
+                    .map(|forwarded| forwarded.port)
+                    .collect();
+                if relayed == expected {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected {expected:?} to be forwarded, got {relayed:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait_for_relayed_ports(vec![listening, closed]);
+        std::fs::write(format!("{docker_cli}.closed"), "")?;
+        wait_for_relayed_ports(vec![listening]);
+
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            calls,
+            ["exec -u user -i container_id /tmp/zed/remote-server listening-ports "]
+        );
         Ok(())
     }
 
