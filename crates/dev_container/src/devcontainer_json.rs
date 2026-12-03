@@ -435,6 +435,19 @@ pub(crate) enum LifecycleHook {
     PostAttach,
 }
 
+impl LifecycleHook {
+    /// The name of the property declaring the commands of this hook.
+    pub(crate) fn property_name(&self) -> &'static str {
+        match self {
+            LifecycleHook::OnCreate => "onCreateCommand",
+            LifecycleHook::UpdateContent => "updateContentCommand",
+            LifecycleHook::PostCreate => "postCreateCommand",
+            LifecycleHook::PostStart => "postStartCommand",
+            LifecycleHook::PostAttach => "postAttachCommand",
+        }
+    }
+}
+
 impl LifecycleCommand {
     /// Whether the commands of `hook` have to finish before the editor
     /// connects to the container, when this is the `waitFor` command.

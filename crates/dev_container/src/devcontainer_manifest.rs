@@ -2347,7 +2347,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
         let devcontainer_up = self.run_dev_container(build_resources).await?;
 
-        self.run_remote_scripts(&devcontainer_up, true, true)
+        self.run_remote_scripts(&devcontainer_up, None, true)
             .await?;
 
         Ok(devcontainer_up)
@@ -2355,10 +2355,20 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
     /// The commands to run at the given point of the container's lifecycle:
     /// those of the Features in installation order, then the configured ones.
+    /// The scripts to run for `hook`, in order. An existing container is
+    /// described by its own metadata, which already holds what its image, its
+    /// Features and its configuration declared when it was created.
     fn lifecycle_scripts(
         &self,
         hook: LifecycleHook,
+        existing_container: Option<&DockerInspect>,
     ) -> Result<Vec<LifecycleScript>, DevContainerError> {
+        if let Some(container_metadata) =
+            existing_container.and_then(|container| container.config.labels.metadata.as_deref())
+        {
+            return self.lifecycle_scripts_from_metadata(container_metadata, hook);
+        }
+
         let ConfigStatus::VariableParsed(config) = &self.config else {
             log::error!("Config not yet parsed, cannot proceed with remote scripts");
             return Err(DevContainerError::DevContainerScriptsFailed);
@@ -2370,22 +2380,54 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             LifecycleHook::PostStart => &config.post_start_command,
             LifecycleHook::PostAttach => &config.post_attach_command,
         };
+        let image_metadata = self
+            .root_image
+            .as_ref()
+            .and_then(|image| image.config.labels.metadata.as_deref())
+            .unwrap_or_default();
         Ok(self
-            .features
-            .iter()
-            .filter_map(|feature| feature.lifecycle_script(hook))
+            .lifecycle_scripts_from_metadata(image_metadata, hook)?
+            .into_iter()
+            .chain(
+                self.features
+                    .iter()
+                    .filter_map(|feature| feature.lifecycle_script(hook)),
+            )
             .chain(configured.clone())
             .collect())
+    }
+
+    fn lifecycle_scripts_from_metadata(
+        &self,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
+        hook: LifecycleHook,
+    ) -> Result<Vec<LifecycleScript>, DevContainerError> {
+        let mut scripts = Vec::new();
+        for entry in metadata {
+            let Some(value) = entry.get(hook.property_name()) else {
+                continue;
+            };
+            let mut value = value.clone();
+            self.substitute_nonremote_vars_in_value(&mut value)?;
+            match serde_json_lenient::from_value(value) {
+                Ok(script) => scripts.push(script),
+                Err(error) => log::warn!(
+                    "Skipping {} of the image metadata: {error}",
+                    hook.property_name()
+                ),
+            }
+        }
+        Ok(scripts)
     }
 
     async fn run_remote_scripts(
         &self,
         devcontainer_up: &DevContainerUp,
-        new_container: bool,
+        existing_container: Option<&DockerInspect>,
         container_started: bool,
     ) -> Result<(), DevContainerError> {
         let mut hooks = Vec::new();
-        if new_container {
+        if existing_container.is_none() {
             hooks.extend([
                 LifecycleHook::OnCreate,
                 LifecycleHook::UpdateContent,
@@ -2399,7 +2441,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
         let mut stages = Vec::new();
         for hook in hooks {
-            let scripts = self.lifecycle_scripts(hook)?;
+            let scripts = self.lifecycle_scripts(hook, existing_container)?;
             let commands: Vec<Vec<Command>> = match &devcontainer_up.started_at {
                 Some(started_at) if hook == LifecycleHook::PostStart => {
                     let commands: Vec<Command> = scripts
@@ -2512,7 +2554,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 remote_env,
             };
 
-            self.run_remote_scripts(&dev_container_up, false, container_started)
+            self.run_remote_scripts(&dev_container_up, Some(&docker_inspect), container_started)
                 .await?;
 
             Ok(Some(dev_container_up))
@@ -4122,8 +4164,19 @@ mod test {
             remote_env: HashMap::new(),
         };
 
+        let container_without_metadata = DockerInspect {
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+
         devcontainer_manifest
-            .run_remote_scripts(&devcontainer_up, false, false)
+            .run_remote_scripts(&devcontainer_up, Some(&container_without_metadata), false)
             .await
             .unwrap();
         cx.run_until_parked();
@@ -6800,6 +6853,90 @@ chmod +x ./install.sh
     }
 
     #[gpui::test]
+    async fn test_lifecycle_commands_of_the_image_run_before_the_configured_ones(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-hooks-test",
+                "image": "test_image:latest",
+                "postCreateCommand": "echo configured-post-create"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[
+                { "onCreateCommand": "echo image-create" },
+                { "postCreateCommand": { "tools": ["echo", "image-post-create"] } }
+            ]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            [
+                "'/bin/sh' '-c' 'echo image-create'",
+                "'echo' 'image-post-create'",
+                "'/bin/sh' '-c' 'echo configured-post-create'",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_existing_container_runs_the_lifecycle_commands_of_its_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-existing-container-hooks-test",
+                "image": "test_image:latest",
+                "postCreateCommand": "echo configured-post-create",
+                "postAttachCommand": "echo configured-attach"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "found_docker_ps",
+            r#"[
+                { "postAttachCommand": "echo image-attach" },
+                { "id": "./tooling", "postAttachCommand": ["echo", "feature-attach"] },
+                {
+                    "postCreateCommand": "echo configured-post-create",
+                    "postAttachCommand": "echo configured-attach"
+                }
+            ]"#,
+        );
+        test_dependencies.docker.set_running("found_docker_ps");
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest
+            .check_for_existing_devcontainer()
+            .await
+            .unwrap()
+            .expect("the container exists");
+        cx.run_until_parked();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            [
+                "'/bin/sh' '-c' 'echo image-attach'",
+                "'echo' 'feature-attach'",
+                "'/bin/sh' '-c' 'echo configured-attach'",
+            ]
+        );
+    }
+
+    #[gpui::test]
     async fn test_named_initialize_commands_run_in_parallel(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
@@ -7697,6 +7834,10 @@ RUN echo $RUBY_VERSION2
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
         running_execs: AtomicUsize,
         most_concurrent_execs: AtomicUsize,
+        /// Replaces the `devcontainer.metadata` label of the images and
+        /// containers with these IDs.
+        metadata_overrides: Mutex<HashMap<String, Vec<HashMap<String, Value>>>>,
+        running_container_ids: Mutex<Vec<String>>,
         podman: bool,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
@@ -7716,6 +7857,8 @@ RUN echo $RUBY_VERSION2
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
+                metadata_overrides: Mutex::new(HashMap::new()),
+                running_container_ids: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
             }
@@ -7740,9 +7883,31 @@ RUN echo $RUBY_VERSION2
         }
     }
 
-    #[async_trait]
-    impl DockerClient for FakeDocker {
-        async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
+    impl FakeDocker {
+        fn set_metadata(&self, id: &str, metadata: &str) {
+            self.metadata_overrides.lock().unwrap().insert(
+                id.to_string(),
+                serde_json_lenient::from_str(metadata).expect("valid metadata"),
+            );
+        }
+
+        fn set_running(&self, container_id: &str) {
+            self.running_container_ids
+                .lock()
+                .unwrap()
+                .push(container_id.to_string());
+        }
+
+        fn recorded_exec_commands(&self) -> Vec<String> {
+            self.exec_commands_recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|exec| super::command_to_shell_string(&exec._inner_command))
+                .collect()
+        }
+
+        fn default_inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {
                 return Ok(DockerInspect {
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc104"
@@ -7884,6 +8049,23 @@ RUN echo $RUBY_VERSION2
             }
 
             Err(DevContainerError::DockerNotAvailable)
+        }
+    }
+
+    #[async_trait]
+    impl DockerClient for FakeDocker {
+        async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
+            let mut inspect = self.default_inspect(id)?;
+            if let Some(metadata) = self.metadata_overrides.lock().unwrap().get(id) {
+                inspect.config.labels.metadata = Some(metadata.clone());
+            }
+            if self.running_container_ids.lock().unwrap().contains(id) {
+                inspect.state = Some(crate::docker::DockerState {
+                    running: true,
+                    started_at: None,
+                });
+            }
+            Ok(inspect)
         }
         async fn get_docker_compose_config(
             &self,
