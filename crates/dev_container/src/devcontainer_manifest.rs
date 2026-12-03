@@ -2345,18 +2345,22 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         remote_folder: &str,
     ) -> Result<(), DevContainerError> {
         for script in self.lifecycle_scripts(hook)? {
-            for (command_name, command) in script.script_commands() {
-                log::debug!("Running {hook:?} command {command_name}");
-                self.docker_client
-                    .run_docker_exec(
+            // The named commands of one script are independent of each other
+            // and run in parallel; scripts run one after the other.
+            let commands = script
+                .script_commands()
+                .into_iter()
+                .map(|(command_name, command)| {
+                    log::debug!("Running {hook:?} command {command_name}");
+                    self.docker_client.run_docker_exec(
                         &devcontainer_up.container_id,
                         remote_folder,
                         &devcontainer_up.remote_user,
                         &devcontainer_up.remote_env,
                         command,
                     )
-                    .await?;
-            }
+                });
+            futures::future::try_join_all(commands).await?;
         }
         Ok(())
     }
@@ -3438,7 +3442,11 @@ mod test {
         ffi::OsStr,
         path::{Path, PathBuf},
         process::{ExitStatus, Output},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Poll,
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -6659,6 +6667,81 @@ chmod +x ./install.sh
         }))
     }
 
+    #[gpui::test]
+    async fn test_named_lifecycle_commands_run_in_parallel(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-parallel-hooks-test",
+                "image": "test_image:latest",
+                "onCreateCommand": { "first": "echo 1", "second": "echo 2", "third": "echo 3" },
+                "postCreateCommand": { "fourth": "echo 4", "fifth": "echo 5" },
+                "postAttachCommand": "echo 6"
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            test_dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .unwrap()
+                .len(),
+            6
+        );
+        // The commands of one object run together, but one lifecycle stage
+        // finishes before the next one starts.
+        assert_eq!(
+            test_dependencies
+                .docker
+                .most_concurrent_execs
+                .load(Ordering::SeqCst),
+            3
+        );
+    }
+
+    #[gpui::test]
+    async fn test_named_initialize_commands_run_in_parallel(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-parallel-initialize-test",
+                "image": "test_image:latest",
+                "initializeCommand": { "first": "host-setup one", "second": "host-setup two" }
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest
+            .run_initialize_commands()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            test_dependencies
+                .command_runner
+                .commands_by_program("/bin/sh")
+                .len(),
+            2
+        );
+        assert_eq!(
+            test_dependencies
+                .command_runner
+                .most_concurrent_commands
+                .load(Ordering::SeqCst),
+            2
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_feature_lifecycle_commands_run_before_the_configured_ones(
@@ -7518,6 +7601,8 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct FakeDocker {
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
+        running_execs: AtomicUsize,
+        most_concurrent_execs: AtomicUsize,
         podman: bool,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
@@ -7535,6 +7620,8 @@ RUN echo $RUBY_VERSION2
                 podman: false,
                 has_buildx: true,
                 exec_commands_recorded: Mutex::new(Vec::new()),
+                running_execs: AtomicUsize::new(0),
+                most_concurrent_execs: AtomicUsize::new(0),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
             }
@@ -7878,17 +7965,33 @@ RUN echo $RUBY_VERSION2
             env: &HashMap<String, String>,
             inner_command: Command,
         ) -> Result<(), DevContainerError> {
-            let mut record = self
-                .exec_commands_recorded
+            self.exec_commands_recorded
                 .lock()
-                .expect("should be available");
-            record.push(RecordedExecCommand {
-                _container_id: container_id.to_string(),
-                _remote_folder: remote_folder.to_string(),
-                _user: user.to_string(),
-                env: env.clone(),
-                _inner_command: inner_command,
-            });
+                .expect("should be available")
+                .push(RecordedExecCommand {
+                    _container_id: container_id.to_string(),
+                    _remote_folder: remote_folder.to_string(),
+                    _user: user.to_string(),
+                    env: env.clone(),
+                    _inner_command: inner_command,
+                });
+
+            // Stay pending once, so commands started together overlap.
+            let running = self.running_execs.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_concurrent_execs
+                .fetch_max(running, Ordering::SeqCst);
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.running_execs.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
@@ -7930,12 +8033,16 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
+        running_commands: AtomicUsize,
+        most_concurrent_commands: AtomicUsize,
     }
 
     impl TestCommandRunner {
         fn new() -> Self {
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
+                running_commands: AtomicUsize::new(0),
+                most_concurrent_commands: AtomicUsize::new(0),
             }
         }
 
@@ -7952,15 +8059,33 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
-            let mut record = self.commands_recorded.lock().expect("poisoned");
+            self.commands_recorded
+                .lock()
+                .expect("poisoned")
+                .push(TestCommand {
+                    program: command.get_program().display().to_string(),
+                    args: command
+                        .get_args()
+                        .map(|a| a.display().to_string())
+                        .collect(),
+                });
 
-            record.push(TestCommand {
-                program: command.get_program().display().to_string(),
-                args: command
-                    .get_args()
-                    .map(|a| a.display().to_string())
-                    .collect(),
-            });
+            // Stay pending once, so commands started together overlap.
+            let running = self.running_commands.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_concurrent_commands
+                .fetch_max(running, Ordering::SeqCst);
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.running_commands.fetch_sub(1, Ordering::SeqCst);
 
             Ok(Output {
                 status: ExitStatus::default(),
