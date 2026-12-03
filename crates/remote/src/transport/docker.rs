@@ -181,6 +181,7 @@ impl DockerExecConnection {
                 AppCommitSha::try_global(cx),
             )
         });
+        this.start_container().await?;
         let remote_platform = this.check_remote_platform().await?;
 
         this.path_style = match remote_platform.os {
@@ -691,6 +692,15 @@ impl DockerExecConnection {
             .await
         })
         .await
+    }
+
+    /// The container of a project opened earlier may have been stopped since,
+    /// for instance by a reboot. Starting a running container does nothing.
+    async fn start_container(&self) -> Result<()> {
+        self.run_docker_command("start", &[&self.connection_options.container_id])
+            .await
+            .context("starting the dev container")?;
+        Ok(())
     }
 
     async fn run_docker_command(
@@ -1847,6 +1857,43 @@ mod tests {
         )?;
         assert_eq!(terminal.program, "host-shell");
         assert_eq!(terminal.args.get(2).map(String::as_str), Some("nerdctl"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn starts_the_container_before_using_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(directory.path(), "")?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+
+        smol::block_on(connection.start_container())?;
+
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(calls, ["start\ncontainer_id\n"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_a_container_that_cannot_be_started() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            "echo 'Error response from daemon: No such container: container_id' >&2\nexit 1",
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+
+        let error = smol::block_on(connection.start_container())
+            .expect_err("the engine refused to start the container");
+        assert!(
+            format!("{error:#}").contains("No such container"),
+            "{error:#}"
+        );
         Ok(())
     }
 
