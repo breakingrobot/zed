@@ -1425,7 +1425,7 @@ pub struct RemoteSettingsContent {
     pub read_ssh_config: Option<bool>,
     pub use_podman: Option<bool>,
     /// The name or path of the container engine CLI that builds and runs dev
-    /// containers, such as `docker`, `podman` or an absolute path.
+    /// containers, such as `docker`, `podman`, `wslc` or an absolute path.
     ///
     /// When unset, Zed uses `podman` if `use_podman` is enabled and `docker`
     /// otherwise.
