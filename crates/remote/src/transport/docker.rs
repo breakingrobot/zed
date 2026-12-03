@@ -2457,6 +2457,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn locates_the_configuration_of_a_dev_container_in_its_project() {
+        let relative_config_file = |local_folder: &str, config_file: Option<&str>| {
+            DevContainerOrigin {
+                local_folder: local_folder.to_string(),
+                config_file: config_file.map(String::from),
+                workspace_folder: None,
+            }
+            .relative_config_file()
+        };
+
+        assert_eq!(
+            relative_config_file(
+                "/home/me/project",
+                Some("/home/me/project/.devcontainer/api/devcontainer.json")
+            ),
+            Some(".devcontainer/api/devcontainer.json".to_string())
+        );
+        assert_eq!(
+            relative_config_file(
+                "C:\\Users\\me\\project\\",
+                Some("C:\\Users\\me\\project\\.devcontainer\\devcontainer.json")
+            ),
+            Some(".devcontainer/devcontainer.json".to_string())
+        );
+        assert_eq!(
+            relative_config_file(
+                "/home/me/project",
+                Some("/home/me/project-two/.devcontainer.json")
+            ),
+            None
+        );
+        assert_eq!(relative_config_file("/home/me/project", None), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn runs_the_post_start_commands_of_a_container_it_started() -> Result<()> {

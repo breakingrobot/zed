@@ -15,7 +15,7 @@ use fs::Fs;
 #[cfg(target_os = "windows")]
 mod wsl_picker;
 
-use remote::RemoteConnectionOptions;
+use remote::{DevContainerOrigin, RemoteConnectionOptions};
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
 pub use remote_connections::{navigate_to_positions, open_remote_project};
 
@@ -25,7 +25,7 @@ use fuzzy_nucleo::{
 };
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, TaskExt, WeakEntity, Window, actions, px,
+    Subscription, Task, TaskExt, WeakEntity, Window, WindowHandle, actions, px,
 };
 
 use picker::{
@@ -38,7 +38,9 @@ pub use remote_servers::RemoteServerProjects;
 use settings::{DefaultOpenBehavior, Settings, WorktreeId};
 use workspace::{OpenPathPromptMode, ProjectGroupKey};
 
-use dev_container::{DevContainerBuildMode, DevContainerContext, find_devcontainer_configs};
+use dev_container::{
+    DevContainerBuildMode, DevContainerConfig, DevContainerContext, find_devcontainer_configs,
+};
 use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing,
     ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
@@ -222,93 +224,178 @@ fn register_container_actions(
         return;
     }
     workspace.register_action(|workspace, _: &ReopenFolderLocally, window, cx| {
-        let project = workspace.project().read(cx);
-        let Some(RemoteConnectionOptions::Docker(container)) =
-            project.remote_connection_options(cx).cloned()
-        else {
-            return;
-        };
-        let origin = project
-            .remote_client()
-            .and_then(|client| client.read(cx).remote_connection())
-            .and_then(|connection| connection.dev_container_origin());
-        let app_state = workspace.app_state().clone();
-        let open_options = OpenOptions {
-            requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
-            ..OpenOptions::default()
-        };
-        cx.spawn_in(window, async move |_, cx| {
-            let origin = anyhow::Context::context(
-                origin,
-                "This container was not created from a project, so there is no folder to reopen.",
-            )?;
-            let paths = vec![PathBuf::from(origin.local_folder)];
-            match container.host {
-                Some(host) => {
-                    open_remote_project(
-                        host.connection_options(),
-                        paths,
-                        app_state,
-                        open_options,
-                        cx,
-                    )
-                    .await?;
-                }
-                None => {
-                    cx.update(|_, cx| workspace::open_paths(&paths, app_state, open_options, cx))?
-                        .await?;
-                }
-            }
-            anyhow::Ok(())
-        })
-        .detach_and_prompt_err(
+        reopen_folder_locally(workspace, window, cx).detach_and_prompt_err(
             "Failed to reopen the folder",
             window,
             cx,
             |error, _, _| Some(format!("{error:#}")),
         );
     });
+    workspace.register_action(|workspace, _: &RebuildDevContainer, window, cx| {
+        rebuild_from_container(DevContainerBuildMode::Rebuild, workspace, window, cx);
+    });
+    workspace.register_action(
+        |workspace, _: &RebuildDevContainerWithoutCache, window, cx| {
+            rebuild_from_container(
+                DevContainerBuildMode::RebuildWithoutCache,
+                workspace,
+                window,
+                cx,
+            );
+        },
+    );
+}
+
+/// Reopens the project a dev container was created from outside of the
+/// container, in the same window.
+fn reopen_folder_locally(
+    workspace: &Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<anyhow::Result<(WindowHandle<MultiWorkspace>, DevContainerOrigin)>> {
+    let project = workspace.project().read(cx);
+    let container = match project.remote_connection_options(cx) {
+        Some(RemoteConnectionOptions::Docker(container)) => Some(container.clone()),
+        _ => None,
+    };
+    let origin = project
+        .remote_client()
+        .and_then(|client| client.read(cx).remote_connection())
+        .and_then(|connection| connection.dev_container_origin());
+    let app_state = workspace.app_state().clone();
+    let open_options = OpenOptions {
+        requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+        ..OpenOptions::default()
+    };
+    cx.spawn_in(window, async move |_, cx| {
+        let (container, origin) = anyhow::Context::context(
+            container.zip(origin),
+            "This container was not created from a project, so there is no folder to reopen.",
+        )?;
+        let paths = vec![PathBuf::from(&origin.local_folder)];
+        let window = match container.host {
+            Some(host) => {
+                open_remote_project(
+                    host.connection_options(),
+                    paths,
+                    app_state,
+                    open_options,
+                    cx,
+                )
+                .await?
+            }
+            None => {
+                cx.update(|_, cx| workspace::open_paths(&paths, app_state, open_options, cx))?
+                    .await?
+                    .window
+            }
+        };
+        Ok((window, origin))
+    })
+}
+
+/// Leaves the container for the project it was created from, and replaces
+/// the container from there.
+fn rebuild_from_container(
+    build_mode: DevContainerBuildMode,
+    workspace: &Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let reopen = reopen_folder_locally(workspace, window, cx);
+    cx.spawn_in(window, async move |_, cx| {
+        let (window, origin) = reopen.await?;
+        let config = origin.relative_config_file().map(|config_path| {
+            let config_path = PathBuf::from(config_path);
+            let named_folder = config_path
+                .parent()
+                .filter(|folder| folder.parent() == Some(Path::new(".devcontainer")))
+                .and_then(|folder| folder.file_name());
+            match named_folder {
+                Some(name) => DevContainerConfig {
+                    name: name.to_string_lossy().into_owned(),
+                    config_path,
+                },
+                None if config_path == Path::new(".devcontainer.json") => {
+                    DevContainerConfig::root_config()
+                }
+                None => DevContainerConfig {
+                    config_path,
+                    ..DevContainerConfig::default_config()
+                },
+            }
+        });
+        window.update(cx, |multi_workspace, window, cx| {
+            multi_workspace
+                .workspace()
+                .clone()
+                .update(cx, |workspace, cx| {
+                    show_dev_container_modal(workspace, build_mode, config, window, cx);
+                });
+        })
+    })
+    .detach_and_prompt_err(
+        "Failed to rebuild the dev container",
+        window,
+        cx,
+        |error, _, _| Some(format!("{error:#}")),
+    );
 }
 
 fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
     with_active_or_new_workspace(cx, move |workspace, window, cx| {
-        if !dev_container::supports_dev_containers(workspace.project().read(cx), cx) {
-            cx.spawn_in(window, async move |_, cx| {
-                cx.prompt(
-                    gpui::PromptLevel::Critical,
-                    "Cannot open a Dev Container from this project",
-                    None,
-                    &["OK"],
-                )
-                .await
-                .ok();
-            })
-            .detach();
-            return;
-        }
+        show_dev_container_modal(workspace, build_mode, None, window, cx);
+    });
+}
 
-        let fs = workspace.project().read(cx).fs().clone();
-        let configs = find_devcontainer_configs(workspace.project().read(cx), cx);
-        let app_state = workspace.app_state().clone();
-        let dev_container_context =
-            DevContainerContext::from_project(workspace.project().read(cx), cx).map(
-                |mut context| {
-                    context.build_mode = build_mode;
-                    context
-                },
-            );
-        let handle = cx.entity().downgrade();
-        workspace.toggle_modal(window, cx, |window, cx| {
-            RemoteServerProjects::new_dev_container(
-                fs,
-                configs,
-                app_state,
-                dev_container_context,
-                window,
-                handle,
-                cx,
+/// Opens `config` in a dev container, or lets the user choose among the
+/// configurations of the project when there are several.
+fn show_dev_container_modal(
+    workspace: &mut Workspace,
+    build_mode: DevContainerBuildMode,
+    config: Option<DevContainerConfig>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if !dev_container::supports_dev_containers(workspace.project().read(cx), cx) {
+        cx.spawn_in(window, async move |_, cx| {
+            cx.prompt(
+                gpui::PromptLevel::Critical,
+                "Cannot open a Dev Container from this project",
+                None,
+                &["OK"],
             )
+            .await
+            .ok();
+        })
+        .detach();
+        return;
+    }
+
+    let fs = workspace.project().read(cx).fs().clone();
+    // A known configuration does not have to be found in the project, which
+    // may not be scanned yet when it was just opened.
+    let configs = match config {
+        Some(config) => vec![config],
+        None => find_devcontainer_configs(workspace.project().read(cx), cx),
+    };
+    let app_state = workspace.app_state().clone();
+    let dev_container_context = DevContainerContext::from_project(workspace.project().read(cx), cx)
+        .map(|mut context| {
+            context.build_mode = build_mode;
+            context
         });
+    let handle = cx.entity().downgrade();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        RemoteServerProjects::new_dev_container(
+            fs,
+            configs,
+            app_state,
+            dev_container_context,
+            window,
+            handle,
+            cx,
+        )
     });
 }
 

@@ -142,6 +142,20 @@ pub struct DevContainerOrigin {
     pub workspace_folder: Option<String>,
 }
 
+impl DevContainerOrigin {
+    /// The configuration file relative to the folder of the project, with
+    /// `/` between its components.
+    pub fn relative_config_file(&self) -> Option<String> {
+        let is_separator = |character: char| character == '/' || character == '\\';
+        let relative = self
+            .config_file
+            .as_ref()?
+            .strip_prefix(self.local_folder.trim_end_matches(is_separator))?;
+        let relative = relative.strip_prefix(is_separator)?;
+        Some(relative.replace('\\', "/"))
+    }
+}
+
 /// The protocol to open a forwarded port with in a browser.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PortProtocol {
