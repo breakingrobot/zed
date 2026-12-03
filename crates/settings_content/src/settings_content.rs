@@ -1438,6 +1438,11 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: null
     pub dev_container_dotfiles: Option<DevContainerDotfilesContent>,
+    /// Features to install in every dev container you open, with their
+    /// options, in addition to the ones of its `devcontainer.json`.
+    ///
+    /// Default: {}
+    pub dev_container_default_features: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[with_fallible_options]

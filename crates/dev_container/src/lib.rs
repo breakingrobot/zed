@@ -101,6 +101,8 @@ pub struct DevContainerContext {
     pub use_podman: bool,
     pub use_buildkit: Option<bool>,
     pub dotfiles: Option<DotfilesSettings>,
+    /// The Features to install in every dev container, with their options.
+    pub default_features: HashMap<String, serde_json::Value>,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
     pub environment: WeakEntity<ProjectEnvironment>,
@@ -114,6 +116,7 @@ impl DevContainerContext {
         let use_podman = settings.use_podman;
         let use_buildkit = settings.use_buildkit;
         let dotfiles = settings.dotfiles.clone();
+        let default_features = settings.default_features.clone();
         let http_client = cx.http_client().clone();
         let fs = workspace.app_state().fs.clone();
         let environment = workspace.project().read(cx).environment().downgrade();
@@ -122,6 +125,7 @@ impl DevContainerContext {
             use_podman,
             use_buildkit,
             dotfiles,
+            default_features,
             fs,
             http_client,
             environment,
@@ -192,6 +196,7 @@ struct DevContainerSettings {
     use_podman: bool,
     use_buildkit: Option<bool>,
     dotfiles: Option<DotfilesSettings>,
+    default_features: HashMap<String, serde_json::Value>,
 }
 
 pub fn use_podman(cx: &App) -> bool {
@@ -208,6 +213,13 @@ impl Settings for DevContainerSettings {
                 .dev_container_dotfiles
                 .as_ref()
                 .and_then(DotfilesSettings::from_content),
+            default_features: content
+                .remote
+                .dev_container_default_features
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
         }
     }
 }
@@ -1818,12 +1830,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_default_features_follow_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let default_features_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerSettings::get_global(cx)
+                    .default_features
+                    .clone()
+            })
+        };
+
+        assert!(default_features_for("{}", cx).is_empty());
+        assert_eq!(
+            default_features_for(
+                r#"{
+                    "dev_container_default_features": {
+                        "ghcr.io/devcontainers/features/github-cli:1": {},
+                        "ghcr.io/devcontainers/features/node:1": { "version": "lts" }
+                    }
+                }"#,
+                cx
+            ),
+            std::collections::HashMap::from_iter([
+                (
+                    "ghcr.io/devcontainers/features/github-cli:1".to_string(),
+                    serde_json::json!({})
+                ),
+                (
+                    "ghcr.io/devcontainers/features/node:1".to_string(),
+                    serde_json::json!({ "version": "lts" })
+                ),
+            ])
+        );
+    }
+
+    #[gpui::test]
     async fn test_environment_falls_back_to_process_environment(cx: &mut TestAppContext) {
         let context = DevContainerContext {
             project_directory: Arc::from(Path::new("/project")),
             use_podman: false,
             use_buildkit: None,
             dotfiles: None,
+            default_features: Default::default(),
             fs: FakeFs::new(cx.executor()),
             http_client: FakeHttpClient::with_404_response(),
             environment: WeakEntity::new_invalid(),
