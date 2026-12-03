@@ -88,8 +88,6 @@ pub fn supports_dev_containers(project: &Project, cx: &App) -> bool {
     }
 }
 
-/// The remote machine a project is opened on, together with the client used
-/// to ask its remote server to start dev containers.
 /// What to do with a dev container that already exists for a project.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DevContainerBuildMode {
@@ -102,6 +100,8 @@ pub enum DevContainerBuildMode {
     RebuildWithoutCache,
 }
 
+/// The remote machine a project is opened on, together with the client used
+/// to ask its remote server to start dev containers.
 #[derive(Clone)]
 pub struct DevContainerHost {
     pub options: DockerHost,
