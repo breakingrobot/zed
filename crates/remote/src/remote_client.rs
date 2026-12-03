@@ -119,13 +119,58 @@ pub struct RemotePlatform {
 }
 
 /// A port of the remote that is reachable on the same port of this machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardedPort {
     pub port: u16,
     /// Whether the connection relays the port itself. Otherwise something
     /// else already serves it here, like a port published by a container
     /// engine, and the connection cannot stop it.
     pub relayed: bool,
+    /// What the project calls the service behind the port.
+    pub label: Option<String>,
+    pub protocol: PortProtocol,
+}
+
+/// The project a dev container was created from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevContainerOrigin {
+    /// The folder of the project, on the machine that runs the container.
+    pub local_folder: String,
+    /// The `devcontainer.json` the container was created from, on that machine.
+    pub config_file: Option<String>,
+    /// Where the folder of the project is mounted in the container.
+    pub workspace_folder: Option<String>,
+}
+
+impl DevContainerOrigin {
+    /// The configuration file relative to the folder of the project, with
+    /// `/` between its components.
+    pub fn relative_config_file(&self) -> Option<String> {
+        let is_separator = |character: char| character == '/' || character == '\\';
+        let relative = self
+            .config_file
+            .as_ref()?
+            .strip_prefix(self.local_folder.trim_end_matches(is_separator))?;
+        let relative = relative.strip_prefix(is_separator)?;
+        Some(relative.replace('\\', "/"))
+    }
+}
+
+/// The protocol to open a forwarded port with in a browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PortProtocol {
+    #[default]
+    Http,
+    Https,
+}
+
+impl PortProtocol {
+    pub fn scheme(&self) -> &'static str {
+        match self {
+            PortProtocol::Http => "http",
+            PortProtocol::Https => "https",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1591,6 +1636,10 @@ pub trait RemoteConnection: Send + Sync {
         .boxed()
     }
     fn stop_forwarding_port(&self, _port: u16) {}
+    /// The project the remote was created from, when it is a dev container.
+    fn dev_container_origin(&self) -> Option<DevContainerOrigin> {
+        None
+    }
     fn has_been_killed(&self) -> bool;
     fn shares_network_interface(&self) -> bool {
         false

@@ -84,7 +84,7 @@ impl Focusable for ForwardedPortsModal {
 impl EventEmitter<DismissEvent> for ForwardedPortsModal {}
 impl ModalView for ForwardedPortsModal {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PortEntry {
     Forward(u16),
     Forwarded(ForwardedPort),
@@ -106,8 +106,13 @@ fn port_entries(query: &str, forwarded_ports: &[ForwardedPort]) -> Vec<PortEntry
         .chain(
             forwarded_ports
                 .iter()
-                .filter(|forwarded| forwarded.port.to_string().contains(query))
-                .copied()
+                .filter(|forwarded| {
+                    forwarded.port.to_string().contains(query)
+                        || forwarded.label.as_ref().is_some_and(|label| {
+                            label.to_lowercase().contains(&query.to_lowercase())
+                        })
+                })
+                .cloned()
                 .map(PortEntry::Forwarded),
         )
         .collect()
@@ -152,7 +157,7 @@ impl PickerDelegate for ForwardedPortsDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Enter a port to forward…".into()
+        "Enter a port to forward, or search the forwarded ports…".into()
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
@@ -191,7 +196,7 @@ impl PickerDelegate for ForwardedPortsDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        match self.entries.get(self.selected_index).copied() {
+        match self.entries.get(self.selected_index).cloned() {
             Some(PortEntry::Forward(port)) => self.forward(port, window, cx),
             Some(PortEntry::Forwarded(forwarded)) => {
                 if secondary {
@@ -199,7 +204,11 @@ impl PickerDelegate for ForwardedPortsDelegate {
                         self.stop_forwarding(forwarded.port, window, cx);
                     }
                 } else {
-                    cx.open_url(&format!("http://localhost:{}", forwarded.port));
+                    cx.open_url(&format!(
+                        "{}://localhost:{}",
+                        forwarded.protocol.scheme(),
+                        forwarded.port
+                    ));
                     self.dismissed(window, cx);
                 }
             }
@@ -222,7 +231,7 @@ impl PickerDelegate for ForwardedPortsDelegate {
             .inset(true)
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(selected);
-        Some(match self.entries.get(ix).copied()? {
+        Some(match self.entries.get(ix).cloned()? {
             PortEntry::Forward(port) => item
                 .start_slot(
                     Icon::new(IconName::Plus)
@@ -239,7 +248,15 @@ impl PickerDelegate for ForwardedPortsDelegate {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(Label::new(format!("localhost:{}", forwarded.port)))
+                        .map(|this| {
+                            let address = format!("localhost:{}", forwarded.port);
+                            match forwarded.label.clone() {
+                                Some(label) => this
+                                    .child(Label::new(label))
+                                    .child(Label::new(address).color(Color::Muted)),
+                                None => this.child(Label::new(address)),
+                            }
+                        })
                         .when(!forwarded.relayed, |this| {
                             this.child(
                                 Label::new("Published by the container engine")
@@ -268,7 +285,7 @@ impl PickerDelegate for ForwardedPortsDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
-        let entry = self.entries.get(self.selected_index).copied()?;
+        let entry = self.entries.get(self.selected_index)?;
         let focus_handle = self.modal.upgrade()?.focus_handle(cx);
         let confirm_label = match entry {
             PortEntry::Forward(_) => "Forward",

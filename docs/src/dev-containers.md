@@ -84,10 +84,14 @@ Zed lists the containers of the engine chosen in [Container engines](#container-
 
 ## Editing the dev container configuration
 
-Zed does not rebuild or reload the container automatically when you modify `.devcontainer/devcontainer.json`. After changing the configuration, open the project itself (not the container) and run one of these commands from the command palette:
+Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.
+
+Zed does not rebuild or reload the container automatically when you modify `.devcontainer/devcontainer.json`. After changing the configuration, run one of these commands from the command palette, in the window of the container or of the project itself:
 
 - {#action projects::RebuildDevContainer} removes the project's existing container, builds a new one and opens the project in it.
 - {#action projects::RebuildDevContainerWithoutCache} does the same and builds the image without the engine's layer cache. Use it when a cached layer is stale, for example after a package repository changed.
+
+From the window of the container, Zed first reopens the project outside of the container, in the same window, then rebuilds the container from the configuration it was created from.
 
 Data that only lives in the removed container is lost. Volumes and the project folder are kept.
 
@@ -105,6 +109,13 @@ Ports of other Docker Compose services (`"service:port"`) are not relayed.
 To forward another port while you work, run {#action projects::ForwardPort} from the command palette and enter the port.
 The same command lists the forwarded ports: confirm one to open it in your browser, or stop forwarding it with {#kb menu::SecondaryConfirm}.
 Ports forwarded this way last until you close the project.
+
+The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
+The other properties of `portsAttributes` are ignored.
+
+### Leaving the container
+
+Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container.
 
 ### Closing the project
 
