@@ -368,10 +368,31 @@ async fn start_dev_container_on_host(
 /// engine whether it has BuildKit.
 const SKIP_BUILDKIT_PROBE: Option<bool> = Some(true);
 
-/// The containers that are running on this machine.
+/// The containers that are running on the machine of the engine.
 pub async fn running_containers(
     engine: &ContainerEngine,
 ) -> Result<Vec<RunningContainer>, DevContainerError> {
+    if let Some(host) = &engine.host {
+        let response = host
+            .client
+            .request(proto::ListRunningContainers {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        return Ok(response
+            .containers
+            .into_iter()
+            .map(|container| RunningContainer {
+                id: container.id,
+                name: container.name,
+                image: container.image,
+            })
+            .collect());
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     Docker::new(&cli, SKIP_BUILDKIT_PROBE)
@@ -385,21 +406,39 @@ pub async fn attach_to_container(
     engine: &ContainerEngine,
     container: &RunningContainer,
 ) -> Result<(DevContainerConnection, String), DevContainerError> {
-    let cli = engine.cli();
-    let target = Docker::new(&cli, SKIP_BUILDKIT_PROBE)
-        .await
-        .attach_target(&container.id)
-        .await?;
+    let (remote_user, workspace_folder) = if let Some(host) = &engine.host {
+        let response = host
+            .client
+            .request(proto::GetContainerAttachTarget {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+                container: Some(proto::RunningContainer {
+                    id: container.id.clone(),
+                    name: container.name.clone(),
+                    image: container.image.clone(),
+                }),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        (response.remote_user, response.workspace_folder)
+    } else {
+        let target = Docker::new(&engine.cli(), SKIP_BUILDKIT_PROBE)
+            .await
+            .attach_target(&container.id)
+            .await?;
+        (target.remote_user, target.workspace_folder)
+    };
     let connection = DevContainerConnection {
         name: container.name.clone(),
         container_id: container.id.clone(),
         use_podman: engine.use_podman,
         engine: engine.engine.clone(),
-        remote_user: target.remote_user,
+        remote_user,
         extension_ids: Vec::new(),
         remote_env: Default::default(),
     };
-    Ok((connection, target.workspace_folder))
+    Ok((connection, workspace_folder))
 }
 
 async fn check_for_docker(engine_cli: &str) -> Result<(), DevContainerError> {

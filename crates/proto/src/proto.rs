@@ -439,6 +439,10 @@ messages!(
     (GetRemoteProfilingDataResponse, Background),
     (StartDevContainer, Background),
     (StartDevContainerResponse, Background),
+    (ListRunningContainers, Background),
+    (ListRunningContainersResponse, Background),
+    (GetContainerAttachTarget, Background),
+    (GetContainerAttachTargetResponse, Background),
 );
 
 request_messages!(
@@ -681,6 +685,8 @@ request_messages!(
     (KillKernel, Ack),
     (GetRemoteProfilingData, GetRemoteProfilingDataResponse),
     (StartDevContainer, StartDevContainerResponse),
+    (ListRunningContainers, ListRunningContainersResponse),
+    (GetContainerAttachTarget, GetContainerAttachTargetResponse),
 );
 
 lsp_messages!(
@@ -918,7 +924,9 @@ entity_messages!(
     FindSearchCandidatesCancelled,
     DownloadFileByPath,
     GetRemoteProfilingData,
-    StartDevContainer
+    StartDevContainer,
+    ListRunningContainers,
+    GetContainerAttachTarget
 );
 
 entity_messages!(

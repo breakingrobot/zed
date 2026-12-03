@@ -181,19 +181,31 @@ impl DevContainerContext {
 
 /// The container engine the user configured, to work with containers that
 /// do not belong to a project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ContainerEngine {
     pub use_podman: bool,
     /// The name or path of the container engine CLI, when the user chose one.
     pub engine: Option<String>,
+    /// Set when the engine runs on the remote machine a project is opened on.
+    pub host: Option<DevContainerHost>,
 }
 
 impl ContainerEngine {
-    pub fn from_settings(cx: &App) -> Self {
+    /// The engine of the machine the project lives on: this one, or the
+    /// machine it is opened on over SSH or in WSL.
+    pub fn from_project(project: &Project, cx: &App) -> Self {
         let settings = DevContainerSettings::get_global(cx);
+        let host = project.remote_client().and_then(|remote_client| {
+            let remote_client = remote_client.read(cx);
+            Some(DevContainerHost {
+                options: DockerHost::from_connection_options(&remote_client.connection_options())?,
+                client: remote_client.proto_client(),
+            })
+        });
         Self {
             use_podman: settings.use_podman,
             engine: settings.engine.clone(),
+            host,
         }
     }
 

@@ -21,8 +21,8 @@ use workspace::{
 use crate::{default_open_in_new_window, open_remote_project};
 
 pub(crate) fn open_attach_to_container_modal(cx: &mut App) {
-    with_active_or_new_workspace(cx, |_, window, cx| {
-        let engine = ContainerEngine::from_settings(cx);
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        let engine = ContainerEngine::from_project(workspace.project().read(cx), cx);
         let containers = cx.background_spawn({
             let engine = engine.clone();
             async move { running_containers(&engine).await }
@@ -169,6 +169,7 @@ impl PickerDelegate for AttachToContainerDelegate {
             return;
         };
         let engine = self.engine.clone();
+        let host = engine.host.as_ref().map(|host| host.options.clone());
         let app_state = workspace::AppState::global(cx);
         let open_options = OpenOptions {
             requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
@@ -194,7 +195,7 @@ impl PickerDelegate for AttachToContainerDelegate {
                     use_podman: connection.use_podman,
                     engine: connection.engine,
                     remote_env: connection.remote_env,
-                    host: None,
+                    host,
                 }),
                 vec![PathBuf::from(workspace_folder)],
                 app_state,
