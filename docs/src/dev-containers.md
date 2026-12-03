@@ -87,6 +87,14 @@ Data that only lives in the removed container is lost. Volumes and the project f
 Once connected, Zed operates inside the container environment for tasks, terminals, and language servers.
 Files are linked from your workspace into the container according to the dev container specification.
 
+### Closing the project
+
+When you close the last Zed window that uses a dev container, Zed stops the container, or all the services of its Docker Compose project.
+Set `"shutdownAction": "none"` in `devcontainer.json` to keep it running.
+Opening the project again from the recent projects starts the container and runs its `postStartCommand` again.
+
+Zed leaves containers it did not create as dev containers running.
+
 ## Lifecycle commands
 
 Zed runs the lifecycle commands of `devcontainer.json`, after the ones declared by the image and by the Features it installs, in the order the specification defines: `initializeCommand` on the host, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand`, `postStartCommand` and `postAttachCommand` in the container.
