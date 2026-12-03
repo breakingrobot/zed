@@ -379,6 +379,13 @@ pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, 
 }
 
 impl DevContainer {
+    /// The last lifecycle command to finish before the editor connects.
+    pub(crate) fn wait_for(&self) -> LifecycleCommand {
+        self.wait_for
+            .clone()
+            .unwrap_or(LifecycleCommand::UpdateContentCommand)
+    }
+
     pub(crate) fn build_type(&self) -> DevContainerBuildType {
         if let Some(image) = &self.image {
             DevContainerBuildType::Image(image.clone())
@@ -466,6 +473,31 @@ impl<'de> Deserialize<'de> for ZedCustomizationsWrapper {
     }
 }
 
+/// The points of a container's lifecycle at which commands run inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LifecycleHook {
+    OnCreate,
+    UpdateContent,
+    PostCreate,
+    PostStart,
+    PostAttach,
+}
+
+impl LifecycleCommand {
+    /// Whether the commands of `hook` have to finish before the editor
+    /// connects to the container, when this is the `waitFor` command.
+    pub(crate) fn waits_for(&self, hook: LifecycleHook) -> bool {
+        let last_awaited_hook = match self {
+            LifecycleCommand::InitializeCommand => return false,
+            LifecycleCommand::OnCreateCommand => LifecycleHook::OnCreate,
+            LifecycleCommand::UpdateContentCommand => LifecycleHook::UpdateContent,
+            LifecycleCommand::PostCreateCommand => LifecycleHook::PostCreate,
+            LifecycleCommand::PostStartCommand => LifecycleHook::PostStart,
+        };
+        hook <= last_awaited_hook
+    }
+}
+
 impl LifecycleScript {
     fn from_map(args: HashMap<String, Vec<String>>) -> Self {
         Self {
@@ -508,27 +540,33 @@ impl LifecycleScript {
         command_runnder: &Arc<dyn CommandRunner>,
         working_directory: &Path,
     ) -> Result<(), DevContainerError> {
-        for (command_name, mut command) in self.script_commands() {
-            log::debug!("Running script {command_name}");
+        // The named commands of one script are independent of each other and
+        // run in parallel.
+        let commands = self.script_commands().into_iter().map(
+            |(command_name, mut command)| async move {
+                log::debug!("Running script {command_name}");
 
-            command.current_dir(working_directory);
+                command.current_dir(working_directory);
 
-            let output = command_runnder
-                .run_command(&mut command)
-                .await
-                .map_err(|e| {
-                    log::error!("Error running command {command_name}: {e}");
-                    DevContainerError::CommandFailed(command_name.clone())
-                })?;
-            if !output.status.success() {
-                let std_err = String::from_utf8_lossy(&output.stderr);
-                log::error!(
-                    "Command {command_name} produced a non-successful output. StdErr: {std_err}"
-                );
-            }
-            let std_out = String::from_utf8_lossy(&output.stdout);
-            log::debug!("Command {command_name} output:\n {std_out}");
-        }
+                let output = command_runnder
+                    .run_command(&mut command)
+                    .await
+                    .map_err(|e| {
+                        log::error!("Error running command {command_name}: {e}");
+                        DevContainerError::CommandFailed(command_name.clone())
+                    })?;
+                if !output.status.success() {
+                    let std_err = String::from_utf8_lossy(&output.stderr);
+                    log::error!(
+                        "Command {command_name} produced a non-successful output. StdErr: {std_err}"
+                    );
+                }
+                let std_out = String::from_utf8_lossy(&output.stdout);
+                log::debug!("Command {command_name} output:\n {std_out}");
+                Ok::<_, DevContainerError>(())
+            },
+        );
+        futures::future::try_join_all(commands).await?;
         Ok(())
     }
 }

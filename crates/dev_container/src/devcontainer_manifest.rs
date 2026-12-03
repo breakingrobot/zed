@@ -9,6 +9,7 @@ use std::{
 use regex::Regex;
 
 use fs::Fs;
+use gpui::BackgroundExecutor;
 use http_client::HttpClient;
 use util::{ResultExt, command::Command, paths::normalize_path};
 
@@ -18,8 +19,8 @@ use crate::{
     devcontainer_api::{DevContainerError, DevContainerUp},
     devcontainer_json::{
         ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, ForwardPort,
-        MountDefinition, deserialize_devcontainer_json, deserialize_devcontainer_json_from_value,
-        deserialize_devcontainer_json_to_value,
+        LifecycleHook, LifecycleScript, MountDefinition, deserialize_devcontainer_json,
+        deserialize_devcontainer_json_from_value, deserialize_devcontainer_json_to_value,
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
@@ -52,6 +53,7 @@ struct DevContainerManifest {
     fs: Arc<dyn Fs>,
     docker_client: Arc<dyn DockerClient>,
     command_runner: Arc<dyn CommandRunner>,
+    background_executor: BackgroundExecutor,
     raw_config: String,
     config: ConfigStatus,
     local_environment: HashMap<String, String>,
@@ -64,6 +66,43 @@ struct DevContainerManifest {
     build_mode: DevContainerBuildMode,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
+
+struct LifecycleRunner {
+    docker_client: Arc<dyn DockerClient>,
+    container_id: String,
+    remote_folder: String,
+    remote_user: String,
+    remote_env: HashMap<String, String>,
+}
+
+impl LifecycleRunner {
+    /// Runs stages one after the other. A stage is the list of scripts of one
+    /// lifecycle hook, and a script is a list of commands.
+    async fn run(
+        &self,
+        stages: Vec<(LifecycleHook, Vec<Vec<Command>>)>,
+    ) -> Result<(), DevContainerError> {
+        for (hook, scripts) in stages {
+            log::debug!("Running {hook:?} commands");
+            for commands in scripts {
+                // The named commands of one script are independent of each other
+                // and run in parallel; scripts run one after the other.
+                let commands = commands.into_iter().map(|command| {
+                    self.docker_client.run_docker_exec(
+                        &self.container_id,
+                        &self.remote_folder,
+                        &self.remote_user,
+                        &self.remote_env,
+                        command,
+                    )
+                });
+                futures::future::try_join_all(commands).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DevContainerManifest {
     async fn new(
         context: &DevContainerContext,
@@ -99,6 +138,7 @@ impl DevContainerManifest {
             http_client: context.http_client.clone(),
             docker_client,
             command_runner,
+            background_executor: context.background_executor.clone(),
             raw_config: devcontainer_contents,
             config: ConfigStatus::Deserialized(devcontainer),
             local_project_directory: local_project_path.to_path_buf(),
@@ -2382,111 +2422,104 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         Ok(devcontainer_up)
     }
 
+    /// The commands to run at the given point of the container's lifecycle:
+    /// those of the Features in installation order, then the configured ones.
+    fn lifecycle_scripts(
+        &self,
+        hook: LifecycleHook,
+    ) -> Result<Vec<LifecycleScript>, DevContainerError> {
+        let ConfigStatus::VariableParsed(config) = &self.config else {
+            log::error!("Config not yet parsed, cannot proceed with remote scripts");
+            return Err(DevContainerError::DevContainerScriptsFailed);
+        };
+        let configured = match hook {
+            LifecycleHook::OnCreate => &config.on_create_command,
+            LifecycleHook::UpdateContent => &config.update_content_command,
+            LifecycleHook::PostCreate => &config.post_create_command,
+            LifecycleHook::PostStart => &config.post_start_command,
+            LifecycleHook::PostAttach => &config.post_attach_command,
+        };
+        Ok(self
+            .features
+            .iter()
+            .filter_map(|feature| feature.lifecycle_script(hook))
+            .chain(configured.clone())
+            .collect())
+    }
+
     async fn run_remote_scripts(
         &self,
         devcontainer_up: &DevContainerUp,
         new_container: bool,
         container_started: bool,
     ) -> Result<(), DevContainerError> {
-        let ConfigStatus::VariableParsed(config) = &self.config else {
-            log::error!("Config not yet parsed, cannot proceed with remote scripts");
-            return Err(DevContainerError::DevContainerScriptsFailed);
-        };
-        let remote_folder = self.remote_workspace_folder()?.display().to_string();
-
+        let mut hooks = Vec::new();
         if new_container {
-            if let Some(on_create_command) = &config.on_create_command {
-                for (command_name, command) in on_create_command.script_commands() {
-                    log::debug!("Running on create command {command_name}");
-                    self.docker_client
-                        .run_docker_exec(
-                            &devcontainer_up.container_id,
-                            &remote_folder,
-                            &devcontainer_up.remote_user,
-                            &devcontainer_up.remote_env,
-                            command,
-                        )
-                        .await?;
-                }
-            }
-            if let Some(update_content_command) = &config.update_content_command {
-                for (command_name, command) in update_content_command.script_commands() {
-                    log::debug!("Running update content command {command_name}");
-                    self.docker_client
-                        .run_docker_exec(
-                            &devcontainer_up.container_id,
-                            &remote_folder,
-                            &devcontainer_up.remote_user,
-                            &devcontainer_up.remote_env,
-                            command,
-                        )
-                        .await?;
-                }
-            }
-
-            if let Some(post_create_command) = &config.post_create_command {
-                for (command_name, command) in post_create_command.script_commands() {
-                    log::debug!("Running post create command {command_name}");
-                    self.docker_client
-                        .run_docker_exec(
-                            &devcontainer_up.container_id,
-                            &remote_folder,
-                            &devcontainer_up.remote_user,
-                            &devcontainer_up.remote_env,
-                            command,
-                        )
-                        .await?;
-                }
-            }
+            hooks.extend([
+                LifecycleHook::OnCreate,
+                LifecycleHook::UpdateContent,
+                LifecycleHook::PostCreate,
+            ]);
         }
-        if let Some(post_start_command) = &config.post_start_command {
-            let script_commands = post_start_command.script_commands();
-            if let Some(started_at) = &devcontainer_up.started_at {
-                if !script_commands.is_empty() {
-                    for command_name in script_commands.keys() {
-                        log::debug!("Running post start command {command_name}");
+        if devcontainer_up.started_at.is_some() || container_started {
+            hooks.push(LifecycleHook::PostStart);
+        }
+        hooks.push(LifecycleHook::PostAttach);
+
+        let mut stages = Vec::new();
+        for hook in hooks {
+            let scripts = self.lifecycle_scripts(hook)?;
+            let commands: Vec<Vec<Command>> = match &devcontainer_up.started_at {
+                Some(started_at) if hook == LifecycleHook::PostStart => {
+                    let commands: Vec<Command> = scripts
+                        .iter()
+                        .flat_map(|script| script.script_commands().into_values())
+                        .collect();
+                    if commands.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![vec![Command::new(post_start_marker_script(
+                            started_at, commands,
+                        ))]]
                     }
-                    let script = post_start_marker_script(started_at, script_commands);
-                    self.docker_client
-                        .run_docker_exec(
-                            &devcontainer_up.container_id,
-                            &remote_folder,
-                            &devcontainer_up.remote_user,
-                            &devcontainer_up.remote_env,
-                            Command::new(script),
-                        )
-                        .await?;
                 }
-            } else if container_started {
-                for (command_name, command) in script_commands {
-                    log::debug!("Running post start command {command_name}");
-                    self.docker_client
-                        .run_docker_exec(
-                            &devcontainer_up.container_id,
-                            &remote_folder,
-                            &devcontainer_up.remote_user,
-                            &devcontainer_up.remote_env,
-                            command,
-                        )
-                        .await?;
-                }
-            }
-        }
-        if let Some(post_attach_command) = &config.post_attach_command {
-            for (command_name, command) in post_attach_command.script_commands() {
-                log::debug!("Running post attach command {command_name}");
-                self.docker_client
-                    .run_docker_exec(
-                        &devcontainer_up.container_id,
-                        &remote_folder,
-                        &devcontainer_up.remote_user,
-                        &devcontainer_up.remote_env,
-                        command,
-                    )
-                    .await?;
+                _ => scripts
+                    .iter()
+                    .map(|script| script.script_commands().into_values().collect())
+                    .collect(),
+            };
+            if !commands.is_empty() {
+                stages.push((hook, commands));
             }
         }
 
+        let wait_for = self.dev_container().wait_for();
+        let awaited_count = stages
+            .iter()
+            .take_while(|(hook, _)| wait_for.waits_for(*hook))
+            .count();
+        let deferred_stages = stages.split_off(awaited_count);
+
+        let lifecycle_runner = LifecycleRunner {
+            docker_client: self.docker_client.clone(),
+            container_id: devcontainer_up.container_id.clone(),
+            remote_folder: self.remote_workspace_folder()?.display().to_string(),
+            remote_user: devcontainer_up.remote_user.clone(),
+            remote_env: devcontainer_up.remote_env.clone(),
+        };
+        lifecycle_runner.run(stages).await?;
+
+        if !deferred_stages.is_empty() {
+            // Commands after `waitFor` must not hold up the connection: they are
+            // often long, and some never return, like a development server.
+            self.background_executor
+                .spawn(async move {
+                    if let Err(error) = lifecycle_runner.run(deferred_stages).await {
+                        log::error!("Dev container lifecycle command failed: {error}");
+                    }
+                })
+                .detach();
+        }
         Ok(())
     }
 
@@ -3400,7 +3433,10 @@ pub(crate) fn command_to_shell_string(command: &Command) -> String {
         .join(" ")
 }
 
-fn post_start_marker_script(started_at: &str, script_commands: HashMap<String, Command>) -> String {
+fn post_start_marker_script(
+    started_at: &str,
+    commands: impl IntoIterator<Item = Command>,
+) -> String {
     let started_at = shell_single_quote(started_at);
     let mut script = format!(
         r#"user_id="$(id -u)"
@@ -3424,7 +3460,7 @@ if mkdir -p "$marker_directory"; then
 fi
 "#,
     );
-    for command in script_commands.into_values() {
+    for command in commands {
         script.push_str(&command_to_shell_string(&command));
         script.push_str("\ncommand_status=$?\n");
         script.push_str("[ \"$command_status\" -eq 0 ] || exit \"$command_status\"\n");
@@ -3503,7 +3539,11 @@ mod test {
         ffi::OsStr,
         path::{Path, PathBuf},
         process::{ExitStatus, Output},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Poll,
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -3657,6 +3697,7 @@ mod test {
             http_client: http_client.clone(),
             environment: project_environment.downgrade(),
             host: None,
+            background_executor: cx.executor(),
         };
 
         let test_dependencies = TestDependencies {
@@ -4213,6 +4254,7 @@ mod test {
             .run_remote_scripts(&devcontainer_up, false, false)
             .await
             .unwrap();
+        cx.run_until_parked();
 
         let docker_exec_commands = test_dependencies
             .docker
@@ -4257,7 +4299,7 @@ mod test {
         .unwrap();
         let script = super::post_start_marker_script(
             "2026-06-23T10:00:00Z",
-            lifecycle_script.script_commands(),
+            lifecycle_script.script_commands().into_values(),
         );
         let home_directory = temporary_home_directory("post-start-quoted-arguments");
 
@@ -4281,10 +4323,7 @@ mod test {
     fn post_start_marker_script_runs_command_when_marker_directory_cannot_be_created() {
         let mut command = Command::new("echo");
         command.arg("post-start");
-        let script = super::post_start_marker_script(
-            "2026-06-23T10:00:00Z",
-            HashMap::from([("default".to_string(), command)]),
-        );
+        let script = super::post_start_marker_script("2026-06-23T10:00:00Z", [command]);
 
         let output = run_shell_script(&script, Path::new("/dev/null"));
 
@@ -4306,10 +4345,7 @@ mod test {
             .join(".postStartCommandMarker");
         let mut command = Command::new("true");
         command.arg("&");
-        let script = super::post_start_marker_script(
-            started_at,
-            HashMap::from([("default".to_string(), command)]),
-        );
+        let script = super::post_start_marker_script(started_at, [command]);
 
         let output = run_shell_script(&script, &home_directory);
 
@@ -4336,10 +4372,7 @@ mod test {
             .join(".postStartCommandMarker");
         let mut command = Command::new("echo");
         command.arg("post-start");
-        let script = super::post_start_marker_script(
-            started_at,
-            HashMap::from([("default".to_string(), command)]),
-        );
+        let script = super::post_start_marker_script(started_at, [command]);
 
         let output = run_shell_script(&script, &home_directory);
         assert!(
@@ -4374,10 +4407,7 @@ mod test {
         std_fs::create_dir_all(&marker).expect("marker path should be a directory");
         let mut command = Command::new("echo");
         command.arg("post-start");
-        let script = super::post_start_marker_script(
-            "2026-06-23T10:00:00Z",
-            HashMap::from([("default".to_string(), command)]),
-        );
+        let script = super::post_start_marker_script("2026-06-23T10:00:00Z", [command]);
 
         let output = run_shell_script(&script, &home_directory);
 
@@ -4395,10 +4425,8 @@ mod test {
         let marker = home_directory
             .join(".devcontainer")
             .join(".postStartCommandMarker");
-        let script = super::post_start_marker_script(
-            "2026-06-23T10:00:00Z",
-            HashMap::from([("default".to_string(), Command::new("false"))]),
-        );
+        let script =
+            super::post_start_marker_script("2026-06-23T10:00:00Z", [Command::new("false")]);
 
         let output = run_shell_script(&script, &home_directory);
 
@@ -7249,6 +7277,192 @@ chmod +x ./install.sh
         }))
     }
 
+    #[gpui::test]
+    async fn test_named_lifecycle_commands_run_in_parallel(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-parallel-hooks-test",
+                "image": "test_image:latest",
+                "onCreateCommand": { "first": "echo 1", "second": "echo 2", "third": "echo 3" },
+                "postCreateCommand": { "fourth": "echo 4", "fifth": "echo 5" },
+                "postAttachCommand": "echo 6"
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            test_dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .unwrap()
+                .len(),
+            6
+        );
+        // The commands of one object run together, but one lifecycle stage
+        // finishes before the next one starts.
+        assert_eq!(
+            test_dependencies
+                .docker
+                .most_concurrent_execs
+                .load(Ordering::SeqCst),
+            3
+        );
+    }
+
+    #[gpui::test]
+    async fn test_commands_after_wait_for_do_not_hold_up_the_connection(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-wait-for-test",
+                "image": "test_image:latest",
+                "onCreateCommand": "echo created",
+                "postCreateCommand": "echo post-created",
+                "postStartCommand": "serve never-finishes",
+                "waitFor": "postCreateCommand"
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let recorded_commands = || -> Vec<String> {
+            test_dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|exec| super::command_to_shell_string(&exec._inner_command))
+                .collect()
+        };
+        assert!(
+            recorded_commands()
+                .iter()
+                .any(|command| command.contains("echo post-created")),
+            "the command named by waitFor runs before the container is handed over"
+        );
+
+        cx.run_until_parked();
+        assert!(
+            recorded_commands()
+                .iter()
+                .any(|command| command.contains("never-finishes")),
+            "later commands still run, in the background"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_named_initialize_commands_run_in_parallel(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-parallel-initialize-test",
+                "image": "test_image:latest",
+                "initializeCommand": { "first": "host-setup one", "second": "host-setup two" }
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest
+            .run_initialize_commands()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            test_dependencies
+                .command_runner
+                .commands_by_program("/bin/sh")
+                .len(),
+            2
+        );
+        assert_eq!(
+            test_dependencies
+                .command_runner
+                .most_concurrent_commands
+                .load(Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_feature_lifecycle_commands_run_before_the_configured_ones(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-hooks-test",
+                "image": "test_image:latest",
+                "features": { "./tooling": {} },
+                "onCreateCommand": "echo configured-create",
+                "postAttachCommand": ["echo", "configured-attach"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer/tooling"),
+                serde_json::json!({
+                    "devcontainer-feature.json": r#"{
+                        "id": "tooling",
+                        "version": "1.0.0",
+                        "onCreateCommand": "echo feature-create",
+                        "postCreateCommand": ["echo", "feature-post-create"],
+                        "postAttachCommand": "echo feature-attach"
+                    }"#,
+                    "install.sh": "#!/bin/sh\nset -e",
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let executed: Vec<Vec<String>> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exec| {
+                std::iter::once(exec._inner_command.get_program())
+                    .chain(exec._inner_command.get_args())
+                    .map(|argument| argument.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            executed,
+            [
+                vec!["/bin/sh", "-c", "echo feature-create"],
+                vec!["/bin/sh", "-c", "echo configured-create"],
+                vec!["echo", "feature-post-create"],
+                vec!["/bin/sh", "-c", "echo feature-attach"],
+                vec!["echo", "configured-attach"],
+            ]
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_spawns_devcontainer_with_local_feature(cx: &mut TestAppContext) {
@@ -8047,6 +8261,8 @@ RUN echo $RUBY_VERSION2
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
         engine_cli: String,
         engine_kind: EngineKind,
+        running_execs: AtomicUsize,
+        most_concurrent_execs: AtomicUsize,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
@@ -8066,6 +8282,8 @@ RUN echo $RUBY_VERSION2
                 engine_kind: EngineKind::Docker,
                 has_buildx: true,
                 exec_commands_recorded: Mutex::new(Vec::new()),
+                running_execs: AtomicUsize::new(0),
+                most_concurrent_execs: AtomicUsize::new(0),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
                 removed_container_ids: Mutex::new(Vec::new()),
@@ -8424,17 +8642,39 @@ RUN echo $RUBY_VERSION2
             env: &HashMap<String, String>,
             inner_command: Command,
         ) -> Result<(), DevContainerError> {
-            let mut record = self
-                .exec_commands_recorded
+            let never_finishes =
+                super::command_to_shell_string(&inner_command).contains("never-finishes");
+            self.exec_commands_recorded
                 .lock()
-                .expect("should be available");
-            record.push(RecordedExecCommand {
-                _container_id: container_id.to_string(),
-                _remote_folder: remote_folder.to_string(),
-                _user: user.to_string(),
-                env: env.clone(),
-                _inner_command: inner_command,
-            });
+                .expect("should be available")
+                .push(RecordedExecCommand {
+                    _container_id: container_id.to_string(),
+                    _remote_folder: remote_folder.to_string(),
+                    _user: user.to_string(),
+                    env: env.clone(),
+                    _inner_command: inner_command,
+                });
+
+            if never_finishes {
+                futures::future::pending::<()>().await;
+            }
+
+            // Stay pending once, so commands started together overlap.
+            let running = self.running_execs.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_concurrent_execs
+                .fetch_max(running, Ordering::SeqCst);
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.running_execs.fetch_sub(1, Ordering::SeqCst);
             Ok(())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
@@ -8482,12 +8722,16 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
+        running_commands: AtomicUsize,
+        most_concurrent_commands: AtomicUsize,
     }
 
     impl TestCommandRunner {
         fn new() -> Self {
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
+                running_commands: AtomicUsize::new(0),
+                most_concurrent_commands: AtomicUsize::new(0),
             }
         }
 
@@ -8504,15 +8748,33 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
-            let mut record = self.commands_recorded.lock().expect("poisoned");
+            self.commands_recorded
+                .lock()
+                .expect("poisoned")
+                .push(TestCommand {
+                    program: command.get_program().display().to_string(),
+                    args: command
+                        .get_args()
+                        .map(|a| a.display().to_string())
+                        .collect(),
+                });
 
-            record.push(TestCommand {
-                program: command.get_program().display().to_string(),
-                args: command
-                    .get_args()
-                    .map(|a| a.display().to_string())
-                    .collect(),
-            });
+            // Stay pending once, so commands started together overlap.
+            let running = self.running_commands.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_concurrent_commands
+                .fetch_max(running, Ordering::SeqCst);
+            let mut yielded = false;
+            futures::future::poll_fn(|cx| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.running_commands.fetch_sub(1, Ordering::SeqCst);
 
             Ok(Output {
                 status: ExitStatus::default(),

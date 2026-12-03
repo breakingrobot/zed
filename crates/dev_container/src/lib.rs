@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fs::Fs;
-use gpui::{App, AppContext, WeakEntity};
+use gpui::{App, AppContext, BackgroundExecutor, WeakEntity};
 use http_client::HttpClient;
 use project::{Project, ProjectEnvironment};
 use remote::DockerHost;
@@ -74,6 +74,7 @@ pub struct DevContainerContext {
     /// Set when the project lives on another machine, in which case that
     /// machine's container engine builds and runs the dev container.
     pub host: Option<DevContainerHost>,
+    pub background_executor: BackgroundExecutor,
 }
 
 /// Whether dev containers can be started for this project: either it is local,
@@ -141,6 +142,7 @@ impl DevContainerContext {
             http_client,
             environment,
             host,
+            background_executor: cx.background_executor().clone(),
         })
     }
 
@@ -450,6 +452,7 @@ mod tests {
             http_client: FakeHttpClient::with_404_response(),
             environment: WeakEntity::new_invalid(),
             host: None,
+            background_executor: cx.executor(),
         };
 
         let environment = context.environment(cx).await;

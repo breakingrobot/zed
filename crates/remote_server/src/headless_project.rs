@@ -1428,7 +1428,8 @@ impl HeadlessProject {
         mut cx: AsyncApp,
     ) -> Result<proto::StartDevContainerResponse> {
         let request = envelope.payload;
-        let context = this.read_with(&cx, |this, _| DevContainerContext {
+        let context = this.read_with(&cx, |this, cx| DevContainerContext {
+            background_executor: cx.background_executor().clone(),
             project_directory: Arc::from(Path::new(&request.project_directory)),
             use_podman: request.use_podman,
             engine: request.engine,

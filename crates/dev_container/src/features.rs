@@ -6,7 +6,7 @@ use serde_json_lenient::Value;
 
 use crate::{
     devcontainer_api::DevContainerError,
-    devcontainer_json::{FeatureOptions, MountDefinition},
+    devcontainer_json::{FeatureOptions, LifecycleHook, LifecycleScript, MountDefinition},
     safe_id_upper,
 };
 
@@ -233,6 +233,28 @@ RUN chmod -R 0755 {full_dest} \
         self.file_path.clone()
     }
 
+    /// The commands this Feature asks to run at the given point of the
+    /// container's lifecycle.
+    pub(crate) fn lifecycle_script(&self, hook: LifecycleHook) -> Option<LifecycleScript> {
+        let value = match hook {
+            LifecycleHook::OnCreate => &self.feature_json.on_create_command,
+            LifecycleHook::UpdateContent => &self.feature_json.update_content_command,
+            LifecycleHook::PostCreate => &self.feature_json.post_create_command,
+            LifecycleHook::PostStart => &self.feature_json.post_start_command,
+            LifecycleHook::PostAttach => &self.feature_json.post_attach_command,
+        };
+        let value = value.as_ref().filter(|value| !value.is_null())?;
+        match serde_json_lenient::from_value(value.clone()) {
+            Ok(script) => Some(script),
+            Err(error) => {
+                log::error!(
+                    "Ignoring invalid {hook:?} command of feature {}: {error}",
+                    self.user_feature_id
+                );
+                None
+            }
+        }
+    }
     pub(crate) fn build_metadata_entry(
         &self,
     ) -> serde_json_lenient::Map<String, serde_json_lenient::Value> {
