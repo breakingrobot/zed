@@ -2694,11 +2694,7 @@ pub(crate) async fn read_devcontainer_configuration(
     context: &DevContainerContext,
     environment: HashMap<String, String>,
 ) -> Result<DevContainer, DevContainerError> {
-    let docker = if context.use_podman {
-        Docker::new("podman", context.use_buildkit).await
-    } else {
-        Docker::new("docker", context.use_buildkit).await
-    };
+    let docker = Docker::new(&context.engine_cli(), context.use_buildkit).await;
     let mut dev_container = DevContainerManifest::new(
         context,
         environment,
@@ -2718,11 +2714,7 @@ pub(crate) async fn spawn_dev_container(
     config: DevContainerConfig,
     local_project_path: &Path,
 ) -> Result<DevContainerUp, DevContainerError> {
-    let docker = if context.use_podman {
-        Docker::new("podman", context.use_buildkit).await
-    } else {
-        Docker::new("docker", context.use_buildkit).await
-    };
+    let docker = Docker::new(&context.engine_cli(), context.use_buildkit).await;
     let mut devcontainer_manifest = DevContainerManifest::new(
         context,
         environment,
@@ -3605,6 +3597,7 @@ mod test {
         let context = DevContainerContext {
             project_directory: SanitizedPath::cast_arc(project_path),
             use_podman: false,
+            engine: None,
             use_buildkit: None,
             fs: fs.clone(),
             http_client: http_client.clone(),

@@ -1429,6 +1429,7 @@ impl HeadlessProject {
         let context = this.read_with(&cx, |this, _| DevContainerContext {
             project_directory: Arc::from(Path::new(&request.project_directory)),
             use_podman: request.use_podman,
+            engine: request.engine,
             use_buildkit: request.use_buildkit,
             fs: this.fs.clone(),
             http_client: this.http_client.clone(),

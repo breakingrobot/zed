@@ -149,6 +149,7 @@ mod tests {
             remote_user: "anth".to_string(),
             upload_binary_over_docker_exec: true,
             use_podman: true,
+            engine: None,
             remote_env: BTreeMap::from([("FOO".to_string(), "BAR".to_string())]),
             host: None,
         });
@@ -158,6 +159,7 @@ mod tests {
             remote_user: "anth".to_string(),
             upload_binary_over_docker_exec: false,
             use_podman: false,
+            engine: None,
             remote_env: BTreeMap::new(),
             host: None,
         });
