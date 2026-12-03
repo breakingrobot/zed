@@ -31,9 +31,9 @@ use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    DevContainerOrigin, ForwardedPort, PortProtocol, RemoteArch, RemoteClientDelegate,
-    RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform, SshConnectionOptions,
-    WslConnectionOptions,
+    DetectedPort, DevContainerOrigin, ForwardedPort, PortProtocol, RemoteArch,
+    RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform,
+    SshConnectionOptions, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
@@ -158,6 +158,22 @@ struct PortForwards {
     /// The ports that were forwarded because a program listens on them.
     detected: BTreeSet<u16>,
     detection: Option<Task<()>>,
+    detected_ports_sender: Option<UnboundedSender<DetectedPort>>,
+    /// Kept until it is asked for, so that the ports detected before then
+    /// are not lost.
+    detected_ports_receiver: Option<UnboundedReceiver<DetectedPort>>,
+}
+
+impl PortForwards {
+    fn detected_ports_sender(&mut self) -> UnboundedSender<DetectedPort> {
+        if let Some(sender) = &self.detected_ports_sender {
+            return sender.clone();
+        }
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        self.detected_ports_sender = Some(sender.clone());
+        self.detected_ports_receiver = Some(receiver);
+        sender
+    }
 }
 
 /// How long a forwarded connection waits for the port to accept it.
@@ -884,6 +900,7 @@ impl DockerExecConnection {
             .collect();
         let ports_attributes = self.ports_attributes.clone();
         let port_forwards = self.port_forwards.clone();
+        let detected_ports = self.port_forwards.lock().detected_ports_sender();
         let executor = self.executor.clone();
         let detection = self.executor.spawn(async move {
             // The remote server stops when its input is closed, which
@@ -937,7 +954,13 @@ impl DockerExecConnection {
                         Err(error) => Err(error),
                     };
                     match forwarded {
-                        Ok(()) => log::info!("Forwarding port {port} of the dev container"),
+                        Ok(()) => {
+                            log::info!("Forwarding port {port} of the dev container");
+                            if let Some(detected_port) = ports_attributes.describe_detected(port) {
+                                // Nobody may be listening, which is fine.
+                                detected_ports.unbounded_send(detected_port).ok();
+                            }
+                        }
                         Err(error) => log::info!("Not forwarding port {port}: {error:#}"),
                     }
                 }
@@ -1280,6 +1303,12 @@ impl RemoteConnection for DockerExecConnection {
 
     fn stop_forwarding_port(&self, port: u16) {
         self.port_forwards.lock().relayed.remove(&port);
+    }
+
+    fn detected_ports(&self) -> Option<UnboundedReceiver<DetectedPort>> {
+        let mut port_forwards = self.port_forwards.lock();
+        port_forwards.detected_ports_sender();
+        port_forwards.detected_ports_receiver.take()
     }
 
     fn dev_container_origin(&self) -> Option<DevContainerOrigin> {
@@ -1670,7 +1699,17 @@ struct PortsAttributes {
 struct PortAttributes {
     label: Option<String>,
     protocol: PortProtocol,
-    ignored_when_detected: bool,
+    on_detected: OnDetected,
+}
+
+/// The `onAutoForward` of a port: what happens once a program listens on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OnDetected {
+    #[default]
+    Notify,
+    OpenBrowser,
+    Silent,
+    Ignore,
 }
 
 impl PortsAttributes {
@@ -1713,7 +1752,21 @@ impl PortsAttributes {
     /// Whether `onAutoForward` lets the port be forwarded once a program
     /// listens on it.
     fn forwards_when_detected(&self, port: u16) -> bool {
-        !self.attributes(port).ignored_when_detected
+        self.attributes(port).on_detected != OnDetected::Ignore
+    }
+
+    /// What to tell the user about a port that was forwarded because a
+    /// program listens on it, unless `onAutoForward` asks for silence.
+    fn describe_detected(&self, port: u16) -> Option<DetectedPort> {
+        let open_in_browser = match self.attributes(port).on_detected {
+            OnDetected::Notify => false,
+            OnDetected::OpenBrowser => true,
+            OnDetected::Silent | OnDetected::Ignore => return None,
+        };
+        Some(DetectedPort {
+            port: self.describe(port, true),
+            open_in_browser,
+        })
     }
 
     fn describe(&self, port: u16, relayed: bool) -> ForwardedPort {
@@ -1736,7 +1789,12 @@ impl PortAttributes {
                 Some("https") => PortProtocol::Https,
                 _ => PortProtocol::Http,
             },
-            ignored_when_detected: text("onAutoForward") == Some("ignore"),
+            on_detected: match text("onAutoForward") {
+                Some("openBrowser" | "openBrowserOnce" | "openPreview") => OnDetected::OpenBrowser,
+                Some("silent") => OnDetected::Silent,
+                Some("ignore") => OnDetected::Ignore,
+                _ => OnDetected::Notify,
+            },
         }
     }
 }
@@ -3047,6 +3105,84 @@ exit 0"#,
         assert_eq!(
             calls,
             ["exec -u user -i container_id /tmp/zed/remote-server listening-ports "]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tells_what_to_do_about_the_ports_it_forwards_when_detected() -> Result<()> {
+        let free_port = || -> Result<u16> {
+            Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port())
+        };
+        let (announced, opened, silent) = (free_port()?, free_port()?, free_port()?);
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!(
+                "case \"$*\" in *listening-ports*) echo '{announced}'; echo '{announced} {opened}'; echo '{announced} {opened} {silent}'; cat > /dev/null ;; esac\nexit 0"
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.ports_attributes = PortsAttributes::from_labels(&HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            serde_json::json!([{
+                "portsAttributes": {
+                    announced.to_string(): { "label": "Application" },
+                    opened.to_string(): { "onAutoForward": "openBrowser", "protocol": "https" },
+                    silent.to_string(): { "onAutoForward": "silent" }
+                }
+            }])
+            .to_string(),
+        )]));
+        let mut detected_ports = connection
+            .detected_ports()
+            .context("the connection tells about detected ports once")?;
+        assert!(connection.detected_ports().is_none());
+
+        connection.forward_detected_ports()?;
+
+        let mut detected = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while connection.forwarded_ports().len() < 3 {
+            dispatcher.run_until_parked();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the three ports are forwarded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        while let Ok(port) = detected_ports.try_recv() {
+            detected.push(port);
+        }
+        assert_eq!(
+            detected,
+            [
+                DetectedPort {
+                    port: ForwardedPort {
+                        port: announced,
+                        relayed: true,
+                        label: Some("Application".to_string()),
+                        protocol: PortProtocol::Http,
+                    },
+                    open_in_browser: false,
+                },
+                DetectedPort {
+                    port: ForwardedPort {
+                        port: opened,
+                        relayed: true,
+                        label: None,
+                        protocol: PortProtocol::Https,
+                    },
+                    open_in_browser: true,
+                },
+            ]
         );
         Ok(())
     }

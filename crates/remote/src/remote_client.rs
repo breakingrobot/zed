@@ -131,6 +131,15 @@ pub struct ForwardedPort {
     pub protocol: PortProtocol,
 }
 
+/// A port that was forwarded because a program of the remote started
+/// listening on it, which the user is to be told about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedPort {
+    pub port: ForwardedPort,
+    /// Whether the project asks for the port to be opened in a browser.
+    pub open_in_browser: bool,
+}
+
 /// The project a dev container was created from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevContainerOrigin {
@@ -1636,6 +1645,11 @@ pub trait RemoteConnection: Send + Sync {
         .boxed()
     }
     fn stop_forwarding_port(&self, _port: u16) {}
+    /// The ports that get forwarded because a program of the remote started
+    /// listening on them, as this happens. They can be taken once.
+    fn detected_ports(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<DetectedPort>> {
+        None
+    }
     /// The project the remote was created from, when it is a dev container.
     fn dev_container_origin(&self) -> Option<DevContainerOrigin> {
         None

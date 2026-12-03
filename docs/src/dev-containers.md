@@ -102,10 +102,10 @@ The same command lists the forwarded ports: confirm one to open it in your brows
 Ports forwarded this way last until you close the project.
 
 Zed also forwards the ports that programs start listening on in the container, such as the development server you run in a terminal, for as long as they are listened on. They appear in the same list. The ports opened by the programs Zed starts for itself, such as language servers, are left alone.
-To keep a port from being forwarded this way, give it `"onAutoForward": "ignore"` in `portsAttributes`; in `otherPortsAttributes`, this turns the detection off for every port that `portsAttributes` does not name.
+Zed tells you when it forwards such a port, and offers to open it in your browser. The `onAutoForward` of the port in `portsAttributes` (or `otherPortsAttributes`) changes this: `"openBrowser"` opens the port in your browser right away, `"silent"` forwards it without telling you, and `"ignore"` does not forward it at all.
 
 The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
-The other values of `onAutoForward` and the other properties of `portsAttributes` are ignored.
+`"openBrowserOnce"` and `"openPreview"` behave as `"openBrowser"`. The other properties of `portsAttributes` are ignored.
 
 ### Leaving the container
 
