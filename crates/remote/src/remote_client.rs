@@ -131,6 +131,17 @@ pub struct ForwardedPort {
     pub protocol: PortProtocol,
 }
 
+/// The project a dev container was created from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevContainerOrigin {
+    /// The folder of the project, on the machine that runs the container.
+    pub local_folder: String,
+    /// The `devcontainer.json` the container was created from, on that machine.
+    pub config_file: Option<String>,
+    /// Where the folder of the project is mounted in the container.
+    pub workspace_folder: Option<String>,
+}
+
 /// The protocol to open a forwarded port with in a browser.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PortProtocol {
@@ -1611,6 +1622,10 @@ pub trait RemoteConnection: Send + Sync {
         .boxed()
     }
     fn stop_forwarding_port(&self, _port: u16) {}
+    /// The project the remote was created from, when it is a dev container.
+    fn dev_container_origin(&self) -> Option<DevContainerOrigin> {
+        None
+    }
     fn has_been_killed(&self) -> bool;
     fn shares_network_interface(&self) -> bool {
         false

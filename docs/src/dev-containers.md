@@ -100,6 +100,10 @@ Ports forwarded this way last until you close the project.
 The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
 The other properties of `portsAttributes` are ignored.
 
+### Leaving the container
+
+Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container.
+
 ### Closing the project
 
 When you close the last Zed window that uses a dev container, Zed stops the container, or all the services of its Docker Compose project.

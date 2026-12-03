@@ -54,6 +54,7 @@ use workspace::{
 };
 use zed_actions::{
     OpenDevContainer, OpenRecent, OpenRemote, RebuildDevContainer, RebuildDevContainerWithoutCache,
+    ReopenFolderLocally,
 };
 
 actions!(
@@ -205,6 +206,68 @@ pub(crate) fn default_open_in_new_window(cx: &App) -> bool {
         workspace::WorkspaceSettings::get_global(cx).default_open_behavior,
         DefaultOpenBehavior::NewWindow
     )
+}
+
+/// Registers the actions of a window whose project is in a container.
+fn register_container_actions(
+    workspace: &mut Workspace,
+    _: Option<&mut Window>,
+    cx: &mut Context<Workspace>,
+) {
+    let is_in_container = matches!(
+        workspace.project().read(cx).remote_connection_options(cx),
+        Some(RemoteConnectionOptions::Docker(_))
+    );
+    if !is_in_container {
+        return;
+    }
+    workspace.register_action(|workspace, _: &ReopenFolderLocally, window, cx| {
+        let project = workspace.project().read(cx);
+        let Some(RemoteConnectionOptions::Docker(container)) =
+            project.remote_connection_options(cx).cloned()
+        else {
+            return;
+        };
+        let origin = project
+            .remote_client()
+            .and_then(|client| client.read(cx).remote_connection())
+            .and_then(|connection| connection.dev_container_origin());
+        let app_state = workspace.app_state().clone();
+        let open_options = OpenOptions {
+            requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+            ..OpenOptions::default()
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let origin = anyhow::Context::context(
+                origin,
+                "This container was not created from a project, so there is no folder to reopen.",
+            )?;
+            let paths = vec![PathBuf::from(origin.local_folder)];
+            match container.host {
+                Some(host) => {
+                    open_remote_project(
+                        host.connection_options(),
+                        paths,
+                        app_state,
+                        open_options,
+                        cx,
+                    )
+                    .await?;
+                }
+                None => {
+                    cx.update(|_, cx| workspace::open_paths(&paths, app_state, open_options, cx))?
+                        .await?;
+                }
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to reopen the folder",
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
+    });
 }
 
 fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
@@ -470,6 +533,8 @@ pub fn init(cx: &mut App) {
     });
 
     cx.observe_new(DisconnectedOverlay::register).detach();
+
+    cx.observe_new(register_container_actions).detach();
 
     cx.on_action(|_: &OpenDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Reuse, cx)

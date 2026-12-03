@@ -9,8 +9,8 @@ mod transport;
 #[cfg(target_os = "windows")]
 pub use remote_client::OpenWslPath;
 pub use remote_client::{
-    CommandTemplate, ConnectionIdentifier, ConnectionState, ForwardedPort, Interactive,
-    PortProtocol, RemoteArch, RemoteClient, RemoteClientDelegate, RemoteClientEvent,
+    CommandTemplate, ConnectionIdentifier, ConnectionState, DevContainerOrigin, ForwardedPort,
+    Interactive, PortProtocol, RemoteArch, RemoteClient, RemoteClientDelegate, RemoteClientEvent,
     RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform, connect,
     has_active_connection,
 };

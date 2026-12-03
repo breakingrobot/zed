@@ -31,8 +31,9 @@ use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    ForwardedPort, PortProtocol, RemoteArch, RemoteClientDelegate, RemoteConnection,
-    RemoteConnectionOptions, RemoteOs, RemotePlatform, SshConnectionOptions, WslConnectionOptions,
+    DevContainerOrigin, ForwardedPort, PortProtocol, RemoteArch, RemoteClientDelegate,
+    RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform, SshConnectionOptions,
+    WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
@@ -143,6 +144,7 @@ pub(crate) struct DockerExecConnection {
     shutdown_action: ShutdownAction,
     forward_ports: Vec<u16>,
     ports_attributes: PortsAttributes,
+    dev_container_origin: Option<DevContainerOrigin>,
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
     executor: BackgroundExecutor,
 }
@@ -201,6 +203,7 @@ impl DockerExecConnection {
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
             ports_attributes: PortsAttributes::default(),
+            dev_container_origin: None,
             port_forwards: Default::default(),
             executor: cx.background_executor().clone(),
         };
@@ -752,17 +755,26 @@ impl DockerExecConnection {
         self.forward_ports = forwarded_ports(&labels);
         self.ports_attributes = PortsAttributes::from_labels(&labels);
 
+        let workspace_folder = labels.get("devcontainer.local_folder").and_then(|folder| {
+            let mounts = container.mounts.as_deref().unwrap_or_default();
+            let mount = mounts.iter().find(|mount| &mount.source == folder)?;
+            Some(mount.destination.as_str())
+        });
+        self.dev_container_origin =
+            labels
+                .get("devcontainer.local_folder")
+                .map(|local_folder| DevContainerOrigin {
+                    local_folder: local_folder.clone(),
+                    config_file: labels.get("devcontainer.config_file").cloned(),
+                    workspace_folder: workspace_folder.map(String::from),
+                });
+
         let mut post_start_scripts = Vec::new();
         if !container.state.running {
             self.run_docker_command("start", &[&container_id])
                 .await
                 .context("starting the dev container")?;
 
-            let workspace_folder = labels.get("devcontainer.local_folder").and_then(|folder| {
-                let mounts = container.mounts.as_deref().unwrap_or_default();
-                let mount = mounts.iter().find(|mount| &mount.source == folder)?;
-                Some(mount.destination.as_str())
-            });
             for script in metadata_post_start_scripts(&labels) {
                 let mut commands = Vec::new();
                 for arguments in script {
@@ -1163,6 +1175,10 @@ impl RemoteConnection for DockerExecConnection {
 
     fn stop_forwarding_port(&self, port: u16) {
         self.port_forwards.lock().relayed.remove(&port);
+    }
+
+    fn dev_container_origin(&self) -> Option<DevContainerOrigin> {
+        self.dev_container_origin.clone()
     }
 
     fn has_been_killed(&self) -> bool {
@@ -2401,6 +2417,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn knows_the_project_a_dev_container_was_created_from() -> Result<()> {
+        let origin_after_resuming = |directory: &Path, inspect: &str| {
+            let mut origin = None;
+            engine_calls(directory, inspect, async |connection| {
+                connection.resume_container().await?.await?;
+                origin = connection.dev_container_origin();
+                Ok(())
+            })?;
+            anyhow::Ok(origin)
+        };
+        let directory = tempfile::tempdir()?;
+
+        let dev_container = r#"{
+            "State": {"Running": true},
+            "Config": {"Labels": {
+                "devcontainer.local_folder": "/home/me/project",
+                "devcontainer.config_file": "/home/me/project/.devcontainer/devcontainer.json"
+            }},
+            "Mounts": [
+                {"Source": "/var/lib/docker/volumes/cache", "Destination": "/cache"},
+                {"Source": "/home/me/project", "Destination": "/workspaces/project"}
+            ]
+        }"#;
+        assert_eq!(
+            origin_after_resuming(directory.path(), dev_container)?,
+            Some(DevContainerOrigin {
+                local_folder: "/home/me/project".to_string(),
+                config_file: Some("/home/me/project/.devcontainer/devcontainer.json".to_string()),
+                workspace_folder: Some("/workspaces/project".to_string()),
+            })
+        );
+
+        let other_container = r#"{"State":{"Running":true},"Config":{"Labels":{"app":"web"}}}"#;
+        assert_eq!(
+            origin_after_resuming(&directory.path().join("other"), other_container)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn runs_the_post_start_commands_of_a_container_it_started() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let inspect = r#"{
@@ -2794,6 +2852,7 @@ exit 0"#,
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
             ports_attributes: PortsAttributes::default(),
+            dev_container_origin: None,
             port_forwards: Default::default(),
             executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }
