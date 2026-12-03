@@ -418,6 +418,16 @@ impl<'de> Deserialize<'de> for ZedCustomizationsWrapper {
     }
 }
 
+/// The points of a container's lifecycle at which commands run inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifecycleHook {
+    OnCreate,
+    UpdateContent,
+    PostCreate,
+    PostStart,
+    PostAttach,
+}
+
 impl LifecycleScript {
     fn from_map(args: HashMap<String, Vec<String>>) -> Self {
         Self {
