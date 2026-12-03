@@ -598,10 +598,15 @@ impl RemoteClient {
             // Drop `multiplex_task` because it owns our remote_connection_proxy_process, which is a
             // child of master_process.
             drop(multiplex_task);
-            // Now drop the rest of state, which kills master process.
             drop(heartbeat_task);
-            drop(remote_connection);
             drop(delegate);
+            // The connection pool only holds weak references, so a single
+            // strong one means that no other project uses this connection.
+            if Arc::strong_count(&remote_connection) == 1 {
+                remote_connection.close().await.log_err();
+            }
+            // Now drop the rest of state, which kills master process.
+            drop(remote_connection);
         })
     }
 
@@ -1559,6 +1564,10 @@ pub trait RemoteConnection: Send + Sync {
         cx: &App,
     ) -> Task<Result<()>>;
     async fn kill(&self) -> Result<()>;
+    /// Called once the last project using this connection is closed.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
     fn has_been_killed(&self) -> bool;
     fn shares_network_interface(&self) -> bool {
         false

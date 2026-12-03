@@ -139,6 +139,15 @@ pub(crate) struct DockerExecConnection {
     os_version: Option<String>,
     path_style: Option<PathStyle>,
     shell: String,
+    shutdown_action: ShutdownAction,
+}
+
+/// What happens to the container once the last project using it is closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShutdownAction {
+    None,
+    StopContainer,
+    StopCompose { project: String },
 }
 
 impl DockerExecConnection {
@@ -173,6 +182,7 @@ impl DockerExecConnection {
             os_version: None,
             path_style: None,
             shell: "sh".to_owned(),
+            shutdown_action: ShutdownAction::None,
         };
         let (release_channel, version, commit) = cx.update(|cx| {
             (
@@ -182,6 +192,7 @@ impl DockerExecConnection {
             )
         });
         this.start_container().await?;
+        this.shutdown_action = this.discover_shutdown_action().await;
         let remote_platform = this.check_remote_platform().await?;
 
         this.path_style = match remote_platform.os {
@@ -703,6 +714,28 @@ impl DockerExecConnection {
         Ok(())
     }
 
+    async fn discover_shutdown_action(&self) -> ShutdownAction {
+        let labels = self
+            .run_docker_command(
+                "inspect",
+                &[
+                    "--format",
+                    "{{json .Config.Labels}}",
+                    &self.connection_options.container_id,
+                ],
+            )
+            .await;
+        match labels {
+            Ok(labels) => shutdown_action_from_labels(&labels),
+            Err(error) => {
+                // Without its labels there is no telling whether the container
+                // is meant to be stopped, so it is left alone.
+                log::warn!("Failed to read the labels of the dev container: {error:#}");
+                ShutdownAction::None
+            }
+        }
+    }
+
     async fn run_docker_command(
         &self,
         subcommand: &str,
@@ -947,6 +980,23 @@ impl RemoteConnection for DockerExecConnection {
         Ok(())
     }
 
+    async fn close(&self) -> Result<()> {
+        match &self.shutdown_action {
+            ShutdownAction::None => {}
+            ShutdownAction::StopContainer => {
+                self.run_docker_command("stop", &[&self.connection_options.container_id])
+                    .await
+                    .context("stopping the dev container")?;
+            }
+            ShutdownAction::StopCompose { project } => {
+                self.run_docker_command("compose", &["-p", project, "stop"])
+                    .await
+                    .context("stopping the services of the dev container")?;
+            }
+        }
+        Ok(())
+    }
+
     fn has_been_killed(&self) -> bool {
         self.host
             .as_ref()
@@ -1137,6 +1187,36 @@ impl RemoteConnection for DockerExecConnection {
 }
 
 const EXIT_AFTER_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Reads the `shutdownAction` of a dev container from the JSON object of its
+/// labels. The last entry of its metadata that sets one wins.
+fn shutdown_action_from_labels(labels: &str) -> ShutdownAction {
+    let labels: HashMap<String, String> = serde_json::from_str(labels).unwrap_or_default();
+    // A container Zed merely attached to is not Zed's to stop.
+    if !labels.contains_key("devcontainer.metadata")
+        && !labels.contains_key("devcontainer.local_folder")
+    {
+        return ShutdownAction::None;
+    }
+    let compose_project = labels.get("com.docker.compose.project").cloned();
+    let metadata = labels
+        .get("devcontainer.metadata")
+        .and_then(|metadata| serde_json::from_str::<serde_json::Value>(metadata).ok());
+    let entries = match metadata {
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(entry) => vec![entry],
+        None => Vec::new(),
+    };
+    let configured = entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry.get("shutdownAction")?.as_str());
+    match (configured, compose_project) {
+        (Some("none"), _) => ShutdownAction::None,
+        (Some("stopContainer"), _) | (_, None) => ShutdownAction::StopContainer,
+        (_, Some(project)) => ShutdownAction::StopCompose { project },
+    }
+}
 
 fn push_environment<'a>(
     args: &mut Vec<String>,
@@ -1897,6 +1977,84 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn calls_when_closing(directory: &Path, labels: &str) -> Result<Vec<String>> {
+        let docker_cli = fake_docker_cli(
+            directory,
+            &format!("[ \"$1\" = inspect ] && cat <<'LABELS'\n{labels}\nLABELS\nexit 0"),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+
+        smol::block_on(async {
+            connection.shutdown_action = connection.discover_shutdown_action().await;
+            connection.close().await
+        })?;
+
+        let mut calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        calls.retain(|call| !call.starts_with("inspect "));
+        Ok(calls)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_the_container_when_closing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            calls_when_closing(
+                directory.path(),
+                r#"{"devcontainer.metadata":"[{\"remoteUser\":\"dev\"}]"}"#
+            )?,
+            ["stop container_id "]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_the_container_running_when_asked_to() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            calls_when_closing(
+                directory.path(),
+                r#"{"devcontainer.metadata":"[{\"shutdownAction\":\"stopContainer\"},{\"shutdownAction\":\"none\"}]"}"#
+            )?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_the_services_of_a_compose_project_when_closing() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            calls_when_closing(
+                directory.path(),
+                r#"{"com.docker.compose.project":"shop","devcontainer.local_folder":"/projects/shop"}"#
+            )?,
+            ["compose -p shop stop "]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_containers_that_are_not_dev_containers_running() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            calls_when_closing(directory.path(), r#"{"maintainer":"someone"}"#)?,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            calls_when_closing(&directory.path().join("unlabelled"), "null")?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
     #[test]
     fn is_killed_together_with_its_host() {
         assert!(!connection(&[]).has_been_killed());
@@ -1926,6 +2084,7 @@ mod tests {
             os_version: None,
             path_style: None,
             shell: "/bin/sh".to_string(),
+            shutdown_action: ShutdownAction::None,
         }
     }
 
