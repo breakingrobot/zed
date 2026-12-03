@@ -11,7 +11,7 @@ If your repository includes a `.devcontainer/devcontainer.json` file, Zed can op
 
 ## Requirements
 
-- Docker or Podman must be installed and available in your `PATH`. If you use `podman`, you must set the `use_podman` setting in your Zed settings.json to true.
+- A container engine must be installed and available in your `PATH`: Docker, Podman or, on Windows, `wslc`. See [Container engines](#container-engines) to choose one.
 - Your project must contain a `.devcontainer/devcontainer.json` directory/file.
 
 By default Zed builds dev container images with BuildKit when the `docker buildx` plugin is available. If your Docker-compatible engine lacks an integrated BuildKit (for example, Apple Container accessed through a Docker-API bridge), set `"dev_container_use_buildkit": false` in your settings.json to use the classic Docker builder instead.
@@ -44,7 +44,34 @@ Zed's remote server on that machine reads the configuration, downloads Features,
 
 Variables such as `${localWorkspaceFolder}` and `${localEnv:...}` refer to the machine that holds the project, and `initializeCommand` runs there.
 
-Settings such as `use_podman` and `dev_container_use_buildkit` are read from your local settings and applied to the engine of the machine that holds the project.
+Settings such as `dev_container_engine` and `dev_container_use_buildkit` are read from your local settings and applied to the engine of the machine that holds the project.
+
+## Container engines
+
+Zed runs `docker` by default. To use another engine, set `dev_container_engine` in your settings.json to the name of its command line tool, or to its full path when it is not in your `PATH`:
+
+```json [settings]
+{
+  "dev_container_engine": "podman"
+}
+```
+
+`"use_podman": true` is still supported and is equivalent to `"dev_container_engine": "podman"`.
+
+Zed asks the tool which engine it is (through `<engine> -v`), so a Podman installed under another name or path behaves as Podman.
+
+### Podman
+
+- Zed passes `--userns=keep-id` when the container runs as a non-root user, so files in the workspace keep your ownership with rootless Podman. Set your own `--userns`, `--uidmap` or `--gidmap` in `runArgs` to override this.
+- Docker Compose configurations run through `podman compose`.
+
+### wslc
+
+`wslc` is the container command line tool that ships with recent versions of the Windows Subsystem for Linux. Its command line is not fully compatible with Docker's, so some of the dev container specification is not available with it:
+
+- Docker Compose configurations (`dockerComposeFile`) are not supported.
+- Images are built without BuildKit. Features are installed from a prepared build context instead of an additional build context, and `cacheFrom` is ignored.
+- `init`, `privileged` and `securityOpt` are ignored when the container is created.
 
 ## Editing the dev container configuration
 

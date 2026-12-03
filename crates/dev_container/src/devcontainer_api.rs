@@ -277,7 +277,7 @@ pub async fn start_dev_container_with_config(
         return start_dev_container_on_host(host, &context, actual_config).await;
     }
 
-    check_for_docker(context.use_podman).await?;
+    check_for_docker(&context.engine_cli()).await?;
 
     match spawn_dev_container(
         &context,
@@ -307,6 +307,7 @@ pub async fn start_dev_container_with_config(
                 name: project_name,
                 container_id,
                 use_podman: context.use_podman,
+                engine: context.engine.clone(),
                 remote_user,
                 extension_ids,
                 remote_env: remote_env.into_iter().collect(),
@@ -338,6 +339,7 @@ async fn start_dev_container_on_host(
             config_path: config.config_path.to_string_lossy().into_owned(),
             use_podman: context.use_podman,
             use_buildkit: context.use_buildkit,
+            engine: context.engine.clone(),
         })
         .await
         .map_err(|error| {
@@ -349,6 +351,7 @@ async fn start_dev_container_on_host(
         name: response.name,
         container_id: response.container_id,
         use_podman: context.use_podman,
+        engine: context.engine.clone(),
         remote_user: response.remote_user,
         extension_ids: response.extension_ids,
         remote_env: response.remote_env.into_iter().collect(),
@@ -356,12 +359,8 @@ async fn start_dev_container_on_host(
     Ok((connection, response.remote_workspace_folder))
 }
 
-async fn check_for_docker(use_podman: bool) -> Result<(), DevContainerError> {
-    let mut command = if use_podman {
-        util::command::new_command("podman")
-    } else {
-        util::command::new_command("docker")
-    };
+async fn check_for_docker(engine_cli: &str) -> Result<(), DevContainerError> {
+    let mut command = util::command::new_command(engine_cli);
     command.arg("--version");
 
     match command.output().await {

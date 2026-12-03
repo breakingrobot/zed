@@ -23,7 +23,7 @@ use crate::{
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
+        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -644,7 +644,8 @@ impl DevContainerManifest {
             DevContainerBuildType::DockerCompose => true,
             _ => false,
         };
-        let use_buildkit = self.docker_client.supports_compose_buildkit() || !is_compose;
+        let use_buildkit = self.docker_client.supports_compose_buildkit()
+            || (!is_compose && self.docker_client.engine_kind() != EngineKind::Wslc);
 
         let dockerfile_base_content = if let Some(location) = &self.dockerfile_location().await {
             self.fs.load(location).await.log_err()
@@ -708,7 +709,7 @@ impl DevContainerManifest {
         let update_remote_user_uid = self.dev_container().update_remote_user_uid.unwrap_or(true);
         #[cfg(target_os = "windows")]
         let update_remote_user_uid = false;
-        let use_podman = self.docker_client.docker_cli() == "podman";
+        let use_podman = self.docker_client.engine_kind() == EngineKind::Podman;
         let feature_layers: String = self
             .features
             .iter()
@@ -1602,6 +1603,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             }
         };
 
+        if self.docker_client.engine_kind() == EngineKind::Wslc {
+            self.build_feature_content_image().await?;
+        }
         let mut command = self.create_docker_build()?;
 
         let output = self
@@ -1745,7 +1749,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         // `FROM $BASE_IMAGE` references the locally-built features image, which
         // only resolves from the daemon's image store under the classic builder.
         if !self.docker_client.supports_compose_buildkit()
-            && self.docker_client.docker_cli() != "podman"
+            && self.docker_client.engine_kind() != EngineKind::Podman
         {
             command.env("DOCKER_BUILDKIT", "0");
         }
@@ -1855,7 +1859,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         // This path runs only when BuildKit is unavailable, so force the classic
         // builder: the feature content image is consumed by a later multi-stage
         // `FROM`, which requires it to live in the daemon's image store.
-        if self.docker_client.docker_cli() != "podman" {
+        if self.docker_client.engine_kind() != EngineKind::Podman {
             command.env("DOCKER_BUILDKIT", "0");
         }
         command.args([
@@ -1906,20 +1910,27 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         };
         let mut command = Command::new(self.docker_client.docker_cli());
 
-        command.args(["buildx", "build"]);
+        // wslc has neither `buildx` nor named build contexts, so its
+        // Dockerfile.extended copies the features from an image built beforehand.
+        let supports_buildx = self.docker_client.engine_kind() != EngineKind::Wslc;
+        if supports_buildx {
+            command.args(["buildx", "build"]);
 
-        // --load is short for --output=docker, loading the built image into the local docker images
-        command.arg("--load");
+            // --load is short for --output=docker, loading the built image into the local docker images
+            command.arg("--load");
 
-        // BuildKit build context: provides the features content directory as a named context
-        // that the Dockerfile.extended can COPY from via `--from=dev_containers_feature_content_source`
-        command.args([
-            "--build-context",
-            &format!(
-                "dev_containers_feature_content_source={}",
-                features_build_info.features_content_dir.display()
-            ),
-        ]);
+            // BuildKit build context: provides the features content directory as a named context
+            // that the Dockerfile.extended can COPY from via `--from=dev_containers_feature_content_source`
+            command.args([
+                "--build-context",
+                &format!(
+                    "dev_containers_feature_content_source={}",
+                    features_build_info.features_content_dir.display()
+                ),
+            ]);
+        } else {
+            command.arg("build");
+        }
 
         // Build args matching the CLI reference implementation's `getFeaturesBuildOptions`
         if let Some(build_image) = &features_build_info.build_image {
@@ -1966,10 +1977,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
-        if let Some(cache_from_images) = dev_container
-            .build
-            .as_ref()
-            .and_then(|b| b.cache_from.as_ref())
+        if supports_buildx
+            && let Some(cache_from_images) = dev_container
+                .build
+                .as_ref()
+                .and_then(|b| b.cache_from.as_ref())
         {
             for cache_from_image in cache_from_images {
                 command.args(["--cache-from", cache_from_image]);
@@ -2157,14 +2169,18 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         let remote_workspace_mount = self.remote_workspace_mount()?;
 
         let docker_cli = self.docker_client.docker_cli();
+        let engine_kind = self.docker_client.engine_kind();
+        // wslc implements a subset of Docker's `run`: it has no `--init`,
+        // `--privileged`, `--security-opt` or `--sig-proxy`.
+        let supports_docker_run_options = engine_kind != EngineKind::Wslc;
         let mut command = Command::new(&docker_cli);
 
         command.arg("run");
 
-        if build_resources.privileged {
+        if build_resources.privileged && supports_docker_run_options {
             command.arg("--privileged");
         }
-        if build_resources.init {
+        if build_resources.init && supports_docker_run_options {
             command.arg("--init");
         }
 
@@ -2188,23 +2204,36 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         };
 
-        if &docker_cli == "podman" {
+        if self.docker_client.engine_kind() == EngineKind::Podman {
             run_if_missing(
                 "--security-opt",
                 "--security-opt=label=disable",
                 &mut command,
             );
-            run_if_missing("--userns", "--userns=keep-id", &mut command);
+            // Mapping the host user onto itself only helps a non-root remote
+            // user, and conflicts with ID mappings the configuration asks for.
+            let remote_user = get_remote_user_from_config(&build_resources.image, self)?;
+            let maps_ids = run_args
+                .iter()
+                .any(|arg| arg.starts_with("--uidmap") || arg.starts_with("--gidmap"));
+            if !maps_ids && remote_user != "root" && remote_user != "0" {
+                run_if_missing("--userns", "--userns=keep-id", &mut command);
+            }
         }
 
-        run_if_missing("--sig-proxy", "--sig-proxy=false", &mut command);
+        if supports_docker_run_options {
+            run_if_missing("--sig-proxy", "--sig-proxy=false", &mut command);
+        }
         command.arg("-d");
-        command.arg("--mount");
-        command.arg(remote_workspace_mount.to_string());
-
-        for mount in &build_resources.additional_mounts {
-            command.arg("--mount");
-            command.arg(mount.to_string());
+        for mount in
+            std::iter::once(&remote_workspace_mount).chain(&build_resources.additional_mounts)
+        {
+            if engine_kind == EngineKind::Wslc {
+                command.args(mount.to_volume_arguments());
+            } else {
+                command.arg("--mount");
+                command.arg(mount.to_string());
+            }
         }
 
         for (key, val) in self.identifying_labels() {
@@ -2251,9 +2280,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             command.arg("--cap-add");
             command.arg(cap);
         }
-        for opt in &build_resources.security_opt {
-            command.arg("--security-opt");
-            command.arg(opt);
+        if supports_docker_run_options {
+            for opt in &build_resources.security_opt {
+                command.arg("--security-opt");
+                command.arg(opt);
+            }
         }
 
         if let Some(forward_ports) = &self.dev_container().forward_ports {
@@ -2298,6 +2329,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
     async fn build_and_run(&mut self) -> Result<DevContainerUp, DevContainerError> {
         self.dev_container().validate_devcontainer_contents()?;
+        if self.docker_client.engine_kind() == EngineKind::Wslc
+            && self.dev_container().build_type() == DevContainerBuildType::DockerCompose
+        {
+            return Err(DevContainerError::DevContainerValidationFailed(
+                "wslc cannot run Docker Compose dev containers. Use an `image` or `build` \
+                 configuration, or switch to Docker or Podman."
+                    .to_string(),
+            ));
+        }
 
         self.run_initialize_commands().await?;
 
@@ -2686,11 +2726,7 @@ pub(crate) async fn read_devcontainer_configuration(
     context: &DevContainerContext,
     environment: HashMap<String, String>,
 ) -> Result<DevContainer, DevContainerError> {
-    let docker = if context.use_podman {
-        Docker::new("podman", context.use_buildkit).await
-    } else {
-        Docker::new("docker", context.use_buildkit).await
-    };
+    let docker = Docker::new(&context.engine_cli(), context.use_buildkit).await;
     let mut dev_container = DevContainerManifest::new(
         context,
         environment,
@@ -2710,11 +2746,7 @@ pub(crate) async fn spawn_dev_container(
     config: DevContainerConfig,
     local_project_path: &Path,
 ) -> Result<DevContainerUp, DevContainerError> {
-    let docker = if context.use_podman {
-        Docker::new("podman", context.use_buildkit).await
-    } else {
-        Docker::new("docker", context.use_buildkit).await
-    };
+    let docker = Docker::new(&context.engine_cli(), context.use_buildkit).await;
     let mut devcontainer_manifest = DevContainerManifest::new(
         context,
         environment,
@@ -3488,7 +3520,7 @@ mod test {
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
             DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs,
+            DockerPs, EngineKind,
         },
         oci::TokenResponse,
     };
@@ -3597,6 +3629,7 @@ mod test {
         let context = DevContainerContext {
             project_directory: SanitizedPath::cast_arc(project_path),
             use_podman: false,
+            engine: None,
             use_buildkit: None,
             fs: fs.clone(),
             http_client: http_client.clone(),
@@ -4989,6 +5022,220 @@ chmod +x ./install.sh
                     ),
                 ])
         }))
+    }
+
+    /// Starts a dev container with the given engine and returns the arguments
+    /// of the `run` command that the engine received.
+    async fn engine_run_arguments(
+        cx: &mut TestAppContext,
+        engine_cli: &str,
+        engine_kind: EngineKind,
+        devcontainer_contents: &str,
+    ) -> Vec<String> {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine(engine_cli, engine_kind);
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            devcontainer_contents,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        test_dependencies
+            .command_runner
+            .commands_by_program(engine_cli)
+            .into_iter()
+            .find(|command| command.args.first().is_some_and(|arg| arg == "run"))
+            .expect("the engine should have been asked to run a container")
+            .args
+    }
+
+    #[gpui::test]
+    async fn test_podman_run_arguments_do_not_depend_on_the_engine_path(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "/opt/podman/bin/podman",
+            EngineKind::Podman,
+            r#"{ "name": "cli-engine-test", "image": "test_image:latest", "remoteUser": "vscode" }"#,
+        )
+        .await;
+
+        assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
+        assert!(arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_podman_keeps_the_user_namespace_of_a_root_remote_user(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "podman",
+            EngineKind::Podman,
+            r#"{ "name": "cli-engine-test", "image": "test_image:latest", "remoteUser": "root" }"#,
+        )
+        .await;
+
+        assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
+        assert!(!arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_podman_respects_user_namespace_mappings_from_run_args(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "podman",
+            EngineKind::Podman,
+            r#"{
+                "name": "cli-engine-test",
+                "image": "test_image:latest",
+                "remoteUser": "vscode",
+                "runArgs": ["--uidmap=0:1000:1", "--gidmap", "0:1000:1"]
+            }"#,
+        )
+        .await;
+
+        assert!(!arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_wslc_run_arguments_avoid_unsupported_options(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "wslc",
+            EngineKind::Wslc,
+            r#"{
+                "name": "cli-engine-test",
+                "image": "test_image:latest",
+                "init": true,
+                "privileged": true,
+                "securityOpt": ["seccomp=unconfined"],
+                "mounts": [
+                    "source=cache,target=/cache,type=volume",
+                    "source=/host/config,target=/config,type=bind,readonly"
+                ]
+            }"#,
+        )
+        .await;
+
+        for unsupported in [
+            "--init",
+            "--privileged",
+            "--security-opt",
+            "--sig-proxy",
+            "--userns",
+            "--mount",
+        ] {
+            assert!(
+                !arguments
+                    .iter()
+                    .any(|argument| argument.starts_with(unsupported)),
+                "wslc does not support {unsupported}: {arguments:?}"
+            );
+        }
+        let volumes = arguments
+            .windows(2)
+            .filter(|pair| pair[0] == "-v")
+            .map(|pair| pair[1].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            volumes,
+            [
+                "/path/to/local/project:/workspaces/project",
+                "cache:/cache",
+                "/host/config:/config:ro",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_wslc_builds_features_without_buildkit(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine("wslc", EngineKind::Wslc);
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{
+                "name": "cli-engine-test",
+                "image": "test_image:latest",
+                "features": { "ghcr.io/devcontainers/features/docker-in-docker:2": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let builds = test_dependencies
+            .command_runner
+            .commands_by_program("wslc")
+            .into_iter()
+            .filter(|command| command.args.iter().any(|argument| argument == "build"))
+            .collect::<Vec<_>>();
+        for build in &builds {
+            for unsupported in ["buildx", "--load", "--build-context"] {
+                assert!(
+                    !build.args.iter().any(|argument| argument == unsupported),
+                    "wslc does not support {unsupported}: {:?}",
+                    build.args
+                );
+            }
+        }
+        let tags = builds
+            .iter()
+            .filter_map(|build| {
+                let tag = build.args.iter().position(|argument| argument == "-t")?;
+                build.args.get(tag + 1).map(String::as_str)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tags.first().copied(),
+            Some("dev_container_feature_content_temp"),
+            "the feature content must be built as an image before the image that copies from it"
+        );
+        assert!(tags.len() >= 2, "{tags:?}");
+    }
+
+    #[gpui::test]
+    async fn test_wslc_rejects_compose_configurations(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine("wslc", EngineKind::Wslc);
+        let (_, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{ "dockerComposeFile": "docker-compose.yml", "service": "app" }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let error = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        assert_eq!(
+            error,
+            DevContainerError::DevContainerValidationFailed(
+                "wslc cannot run Docker Compose dev containers. Use an `image` or `build` \
+                 configuration, or switch to Docker or Podman."
+                    .to_string()
+            )
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -7482,7 +7729,8 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct FakeDocker {
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
-        podman: bool,
+        engine_cli: String,
+        engine_kind: EngineKind,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
@@ -7496,7 +7744,8 @@ RUN echo $RUBY_VERSION2
     impl FakeDocker {
         pub(crate) fn new() -> Self {
             Self {
-                podman: false,
+                engine_cli: "docker".to_string(),
+                engine_kind: EngineKind::Docker,
                 has_buildx: true,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
@@ -7512,7 +7761,15 @@ RUN echo $RUBY_VERSION2
         }
         #[cfg(not(target_os = "windows"))]
         fn set_podman(&mut self, podman: bool) {
-            self.podman = podman;
+            if podman {
+                self.set_engine("podman", EngineKind::Podman);
+            } else {
+                self.set_engine("docker", EngineKind::Docker);
+            }
+        }
+        fn set_engine(&mut self, cli: &str, kind: EngineKind) {
+            self.engine_cli = cli.to_string();
+            self.engine_kind = kind;
         }
         #[cfg(not(target_os = "windows"))]
         fn set_duplicate_container_ids(&self, ids: Vec<String>) {
@@ -7875,14 +8132,13 @@ RUN echo $RUBY_VERSION2
             }))
         }
         fn supports_compose_buildkit(&self) -> bool {
-            !self.podman && self.has_buildx
+            self.engine_kind == EngineKind::Docker && self.has_buildx
         }
         fn docker_cli(&self) -> String {
-            if self.podman {
-                "podman".to_string()
-            } else {
-                "docker".to_string()
-            }
+            self.engine_cli.clone()
+        }
+        fn engine_kind(&self) -> EngineKind {
+            self.engine_kind
         }
     }
 

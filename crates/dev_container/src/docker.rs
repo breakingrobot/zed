@@ -191,8 +191,40 @@ pub(crate) struct DockerComposeConfig {
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
 }
 
+/// The container engine behind a CLI. Engines mostly share Docker's command
+/// line, and this identifies where they do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineKind {
+    Docker,
+    Podman,
+    Wslc,
+}
+
+impl EngineKind {
+    /// Identifies the engine from the output of `<docker_cli> -v`, which
+    /// names the engine even when it is installed under another name, as the
+    /// `podman-docker` package does. Falls back to the name of the binary.
+    pub(crate) fn detect(docker_cli: &str, version_output: &str) -> Self {
+        let binary_name = docker_cli.rsplit(['/', '\\']).next().unwrap_or(docker_cli);
+        [version_output, binary_name]
+            .into_iter()
+            .find_map(|text| {
+                let text = text.to_lowercase();
+                if text.contains("wslc") {
+                    Some(Self::Wslc)
+                } else if text.contains("podman") {
+                    Some(Self::Podman)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Self::Docker)
+    }
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
+    kind: EngineKind,
     has_buildx: bool,
 }
 
@@ -204,7 +236,15 @@ impl DockerInspect {
 
 impl Docker {
     pub(crate) async fn new(docker_cli: &str, use_buildkit: Option<bool>) -> Self {
-        let has_buildx = if docker_cli == "podman" {
+        let version_output = match Command::new(docker_cli).arg("-v").output().await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(error) => {
+                log::warn!("Failed to run `{docker_cli} -v` to identify the engine: {error}");
+                String::new()
+            }
+        };
+        let kind = EngineKind::detect(docker_cli, &version_output);
+        let has_buildx = if kind != EngineKind::Docker {
             false
         } else if let Some(use_buildkit) = use_buildkit {
             // Honor the explicit `dev_container_use_buildkit` setting. Setting it
@@ -222,19 +262,20 @@ impl Docker {
                 .await;
             output.map(|o| o.status.success()).unwrap_or(false)
         };
-        if !has_buildx && docker_cli != "podman" {
+        if !has_buildx && kind == EngineKind::Docker {
             log::info!(
                 "Using the classic Docker builder for dev container builds (BuildKit unavailable or disabled)"
             );
         }
         Self {
             docker_cli: docker_cli.to_string(),
+            kind,
             has_buildx,
         }
     }
 
     fn is_podman(&self) -> bool {
-        self.docker_cli == "podman"
+        self.kind == EngineKind::Podman
     }
 
     async fn pull_image(&self, image: &String) -> Result<(), DevContainerError> {
@@ -262,14 +303,28 @@ impl Docker {
             command.arg("--filter");
             command.arg(filter);
         }
-        command.arg("--format={{ json . }}");
+        if self.kind == EngineKind::Wslc {
+            command.arg("-q");
+        } else {
+            command.arg("--format={{ json . }}");
+        }
         command
     }
 
     fn create_docker_inspect(&self, id: &str) -> Command {
         let mut command = Command::new(&self.docker_cli);
-        command.args(&["inspect", "--format={{json . }}", id]);
+        if self.kind == EngineKind::Wslc {
+            command.args(&["inspect", "--format", "json", id]);
+        } else {
+            command.args(&["inspect", "--format={{json . }}", id]);
+        }
         command
+    }
+
+    async fn run_inspect(&self, id: &str) -> Result<Option<DockerInspect>, DevContainerError> {
+        let output: Option<InspectOutput> =
+            evaluate_json_command(self.create_docker_inspect(id)).await?;
+        Ok(output.and_then(InspectOutput::into_inspect))
     }
 
     fn create_docker_compose_config_command(&self, config_files: &Vec<PathBuf>) -> Command {
@@ -287,18 +342,14 @@ impl Docker {
 impl DockerClient for Docker {
     async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
         // Always try inspect first — avoid pulling unless necessary.
-        let command = self.create_docker_inspect(id);
-        match evaluate_json_command::<DockerInspect>(command).await {
-            Ok(Some(docker_inspect)) => return Ok(docker_inspect),
-            Ok(None) | Err(_) => {}
+        if let Ok(Some(docker_inspect)) = self.run_inspect(id).await {
+            return Ok(docker_inspect);
         }
 
         // Inspect failed — try pulling and retry.
         self.pull_image(id).await.ok();
 
-        let command = self.create_docker_inspect(id);
-        let Some(docker_inspect): Option<DockerInspect> = evaluate_json_command(command).await?
-        else {
+        let Some(docker_inspect) = self.run_inspect(id).await? else {
             log::error!("Docker inspect produced no deserializable output");
             return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
         };
@@ -436,7 +487,7 @@ impl DockerClient for Docker {
             ));
         }
         let raw = String::from_utf8_lossy(&output.stdout);
-        parse_find_process_output(&raw).map_err(|e| {
+        parse_find_process_output(self.kind, &raw).map_err(|e| {
             // Preserve the dedicated multi-match error; log and re-wrap other parse failures.
             if let DevContainerError::MultipleMatchingContainers(_) = &e {
                 e
@@ -454,6 +505,10 @@ impl DockerClient for Docker {
     fn supports_compose_buildkit(&self) -> bool {
         self.has_buildx
     }
+
+    fn engine_kind(&self) -> EngineKind {
+        self.kind
+    }
 }
 
 /// Parses output of `docker ps -a --format={{ json . }}`. When a single
@@ -464,16 +519,47 @@ impl DockerClient for Docker {
 /// and `DevContainerError::MultipleMatchingContainers` for ≥2 matches — the
 /// spec expects identifying labels to be unique per project, so the caller
 /// can't silently pick one.
-fn parse_find_process_output(raw: &str) -> Result<Option<DockerPs>, DevContainerError> {
+/// The output of `inspect`: a single object when Zed asks for one with a Go
+/// template, and a list of objects otherwise.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InspectOutput {
+    List(Vec<DockerInspect>),
+    Single(DockerInspect),
+}
+
+impl InspectOutput {
+    fn into_inspect(self) -> Option<DockerInspect> {
+        match self {
+            Self::List(inspects) => inspects.into_iter().next(),
+            Self::Single(inspect) => Some(inspect),
+        }
+    }
+}
+
+/// wslc formats `ps` output only as a table or as JSON whose shape is its
+/// own, so Zed asks it for bare container IDs, one per line.
+fn parse_find_process_output(
+    kind: EngineKind,
+    raw: &str,
+) -> Result<Option<DockerPs>, DevContainerError> {
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    let containers: Vec<DockerPs> = serde_json_lenient::Deserializer::from_str(raw)
-        .into_iter::<DockerPs>()
-        .collect::<Result<_, _>>()
-        .map_err(|e| {
-            DevContainerError::CommandFailed(format!("failed to parse docker ps output: {e}"))
-        })?;
+    let containers: Vec<DockerPs> = if kind == EngineKind::Wslc {
+        raw.lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| DockerPs { id: id.to_string() })
+            .collect()
+    } else {
+        serde_json_lenient::Deserializer::from_str(raw)
+            .into_iter::<DockerPs>()
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                DevContainerError::CommandFailed(format!("failed to parse docker ps output: {e}"))
+            })?
+    };
     match containers.len() {
         0 => Ok(None),
         1 => Ok(containers.into_iter().next()),
@@ -510,6 +596,7 @@ pub(crate) trait DockerClient {
         filters: Vec<String>,
     ) -> Result<Option<DockerPs>, DevContainerError>;
     fn supports_compose_buildkit(&self) -> bool;
+    fn engine_kind(&self) -> EngineKind;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
     fn docker_cli(&self) -> String;
@@ -765,12 +852,42 @@ mod test {
         devcontainer_json::MountDefinition,
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
-            parse_find_process_output,
+            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
+            InspectOutput, parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
     use util::command::Command;
+
+    #[test]
+    fn identifies_the_engine_from_its_version_output() {
+        for (cli, version_output, expected) in [
+            (
+                "docker",
+                "Docker version 27.3.1, build ce12230",
+                EngineKind::Docker,
+            ),
+            ("podman", "podman version 5.2.2", EngineKind::Podman),
+            // The `podman-docker` package installs Podman under Docker's name.
+            ("docker", "podman version 4.9.3", EngineKind::Podman),
+            (
+                "/opt/tools/container-engine",
+                "podman.exe version 5.4.0",
+                EngineKind::Podman,
+            ),
+            ("wslc.exe", "wslc version 2.9.3.0", EngineKind::Wslc),
+            // Without version output, the name of the binary is all there is to go on.
+            ("/usr/local/bin/podman", "", EngineKind::Podman),
+            (r"C:\Program Files\WSL\wslc.exe", "", EngineKind::Wslc),
+            ("nerdctl", "", EngineKind::Docker),
+        ] {
+            assert_eq!(
+                EngineKind::detect(cli, version_output),
+                expected,
+                "{cli}: {version_output}"
+            );
+        }
+    }
 
     #[test]
     fn use_buildkit_setting_overrides_buildx_detection() {
@@ -874,6 +991,7 @@ mod test {
     #[test]
     fn should_create_docker_inspect_command() {
         let docker = Docker {
+            kind: EngineKind::Docker,
             docker_cli: "docker".to_string(),
             has_buildx: false,
         };
@@ -891,10 +1009,71 @@ mod test {
         )
     }
 
+    #[test]
+    fn wslc_is_queried_without_go_templates() {
+        let wslc = Docker {
+            kind: EngineKind::Wslc,
+            docker_cli: "wslc".to_string(),
+            has_buildx: false,
+        };
+
+        let inspect = wslc.create_docker_inspect("container");
+        assert_eq!(
+            inspect.get_args().collect::<Vec<&OsStr>>(),
+            ["inspect", "--format", "json", "container"]
+        );
+
+        let query = wslc.create_docker_query_containers(vec!["label=a=b".to_string()]);
+        assert_eq!(
+            query.get_args().collect::<Vec<&OsStr>>(),
+            ["ps", "-a", "--filter", "label=a=b", "-q"]
+        );
+    }
+
+    #[test]
+    fn finds_containers_listed_by_id() {
+        assert_eq!(wslc_container("").unwrap(), None);
+        assert_eq!(
+            wslc_container("0123abcd\n").unwrap(),
+            Some("0123abcd".to_string())
+        );
+        assert_eq!(
+            wslc_container("0123abcd\r\n4567cdef\r\n").unwrap_err(),
+            DevContainerError::MultipleMatchingContainers(vec![
+                "0123abcd".to_string(),
+                "4567cdef".to_string()
+            ])
+        );
+
+        fn wslc_container(output: &str) -> Result<Option<String>, DevContainerError> {
+            let container = parse_find_process_output(EngineKind::Wslc, output)?;
+            Ok(container.map(|container| container.id))
+        }
+    }
+
+    #[test]
+    fn inspects_engines_that_report_a_list() {
+        let inspect = |raw: &str| {
+            serde_json_lenient::from_str::<InspectOutput>(raw)
+                .unwrap()
+                .into_inspect()
+        };
+
+        let listed = inspect(r#"[{"Id": "sha256:abc123", "Config": {"User": "node"}}]"#).unwrap();
+        assert_eq!(listed.id, "sha256:abc123");
+        assert_eq!(listed.config.image_user.as_deref(), Some("node"));
+
+        let single = inspect(r#"{"Id": "sha256:abc123", "Config": {}}"#).unwrap();
+        assert_eq!(single.id, "sha256:abc123");
+
+        assert!(inspect("[]").is_none());
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn docker_exec_returns_error_on_nonzero_exit() {
         let docker = Docker {
+            kind: EngineKind::Docker,
             docker_cli: "false".to_string(),
             has_buildx: false,
         };
@@ -996,14 +1175,21 @@ mod test {
 
     #[test]
     fn parse_find_process_output_none() {
-        assert!(matches!(parse_find_process_output(""), Ok(None)));
-        assert!(matches!(parse_find_process_output("   \n\n"), Ok(None)));
+        assert!(matches!(
+            parse_find_process_output(EngineKind::Docker, ""),
+            Ok(None)
+        ));
+        assert!(matches!(
+            parse_find_process_output(EngineKind::Docker, "   \n\n"),
+            Ok(None)
+        ));
     }
 
     #[test]
     fn parse_find_process_output_single() {
         let raw = r#"{"ID":"abc123"}"#;
-        let result = parse_find_process_output(raw).expect("single match must parse");
+        let result =
+            parse_find_process_output(EngineKind::Docker, raw).expect("single match must parse");
         assert_eq!(result.unwrap().id, "abc123");
     }
 
@@ -1013,7 +1199,7 @@ mod test {
         // multiple containers match the filters. The spec expects the
         // identifying labels to be unique per project, so this is an error.
         let raw = "{\"ID\":\"abc\"}\n{\"ID\":\"def\"}\n";
-        match parse_find_process_output(raw) {
+        match parse_find_process_output(EngineKind::Docker, raw) {
             Err(DevContainerError::MultipleMatchingContainers(ids)) => {
                 assert_eq!(ids, vec!["abc".to_string(), "def".to_string()]);
             }

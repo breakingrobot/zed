@@ -44,6 +44,9 @@ pub struct DockerConnectionOptions {
     pub remote_user: String,
     pub upload_binary_over_docker_exec: bool,
     pub use_podman: bool,
+    /// The name or path of the container engine CLI, when it is not the
+    /// default one for `use_podman`.
+    pub engine: Option<String>,
     pub remote_env: BTreeMap<String, String>,
     /// The machine whose container engine runs the container.
     /// `None` means the engine is reachable from the machine Zed runs on.
@@ -212,10 +215,10 @@ impl DockerExecConnection {
     }
 
     fn docker_cli(&self) -> &str {
-        if self.connection_options.use_podman {
-            "podman"
-        } else {
-            "docker"
+        match &self.connection_options.engine {
+            Some(engine) => engine,
+            None if self.connection_options.use_podman => "podman",
+            None => "docker",
         }
     }
 
@@ -1817,6 +1820,37 @@ mod tests {
     }
 
     #[test]
+    fn runs_the_configured_engine() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.connection_options.use_podman = true;
+        connection.connection_options.engine = Some("/opt/engines/bin/nerdctl".to_string());
+
+        let terminal = connection.build_command(
+            Some("ls".to_string()),
+            &[],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )?;
+        assert_eq!(terminal.program, "/opt/engines/bin/nerdctl");
+
+        let mut hosted = hosted_connection(false);
+        hosted.connection_options.engine = Some("wslc".to_string());
+        let terminal = hosted.build_command(
+            Some("ls".to_string()),
+            &[],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )?;
+        assert_eq!(terminal.program, "host-shell");
+        assert_eq!(terminal.args.get(2).map(String::as_str), Some("wslc"));
+        Ok(())
+    }
+
+    #[test]
     fn is_killed_together_with_its_host() {
         assert!(!connection(&[]).has_been_killed());
         assert!(!hosted_connection(false).has_been_killed());
@@ -1834,6 +1868,7 @@ mod tests {
                 remote_user: "user".to_string(),
                 upload_binary_over_docker_exec: false,
                 use_podman: false,
+                engine: None,
                 remote_env: remote_env
                     .iter()
                     .map(|(key, value)| (key.to_string(), value.to_string()))

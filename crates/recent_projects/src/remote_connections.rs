@@ -90,6 +90,7 @@ impl From<Connection> for RemoteConnectionOptions {
                     container_id: conn.container_id,
                     upload_binary_over_docker_exec: false,
                     use_podman: conn.use_podman,
+                    engine: conn.engine,
                     remote_env: conn.remote_env,
                     host: None,
                 })

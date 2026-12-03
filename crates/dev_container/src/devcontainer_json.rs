@@ -129,6 +129,24 @@ impl MountDefinition {
     }
 }
 
+impl MountDefinition {
+    /// Renders this mount for engines whose `run` only understands the short
+    /// `-v` and `--tmpfs` forms. Options without a short form are dropped.
+    pub(crate) fn to_volume_arguments(&self) -> Vec<String> {
+        if self.mount_type.as_deref() == Some("tmpfs") {
+            return vec!["--tmpfs".to_string(), self.target.clone()];
+        }
+        let mut volume = match &self.source {
+            Some(source) => format!("{source}:{}", self.target),
+            None => self.target.clone(),
+        };
+        if self.read_only {
+            volume.push_str(":ro");
+        }
+        vec!["-v".to_string(), volume]
+    }
+}
+
 impl Display for MountDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mount_type = self.mount_type.clone().unwrap_or_else(|| {

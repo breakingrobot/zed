@@ -64,6 +64,8 @@ fn get_safe_id(input: &str) -> String {
 pub struct DevContainerContext {
     pub project_directory: Arc<Path>,
     pub use_podman: bool,
+    /// The name or path of the container engine CLI, when the user chose one.
+    pub engine: Option<String>,
     pub use_buildkit: Option<bool>,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
@@ -98,6 +100,7 @@ impl DevContainerContext {
         let project_directory = project.active_project_directory(cx)?;
         let settings = DevContainerSettings::get_global(cx);
         let use_podman = settings.use_podman;
+        let engine = settings.engine.clone();
         let use_buildkit = settings.use_buildkit;
         let http_client = cx.http_client().clone();
         let fs = project.fs().clone();
@@ -118,12 +121,21 @@ impl DevContainerContext {
         Some(Self {
             project_directory,
             use_podman,
+            engine,
             use_buildkit,
             fs,
             http_client,
             environment,
             host,
         })
+    }
+
+    pub fn engine_cli(&self) -> String {
+        match &self.engine {
+            Some(engine) => engine.clone(),
+            None if self.use_podman => "podman".to_string(),
+            None => "docker".to_string(),
+        }
     }
 
     /// The environment used to resolve `localEnv`. For a project on a remote
@@ -155,6 +167,7 @@ impl DevContainerContext {
 #[derive(RegisterSetting)]
 struct DevContainerSettings {
     use_podman: bool,
+    engine: Option<String>,
     use_buildkit: Option<bool>,
 }
 
@@ -166,6 +179,7 @@ impl Settings for DevContainerSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
             use_podman: content.remote.use_podman.unwrap_or(false),
+            engine: content.remote.dev_container_engine.clone(),
             use_buildkit: content.remote.dev_container_use_buildkit,
         }
     }
@@ -357,8 +371,12 @@ mod tests {
 
     use anyhow::anyhow;
     use fs::FakeFs;
-    use gpui::{TestAppContext, WeakEntity};
+    use gpui::{TestAppContext, UpdateGlobal as _, WeakEntity};
     use http_client::FakeHttpClient;
+    use project::Project;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
 
     use crate::{
         DevContainerContext, DevContainerTemplatesResponse, devcontainer_templates_repository,
@@ -366,10 +384,52 @@ mod tests {
     };
 
     #[gpui::test]
+    async fn test_engine_cli_follows_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".devcontainer.json": "{}" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        let engine_cli_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerContext::from_project(project.read(cx), cx)
+                    .map(|context| context.engine_cli())
+            })
+        };
+
+        assert_eq!(engine_cli_for("{}", cx).as_deref(), Some("docker"));
+        assert_eq!(
+            engine_cli_for(r#"{ "use_podman": true }"#, cx).as_deref(),
+            Some("podman")
+        );
+        assert_eq!(
+            engine_cli_for(r#"{ "dev_container_engine": "wslc" }"#, cx).as_deref(),
+            Some("wslc")
+        );
+        assert_eq!(
+            engine_cli_for(
+                r#"{ "use_podman": true, "dev_container_engine": "/opt/podman/bin/podman" }"#,
+                cx
+            )
+            .as_deref(),
+            Some("/opt/podman/bin/podman")
+        );
+    }
+
+    #[gpui::test]
     async fn test_environment_falls_back_to_process_environment(cx: &mut TestAppContext) {
         let context = DevContainerContext {
             project_directory: Arc::from(Path::new("/project")),
             use_podman: false,
+            engine: None,
             use_buildkit: None,
             fs: FakeFs::new(cx.executor()),
             http_client: FakeHttpClient::with_404_response(),
