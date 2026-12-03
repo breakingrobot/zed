@@ -245,22 +245,50 @@ impl DevContainerManifest {
         Ok(())
     }
 
+    /// The environment of the processes run in the container. `metadata` is
+    /// the image metadata the container was created from: each entry
+    /// overrides the variables of the ones before it, and the configuration
+    /// overrides them all.
     fn runtime_remote_env(
         &self,
         container_env: &HashMap<String, String>,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
     ) -> Result<HashMap<String, String>, DevContainerError> {
         let mut merged_remote_env = container_env.clone();
         // HOME is user-specific, and we will often not run as the image user
         merged_remote_env.remove("HOME");
-        if let Some(mut remote_env) = self.dev_container().remote_env.clone() {
-            remote_env.values_mut().for_each(|value| {
-                *value = Self::replace_environment_variables(value, "containerEnv", &container_env)
-            });
-            for (k, v) in remote_env {
-                merged_remote_env.insert(k, v);
+
+        let mut remote_env = HashMap::new();
+        for entry in metadata {
+            let Some(entry_remote_env) = entry.get("remoteEnv") else {
+                continue;
+            };
+            let mut entry_remote_env = entry_remote_env.clone();
+            self.substitute_nonremote_vars_in_value(&mut entry_remote_env)?;
+            if let serde_json_lenient::Value::Object(entry_remote_env) = entry_remote_env {
+                for (name, value) in entry_remote_env {
+                    if let serde_json_lenient::Value::String(value) = value {
+                        remote_env.insert(name, value);
+                    }
+                }
             }
         }
+        remote_env.extend(self.dev_container().remote_env.clone().unwrap_or_default());
+
+        for (name, value) in remote_env {
+            merged_remote_env.insert(
+                name,
+                Self::replace_environment_variables(&value, "containerEnv", container_env),
+            );
+        }
         Ok(merged_remote_env)
+    }
+
+    fn root_image_metadata(&self) -> &[HashMap<String, serde_json_lenient::Value>] {
+        self.root_image
+            .as_ref()
+            .and_then(|image| image.config.labels.metadata.as_deref())
+            .unwrap_or_default()
     }
 
     fn replace_environment_variables(
@@ -1057,7 +1085,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         let remote_user = get_remote_user_from_config(&running_container, self)?;
         let remote_workspace_folder = self.remote_workspace_folder()?;
 
-        let remote_env = self.runtime_remote_env(&running_container.config.env_as_map()?)?;
+        let remote_env = self.runtime_remote_env(
+            &running_container.config.env_as_map()?,
+            self.root_image_metadata(),
+        )?;
 
         Ok(DevContainerUp {
             started_at: running_container
@@ -2380,13 +2411,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             LifecycleHook::PostStart => &config.post_start_command,
             LifecycleHook::PostAttach => &config.post_attach_command,
         };
-        let image_metadata = self
-            .root_image
-            .as_ref()
-            .and_then(|image| image.config.labels.metadata.as_deref())
-            .unwrap_or_default();
         Ok(self
-            .lifecycle_scripts_from_metadata(image_metadata, hook)?
+            .lifecycle_scripts_from_metadata(self.root_image_metadata(), hook)?
             .into_iter()
             .chain(
                 self.features
@@ -2540,7 +2566,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
             let remote_folder = self.remote_workspace_folder()?;
 
-            let remote_env = self.runtime_remote_env(&docker_inspect.config.env_as_map()?)?;
+            let remote_env = self.runtime_remote_env(
+                &docker_inspect.config.env_as_map()?,
+                docker_inspect
+                    .config
+                    .labels
+                    .metadata
+                    .as_deref()
+                    .unwrap_or_default(),
+            )?;
 
             let dev_container_up = DevContainerUp {
                 started_at: docker_inspect
@@ -6933,6 +6967,90 @@ chmod +x ./install.sh
                 "'echo' 'feature-attach'",
                 "'/bin/sh' '-c' 'echo configured-attach'",
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_env_of_the_image_metadata_is_overridden_per_variable(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-remote-env-test",
+                "image": "test_image:latest",
+                "remoteEnv": { "EDITOR": "zed --wait" }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[
+                { "remoteEnv": { "EDITOR": "vi", "CARGO_HOME": "/usr/local/cargo" } },
+                { "remoteEnv": { "CARGO_HOME": "/opt/cargo", "TOOLS": "${containerEnv:PATH}:/tools" } }
+            ]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            devcontainer_up.remote_env.get("EDITOR").map(String::as_str),
+            Some("zed --wait")
+        );
+        assert_eq!(
+            devcontainer_up
+                .remote_env
+                .get("CARGO_HOME")
+                .map(String::as_str),
+            Some("/opt/cargo")
+        );
+        assert_eq!(
+            devcontainer_up.remote_env.get("TOOLS").map(String::as_str),
+            Some("/initial/path:/tools")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_existing_container_uses_the_remote_env_of_its_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-existing-container-remote-env-test",
+                "image": "test_image:latest",
+                "remoteEnv": { "EDITOR": "zed --wait" }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "found_docker_ps",
+            r#"[{ "remoteEnv": { "EDITOR": "vi", "CARGO_HOME": "/usr/local/cargo" } }]"#,
+        );
+        test_dependencies.docker.set_running("found_docker_ps");
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest
+            .check_for_existing_devcontainer()
+            .await
+            .unwrap()
+            .expect("the container exists");
+
+        assert_eq!(
+            devcontainer_up.remote_env.get("EDITOR").map(String::as_str),
+            Some("zed --wait")
+        );
+        assert_eq!(
+            devcontainer_up
+                .remote_env
+                .get("CARGO_HOME")
+                .map(String::as_str),
+            Some("/usr/local/cargo")
         );
     }
 
