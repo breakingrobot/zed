@@ -1950,8 +1950,31 @@ mod tests {
             &docker_cli,
             format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.calls/$$\"\n{behaviour}"),
         )?;
-        std::fs::create_dir_all(directory.join("docker.calls"))?;
         std::fs::set_permissions(&docker_cli, std::fs::Permissions::from_mode(0o755))?;
+        // A test running in parallel may have forked while the script was open
+        // for writing, and the kernel refuses to run it until that copy of the
+        // file descriptor is gone.
+        loop {
+            let probe = std::process::Command::new(&docker_cli)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match probe {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::yield_now()
+                }
+                Err(error) => return Err(error.into()),
+                Ok(mut probe) => {
+                    // Only starting it matters: its behaviour may never return.
+                    probe.kill()?;
+                    probe.wait()?;
+                    break;
+                }
+            }
+        }
+        // Created last, so that the probe above is not recorded as a call.
+        std::fs::create_dir_all(directory.join("docker.calls"))?;
         Ok(docker_cli.to_string_lossy().into_owned())
     }
 }
