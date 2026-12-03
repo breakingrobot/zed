@@ -69,6 +69,7 @@ pub struct DevContainerContext {
     pub engine: Option<String>,
     pub build_mode: DevContainerBuildMode,
     pub use_buildkit: Option<bool>,
+    pub dotfiles: Option<DotfilesSettings>,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
     pub environment: WeakEntity<ProjectEnvironment>,
@@ -117,6 +118,7 @@ impl DevContainerContext {
         let use_podman = settings.use_podman;
         let engine = settings.engine.clone();
         let use_buildkit = settings.use_buildkit;
+        let dotfiles = settings.dotfiles.clone();
         let http_client = cx.http_client().clone();
         let fs = project.fs().clone();
         let environment = project.environment().downgrade();
@@ -139,6 +141,7 @@ impl DevContainerContext {
             engine,
             build_mode: DevContainerBuildMode::default(),
             use_buildkit,
+            dotfiles,
             fs,
             http_client,
             environment,
@@ -220,11 +223,49 @@ impl ContainerEngine {
     }
 }
 
+/// The dotfiles repository to install into the dev containers that are opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DotfilesSettings {
+    pub repository: String,
+    pub install_command: Option<String>,
+    pub target_path: String,
+}
+
+impl DotfilesSettings {
+    fn from_content(content: &settings::DevContainerDotfilesContent) -> Option<Self> {
+        let repository = content.repository.as_deref()?.trim();
+        if repository.is_empty() {
+            return None;
+        }
+        let is_local_path = ["/", "./", "../"]
+            .iter()
+            .any(|prefix| repository.starts_with(prefix));
+        let repository = if repository.contains(':') || is_local_path {
+            repository.to_string()
+        } else {
+            format!("https://github.com/{repository}.git")
+        };
+        Some(Self {
+            repository,
+            install_command: content
+                .install_command
+                .clone()
+                .filter(|install_command| !install_command.is_empty()),
+            target_path: content
+                .target_path
+                .clone()
+                .filter(|target_path| !target_path.is_empty())
+                .unwrap_or_else(|| "~/dotfiles".to_string()),
+        })
+    }
+}
+
 #[derive(RegisterSetting)]
 struct DevContainerSettings {
     use_podman: bool,
     engine: Option<String>,
     use_buildkit: Option<bool>,
+    dotfiles: Option<DotfilesSettings>,
 }
 
 pub fn use_podman(cx: &App) -> bool {
@@ -237,6 +278,11 @@ impl Settings for DevContainerSettings {
             use_podman: content.remote.use_podman.unwrap_or(false),
             engine: content.remote.dev_container_engine.clone(),
             use_buildkit: content.remote.dev_container_use_buildkit,
+            dotfiles: content
+                .remote
+                .dev_container_dotfiles
+                .as_ref()
+                .and_then(DotfilesSettings::from_content),
         }
     }
 }
@@ -431,12 +477,12 @@ mod tests {
     use http_client::FakeHttpClient;
     use project::Project;
     use serde_json::json;
-    use settings::SettingsStore;
+    use settings::{Settings as _, SettingsStore};
     use util::path;
 
     use crate::{
-        DevContainerContext, DevContainerTemplatesResponse, devcontainer_templates_repository,
-        get_deserializable_oci_blob, ghcr_registry,
+        DevContainerContext, DevContainerSettings, DevContainerTemplatesResponse, DotfilesSettings,
+        devcontainer_templates_repository, get_deserializable_oci_blob, ghcr_registry,
     };
 
     #[gpui::test]
@@ -481,6 +527,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_dotfiles_follow_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let dotfiles_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerSettings::get_global(cx).dotfiles.clone()
+            })
+        };
+
+        assert_eq!(dotfiles_for("{}", cx), None);
+        assert_eq!(
+            dotfiles_for(
+                r#"{ "dev_container_dotfiles": { "install_command": "install.sh" } }"#,
+                cx
+            ),
+            None
+        );
+        assert_eq!(
+            dotfiles_for(
+                r#"{ "dev_container_dotfiles": { "repository": "octocat/dotfiles" } }"#,
+                cx
+            ),
+            Some(DotfilesSettings {
+                repository: "https://github.com/octocat/dotfiles.git".to_string(),
+                install_command: None,
+                target_path: "~/dotfiles".to_string(),
+            })
+        );
+        assert_eq!(
+            dotfiles_for(
+                r#"{
+                    "dev_container_dotfiles": {
+                        "repository": "git@example.com:me/dotfiles.git",
+                        "install_command": "script/install",
+                        "target_path": "~/.files"
+                    }
+                }"#,
+                cx
+            ),
+            Some(DotfilesSettings {
+                repository: "git@example.com:me/dotfiles.git".to_string(),
+                install_command: Some("script/install".to_string()),
+                target_path: "~/.files".to_string(),
+            })
+        );
+        assert_eq!(
+            dotfiles_for(
+                r#"{ "dev_container_dotfiles": { "repository": "./dotfiles" } }"#,
+                cx
+            )
+            .map(|dotfiles| dotfiles.repository),
+            Some("./dotfiles".to_string())
+        );
+    }
+
+    #[gpui::test]
     async fn test_environment_falls_back_to_process_environment(cx: &mut TestAppContext) {
         let context = DevContainerContext {
             project_directory: Arc::from(Path::new("/project")),
@@ -488,6 +595,7 @@ mod tests {
             engine: None,
             build_mode: Default::default(),
             use_buildkit: None,
+            dotfiles: None,
             fs: FakeFs::new(cx.executor()),
             http_client: FakeHttpClient::with_404_response(),
             environment: WeakEntity::new_invalid(),

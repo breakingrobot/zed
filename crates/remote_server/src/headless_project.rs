@@ -1444,6 +1444,7 @@ impl HeadlessProject {
                 DevContainerBuildMode::Reuse
             },
             use_buildkit: request.use_buildkit,
+            dotfiles: None,
             fs: this.fs.clone(),
             http_client: this.http_client.clone(),
             environment: this.environment.downgrade(),

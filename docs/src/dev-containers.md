@@ -144,6 +144,24 @@ Zed fetches the Features of a private registry with the credentials that `docker
 
 When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own.
 
+## Dotfiles
+
+Zed can install your dotfiles into every dev container you open. Name their repository in your settings.json:
+
+```json [settings]
+{
+  "dev_container_dotfiles": {
+    "repository": "your-name/dotfiles"
+  }
+}
+```
+
+`repository` is a URL that `git clone` accepts, or `owner/repository` for a repository on GitHub. The container needs `git`, and access to the repository.
+
+Once the container is created and its `postCreateCommand` has run, Zed clones the repository to `~/dotfiles` in the container (set `target_path` to clone it elsewhere) and runs the first of `install.sh`, `install`, `bootstrap.sh`, `bootstrap`, `script/bootstrap`, `setup.sh`, `setup` and `script/setup` it contains. Set `install_command` to run another script of the repository. When the repository has none of these scripts, the files and directories at its root whose names start with a dot are linked into the home directory.
+
+Dotfiles are installed once per container. Rebuild the container to install them again.
+
 ## Extensions
 
 You can specify extensions in `.devcontainer/devcontainer.json` under the "customizations" field like so:

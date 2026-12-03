@@ -1442,6 +1442,28 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: null (auto-detect)
     pub dev_container_use_buildkit: Option<bool>,
+    /// A repository of dotfiles to install into the dev containers you open.
+    ///
+    /// Default: null
+    pub dev_container_dotfiles: Option<DevContainerDotfilesContent>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema, MergeFrom)]
+pub struct DevContainerDotfilesContent {
+    /// The repository to clone: a URL, or `owner/repository` for one on GitHub.
+    pub repository: Option<String>,
+    /// The script of the repository to run once it is cloned.
+    ///
+    /// When unset, the first of `install.sh`, `install`, `bootstrap.sh`,
+    /// `bootstrap`, `script/bootstrap`, `setup.sh`, `setup` and `script/setup`
+    /// found in the repository is run. A repository with none of them has its
+    /// dotfiles linked into the home directory.
+    pub install_command: Option<String>,
+    /// Where to clone the repository in the container.
+    ///
+    /// Default: ~/dotfiles
+    pub target_path: Option<String>,
 }
 
 #[with_fallible_options]
