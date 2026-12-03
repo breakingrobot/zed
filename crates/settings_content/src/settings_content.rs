@@ -1424,6 +1424,14 @@ pub struct RemoteSettingsContent {
     pub dev_container_connections: Option<Vec<DevContainerConnection>>,
     pub read_ssh_config: Option<bool>,
     pub use_podman: Option<bool>,
+    /// The name or path of the container engine CLI that builds and runs dev
+    /// containers, such as `docker`, `podman` or an absolute path.
+    ///
+    /// When unset, Zed uses `podman` if `use_podman` is enabled and `docker`
+    /// otherwise.
+    ///
+    /// Default: null
+    pub dev_container_engine: Option<String>,
     /// Whether to build dev container images with BuildKit.
     ///
     /// When unset, Zed auto-detects BuildKit by probing for the `buildx` CLI
@@ -1445,6 +1453,9 @@ pub struct DevContainerConnection {
     pub remote_user: String,
     pub container_id: String,
     pub use_podman: bool,
+    /// The name or path of the container engine CLI, when it is not the
+    /// default one for `use_podman`.
+    pub engine: Option<String>,
     pub extension_ids: Vec<String>,
     pub remote_env: BTreeMap<String, String>,
 }

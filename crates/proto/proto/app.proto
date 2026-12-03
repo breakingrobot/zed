@@ -80,6 +80,7 @@ message StartDevContainer {
   string config_path = 4;
   bool use_podman = 5;
   optional bool use_buildkit = 6;
+  optional string engine = 7;
 }
 
 message StartDevContainerResponse {

@@ -2319,6 +2319,7 @@ impl RemoteServerProjects {
                     container_id: dev_container_connection.container_id,
                     upload_binary_over_docker_exec: false,
                     use_podman: dev_container_connection.use_podman,
+                    engine: dev_container_connection.engine,
                     remote_env: dev_container_connection.remote_env,
                     host,
                 }),
