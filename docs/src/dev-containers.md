@@ -150,6 +150,18 @@ The commands after it keep running in the background, so a `postStartCommand` th
 
 When a `devcontainer-lock.json` file sits next to `devcontainer.json`, Zed installs the version of each Feature that the lockfile pins, rather than the newest version its reference matches. Zed does not write or update that file.
 
+To have Features of your own in every dev container you open, whatever its configuration, list them in your settings.json with their options:
+
+```json [settings]
+{
+  "dev_container_default_features": {
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  }
+}
+```
+
+A Feature that the `devcontainer.json` of a project also lists keeps the version and the options the project gives it.
+
 Zed fetches the Features of a private registry with the credentials that `docker login` saved for it: the ones in `~/.docker/config.json`, or the ones kept by the credential helper that this file names in `credHelpers` or `credsStore`, as Docker Desktop does.
 
 ## Git

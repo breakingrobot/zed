@@ -68,6 +68,7 @@ struct DevContainerManifest {
     features: Vec<FeatureManifest>,
     build_mode: DevContainerBuildMode,
     dotfiles: Option<DotfilesSettings>,
+    default_features: HashMap<String, serde_json::Value>,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
 
@@ -207,6 +208,7 @@ impl DevContainerManifest {
             features_build_info: None,
             features: Vec::new(),
             dotfiles: context.dotfiles.clone(),
+            default_features: context.default_features.clone(),
         })
     }
 
@@ -298,7 +300,8 @@ impl DevContainerManifest {
 
     fn parse_nonremote_vars(&mut self) -> Result<(), DevContainerError> {
         let replaced_content = self.parse_nonremote_vars_for_content(&self.raw_config)?;
-        let parsed_config = deserialize_devcontainer_json_from_value(replaced_content)?;
+        let mut parsed_config = deserialize_devcontainer_json_from_value(replaced_content)?;
+        add_default_features(&mut parsed_config, &self.default_features);
 
         self.config = ConfigStatus::VariableParsed(parsed_config);
 
@@ -3702,6 +3705,32 @@ fn feature_install_order(
     install_order
 }
 
+/// Adds the Features the user wants in every dev container to a
+/// configuration. A Feature the configuration already asks for keeps the
+/// version and the options it gives it.
+fn add_default_features(
+    dev_container: &mut DevContainer,
+    default_features: &HashMap<String, serde_json::Value>,
+) {
+    for (feature_ref, options) in default_features {
+        let features = dev_container.features.get_or_insert_default();
+        let is_configured = features.keys().any(|configured| {
+            feature_ref_without_version(configured) == feature_ref_without_version(feature_ref)
+        });
+        if is_configured {
+            continue;
+        }
+        match serde_json::from_value(options.clone()) {
+            Ok(options) => {
+                features.insert(feature_ref.clone(), options);
+            }
+            Err(error) => {
+                log::warn!("Ignoring the options of the default Feature {feature_ref}: {error}")
+            }
+        }
+    }
+}
+
 /// The reference of a Feature without the tag or the digest of its version.
 fn feature_ref_without_version(feature_ref: &str) -> &str {
     let feature_ref = feature_ref
@@ -4265,6 +4294,7 @@ mod test {
             build_mode: Default::default(),
             use_buildkit: None,
             dotfiles: None,
+            default_features: HashMap::new(),
             fs: fs.clone(),
             http_client: http_client.clone(),
             environment: project_environment.downgrade(),
@@ -8687,6 +8717,73 @@ chmod +x ./install.sh
             })
             .collect();
         assert_eq!(installed, ["beta", "zeta", "alpha"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_the_default_features_the_configuration_lacks(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-default-features-test",
+                "image": "test_image:latest",
+                "features": { "./base": { "flavor": "configured" } }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.default_features = HashMap::from([
+            (
+                "./base".to_string(),
+                serde_json::json!({ "flavor": "default" }),
+            ),
+            (
+                "./tool".to_string(),
+                serde_json::json!({ "flavor": "default" }),
+            ),
+        ]);
+        let feature = |id: &str| {
+            serde_json::json!({
+                "devcontainer-feature.json": serde_json::json!({
+                    "id": id,
+                    "version": "1.0.0",
+                    "options": { "flavor": { "type": "string", "default": "plain" } },
+                })
+                .to_string(),
+                "install.sh": "#!/bin/sh\nset -e",
+            })
+        };
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({ "base": feature("base"), "tool": feature("tool") }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let mut installed_options = Vec::new();
+        for path in test_dependencies.fs.files() {
+            if path.ends_with("devcontainer-features.env") {
+                let feature = path.parent().unwrap().file_name().unwrap();
+                installed_options.push((
+                    feature.to_string_lossy().into_owned(),
+                    test_dependencies.fs.load(&path).await.unwrap(),
+                ));
+            }
+        }
+        installed_options.sort();
+        assert_eq!(
+            installed_options,
+            [
+                ("base_0".to_string(), "FLAVOR=configured\n".to_string()),
+                ("tool_1".to_string(), "FLAVOR=default\n".to_string()),
+            ]
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
