@@ -119,6 +119,12 @@ The SSH agent of your machine is available in the container, so `git` and `ssh` 
 
 The agent is not forwarded when the machine has none, or when the dev container sets `SSH_AUTH_SOCK` itself in `remoteEnv`.
 
+### Git credentials
+
+Git in the container asks the git of your machine for the credentials of the HTTPS remotes, so the credential helper you already use, such as Git Credential Manager or the macOS keychain, serves the container too. When your machine has no credentials for a remote, git asks for them in the container as usual, and the ones you give are saved by the credential helper of your machine.
+
+Zed configures this through the environment of the terminals, the tasks and the git operations of the project (`GIT_CONFIG_COUNT` and the variables that go with it). A dev container that sets `GIT_CONFIG_COUNT` itself in `remoteEnv` keeps its own configuration.
+
 ### Leaving the container
 
 Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container.
