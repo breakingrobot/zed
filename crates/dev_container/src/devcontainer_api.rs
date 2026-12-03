@@ -353,6 +353,11 @@ async fn start_dev_container_on_host(
                     install_command: dotfiles.install_command,
                     target_path: dotfiles.target_path,
                 }),
+            default_features: context
+                .default_features
+                .iter()
+                .map(|(feature, options)| (feature.clone(), options.to_string()))
+                .collect(),
         })
         .await
         .map_err(|error| {

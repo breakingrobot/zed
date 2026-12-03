@@ -1449,6 +1449,13 @@ impl HeadlessProject {
                 install_command: dotfiles.install_command,
                 target_path: dotfiles.target_path,
             }),
+            default_features: request
+                .default_features
+                .into_iter()
+                .filter_map(|(feature, options)| {
+                    Some((feature, serde_json::from_str(&options).log_err()?))
+                })
+                .collect(),
             fs: this.fs.clone(),
             http_client: this.http_client.clone(),
             environment: this.environment.downgrade(),

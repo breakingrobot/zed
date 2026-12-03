@@ -84,6 +84,8 @@ message StartDevContainer {
   bool rebuild = 8;
   bool rebuild_without_cache = 9;
   optional DevContainerDotfiles dotfiles = 10;
+  // The options of each default Feature, as JSON.
+  map<string, string> default_features = 11;
 }
 
 message DevContainerDotfiles {
