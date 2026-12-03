@@ -5,6 +5,9 @@
 //! the local agent answer them, and writes the answers back.
 //!
 //! Requests for git credentials travel the same way, in the same framing.
+//!
+//! The GPG agent holds a conversation with the programs that connect to it,
+//! so its connections are relayed as streams instead, several at a time.
 
 use std::{future::Future, io, path::PathBuf};
 
@@ -214,6 +217,233 @@ pub async fn serve(
     }
 }
 
+/// Serves the programs that connect to `listener` with whatever program the
+/// other end of `to_relay` and `from_relay` connects them to.
+#[cfg(unix)]
+pub async fn serve_streams(
+    listener: smol::net::unix::UnixListener,
+    to_relay: impl AsyncWrite + Unpin,
+    from_relay: impl AsyncRead + Unpin,
+    disconnected: impl Future<Output = io::Result<()>>,
+) -> Result<()> {
+    use futures::FutureExt as _;
+
+    let refuse = || async {
+        Err::<smol::net::unix::UnixStream, _>(io::Error::other(
+            "only the programs of this machine open connections",
+        ))
+    };
+    let disconnected = disconnected.fuse();
+    futures::pin_mut!(disconnected);
+    futures::select! {
+        result = disconnected => result.context("waiting for the relay"),
+        result = multiplex(from_relay, to_relay, listener.incoming(), refuse).fuse() => result,
+    }
+}
+
+/// Connects, with `connect`, each program that the other end of
+/// `from_server` and `to_server` serves.
+pub async fn relay_streams<Connection, Connect>(
+    from_server: impl AsyncRead + Unpin,
+    to_server: impl AsyncWrite + Unpin,
+    connect: impl Fn() -> Connect,
+) -> Result<()>
+where
+    Connect: Future<Output = io::Result<Connection>>,
+    Connection: AsyncRead + AsyncWrite + Unpin,
+{
+    multiplex(
+        from_server,
+        to_server,
+        futures::stream::pending::<io::Result<Connection>>(),
+        connect,
+    )
+    .await
+}
+
+/// What the two ends tell each other about one of the connections they
+/// relay, which the end that accepted it numbered.
+struct StreamMessage {
+    connection: u32,
+    event: StreamEvent,
+}
+
+enum StreamEvent {
+    Opened,
+    Data(Vec<u8>),
+    Closed,
+}
+
+impl StreamMessage {
+    fn encode(&self) -> Vec<u8> {
+        let (kind, data) = match &self.event {
+            StreamEvent::Opened => (0, [].as_slice()),
+            StreamEvent::Data(data) => (1, data.as_slice()),
+            StreamEvent::Closed => (2, [].as_slice()),
+        };
+        let mut message = self.connection.to_be_bytes().to_vec();
+        message.push(kind);
+        message.extend_from_slice(data);
+        message
+    }
+
+    fn decode(message: &[u8]) -> io::Result<Self> {
+        let malformed = || io::Error::other("malformed relay message");
+        let (connection, rest) = message.split_first_chunk::<4>().ok_or_else(malformed)?;
+        let (kind, data) = rest.split_first().ok_or_else(malformed)?;
+        Ok(Self {
+            connection: u32::from_be_bytes(*connection),
+            event: match kind {
+                0 => StreamEvent::Opened,
+                1 => StreamEvent::Data(data.to_vec()),
+                2 => StreamEvent::Closed,
+                _ => return Err(malformed()),
+            },
+        })
+    }
+}
+
+const STREAM_CHUNK_LENGTH: usize = 16 * 1024;
+
+/// Relays connections between this end and the other one: those that are
+/// `accepted` here are opened there, and those opened there are connected
+/// here with `connect`.
+async fn multiplex<Connection, Connect>(
+    from_peer: impl AsyncRead + Unpin,
+    mut to_peer: impl AsyncWrite + Unpin,
+    accepted: impl futures::Stream<Item = io::Result<Connection>>,
+    connect: impl Fn() -> Connect,
+) -> Result<()>
+where
+    Connect: Future<Output = io::Result<Connection>>,
+    Connection: AsyncRead + AsyncWrite + Unpin,
+{
+    use futures::{FutureExt as _, StreamExt as _, channel::oneshot};
+    use std::collections::HashMap;
+
+    struct Open<Writer> {
+        writer: Writer,
+        /// Dropped to stop reading the connection.
+        _stop_reading: oneshot::Sender<()>,
+    }
+
+    // Reads what the program on this end writes, until it is done or the
+    // other end is. Returns what to tell the other end, if anything.
+    async fn read_connection(
+        connection: u32,
+        mut reader: impl AsyncRead + Unpin,
+        mut stopped: oneshot::Receiver<()>,
+        outgoing: futures::channel::mpsc::UnboundedSender<StreamMessage>,
+    ) {
+        let mut chunk = vec![0; STREAM_CHUNK_LENGTH];
+        loop {
+            let read = futures::select! {
+                _ = stopped => return,
+                read = reader.read(&mut chunk).fuse() => read,
+            };
+            let event = match read {
+                Ok(length) if length > 0 => StreamEvent::Data(chunk[..length].to_vec()),
+                _ => StreamEvent::Closed,
+            };
+            let closed = matches!(event, StreamEvent::Closed);
+            if outgoing
+                .unbounded_send(StreamMessage { connection, event })
+                .is_err()
+                || closed
+            {
+                return;
+            }
+        }
+    }
+
+    let (outgoing, mut outgoing_messages) = futures::channel::mpsc::unbounded();
+    let mut open = HashMap::new();
+    let mut readers = futures::stream::FuturesUnordered::new();
+    let mut next_connection = 0u32;
+    let accepted = accepted.fuse();
+    futures::pin_mut!(accepted);
+    // A stream, so that a message that is read in part is not lost when
+    // something else happens first.
+    let incoming_messages = futures::stream::unfold(from_peer, |mut from_peer| async {
+        let message = read_message(&mut from_peer).await.transpose()?;
+        Some((message, from_peer))
+    })
+    .fuse();
+    futures::pin_mut!(incoming_messages);
+    let register =
+        |readers: &futures::stream::FuturesUnordered<_>, connection: u32, stream: Connection| {
+            let (reader, writer) = stream.split();
+            let (stop_reading, stopped) = oneshot::channel();
+            readers.push(read_connection(
+                connection,
+                reader,
+                stopped,
+                outgoing.clone(),
+            ));
+            Open {
+                writer,
+                _stop_reading: stop_reading,
+            }
+        };
+    loop {
+        futures::select! {
+            stream = accepted.select_next_some() => {
+                let stream = stream.context("accepting a connection to relay")?;
+                let connection = next_connection;
+                next_connection = next_connection.wrapping_add(1);
+                open.insert(connection, register(&readers, connection, stream));
+                outgoing
+                    .unbounded_send(StreamMessage { connection, event: StreamEvent::Opened })
+                    .ok();
+            }
+            message = outgoing_messages.select_next_some() => {
+                if matches!(message.event, StreamEvent::Closed) {
+                    open.remove(&message.connection);
+                }
+                write_message(&mut to_peer, &message.encode())
+                    .await
+                    .context("writing to the other end of the relay")?;
+            }
+            message = incoming_messages.next() => {
+                let Some(message) = message else {
+                    return Ok(());
+                };
+                let message = message.context("reading from the other end of the relay")?;
+                let StreamMessage { connection, event } = StreamMessage::decode(&message)?;
+                let failed = match event {
+                    StreamEvent::Opened => match connect().await {
+                        Ok(stream) => {
+                            open.insert(connection, register(&readers, connection, stream));
+                            false
+                        }
+                        Err(error) => {
+                            log::warn!("Failed to connect a relayed connection: {error}");
+                            true
+                        }
+                    },
+                    StreamEvent::Data(data) => match open.get_mut(&connection) {
+                        Some(open) => open.writer.write_all(&data).await.is_err(),
+                        None => false,
+                    },
+                    StreamEvent::Closed => {
+                        if let Some(mut closed) = open.remove(&connection) {
+                            closed.writer.close().await.ok();
+                        }
+                        false
+                    }
+                };
+                if failed {
+                    open.remove(&connection);
+                    outgoing
+                        .unbounded_send(StreamMessage { connection, event: StreamEvent::Closed })
+                        .ok();
+                }
+            }
+            _ = readers.select_next_some() => {}
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -285,6 +515,76 @@ mod tests {
             // leaving the program that asked waiting.
             std::fs::remove_file(&local_agent_socket).unwrap();
             assert_eq!(send(&mut second, b"four").await, [SSH_AGENT_FAILURE]);
+        });
+    }
+
+    #[test]
+    fn relays_connections_to_a_local_socket_as_streams() {
+        let directory = tempfile::tempdir().unwrap();
+        let local_socket = directory.path().join("local.sock");
+        let container_socket = directory.path().join("container.sock");
+
+        smol::block_on(async {
+            // Stands for a program of this machine that, like the GPG agent,
+            // speaks first and then answers until the other end is done.
+            let local = UnixListener::bind(&local_socket).unwrap();
+            let _local = smol::spawn(async move {
+                let mut connections = Vec::new();
+                loop {
+                    let (mut connection, _) = local.accept().await.unwrap();
+                    connections.push(smol::spawn(async move {
+                        connection.write_all(b"OK ready\n").await.unwrap();
+                        let mut request = [0; 5];
+                        while connection.read_exact(&mut request).await.is_ok() {
+                            let reply = [b"did ".as_slice(), &request].concat();
+                            connection.write_all(&reply).await.unwrap();
+                        }
+                    }));
+                }
+            });
+
+            let (to_machine, from_container) = UnixStream::pair().unwrap();
+            let (to_container, from_machine) = UnixStream::pair().unwrap();
+            let _in_container = smol::spawn(serve_streams(
+                UnixListener::bind(&container_socket).unwrap(),
+                to_machine,
+                from_machine,
+                futures::future::pending(),
+            ));
+            let _on_this_machine = smol::spawn(relay_streams(from_container, to_container, {
+                let local_socket = local_socket.clone();
+                move || UnixStream::connect(local_socket.clone())
+            }));
+
+            let mut first = UnixStream::connect(&container_socket).await.unwrap();
+            let mut second = UnixStream::connect(&container_socket).await.unwrap();
+            let mut greeting = [0; 9];
+            first.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"OK ready\n");
+            second.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(&greeting, b"OK ready\n");
+
+            let mut reply = [0; 9];
+            second.write_all(b"sign\n").await.unwrap();
+            second.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"did sign\n");
+            first.write_all(b"list\n").await.unwrap();
+            first.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"did list\n");
+
+            // The program of this machine hangs up once the program of the
+            // container has, and the latter is told.
+            first.close().await.unwrap();
+            drop(first);
+            second.write_all(b"more\n").await.unwrap();
+            second.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"did more\n");
+
+            // A socket nobody listens on hangs up on the program that
+            // connects, rather than leaving it waiting.
+            std::fs::remove_file(&local_socket).unwrap();
+            let mut third = UnixStream::connect(&container_socket).await.unwrap();
+            assert_eq!(third.read(&mut reply).await.unwrap(), 0);
         });
     }
 }

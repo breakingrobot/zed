@@ -117,6 +117,12 @@ Git in the container asks the git of your machine for the credentials of the HTT
 
 Zed configures this through the environment of the terminals, the tasks and the git operations of the project (`GIT_CONFIG_COUNT` and the variables that go with it). A dev container that sets `GIT_CONFIG_COUNT` itself in `remoteEnv` keeps its own configuration.
 
+### GPG keys
+
+To sign commits with GPG in the container, install GnuPG in it, for example with a Feature or in its Dockerfile. When both your machine and the container have GnuPG, Zed copies your public keys and their trust into the container, and has the GPG agent of your machine sign and decrypt for the programs of the container. Your private keys stay on your machine.
+
+This is available when Zed runs on macOS or Linux.
+
 ### Leaving the container
 
 Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container.
