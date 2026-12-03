@@ -134,6 +134,14 @@ Commands run in the container get the environment of the user's shell, started t
 Zed connects to the container as soon as the command named by `waitFor` has finished, which is `updateContentCommand` unless you set it.
 The commands after it keep running in the background, so a `postStartCommand` that starts a long-running process does not hold up the editor. Their failures are reported in the Zed log (`zed: open log`).
 
+## Features
+
+When a `devcontainer-lock.json` file sits next to `devcontainer.json`, Zed installs the version of each Feature that the lockfile pins, rather than the newest version its reference matches. Zed does not write or update that file.
+
+## Git
+
+When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own.
+
 ## Extensions
 
 You can specify extensions in `.devcontainer/devcontainer.json` under the "customizations" field like so:
