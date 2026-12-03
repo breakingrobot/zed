@@ -30,8 +30,8 @@ use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform, SshConnectionOptions, WslConnectionOptions,
+    ForwardedPort, RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions,
+    RemoteOs, RemotePlatform, SshConnectionOptions, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
@@ -141,8 +141,16 @@ pub(crate) struct DockerExecConnection {
     shell: String,
     shutdown_action: ShutdownAction,
     forward_ports: Vec<u16>,
-    port_forwards: Arc<parking_lot::Mutex<BTreeMap<u16, Task<()>>>>,
+    port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
     executor: BackgroundExecutor,
+}
+
+#[derive(Default)]
+struct PortForwards {
+    /// The tasks relaying connections, by port.
+    relayed: BTreeMap<u16, Task<()>>,
+    /// The declared ports that something else serves on this machine.
+    served_locally: std::collections::BTreeSet<u16>,
 }
 
 /// How long a forwarded connection waits for the port to accept it.
@@ -816,18 +824,16 @@ impl DockerExecConnection {
     }
 
     /// Makes the ports the container asks to forward reachable on this
-    /// machine. Engines running here already publish them; an engine on
-    /// another machine publishes them over there, out of reach.
+    /// machine. A port that cannot be listened on is taken to be served
+    /// already, as it is when a container engine running here publishes it.
     async fn start_port_forwards(&self) {
-        if self.host.is_none() {
-            return;
-        }
         for port in &self.forward_ports {
             match self.forward_port(*port).await {
                 Ok(()) => log::info!("Forwarding port {port} of the dev container"),
-                // Typically the port is already served here, for instance by
-                // the localhost forwarding of WSL.
-                Err(error) => log::info!("Not forwarding port {port}: {error:#}"),
+                Err(error) => {
+                    log::info!("Not forwarding port {port}: {error:#}");
+                    self.port_forwards.lock().served_locally.insert(*port);
+                }
             }
         }
     }
@@ -1109,8 +1115,22 @@ impl RemoteConnection for DockerExecConnection {
         .boxed()
     }
 
-    fn forwarded_ports(&self) -> Vec<u16> {
-        self.port_forwards.lock().keys().copied().collect()
+    fn forwarded_ports(&self) -> Vec<ForwardedPort> {
+        let port_forwards = self.port_forwards.lock();
+        let mut forwarded_ports: Vec<ForwardedPort> = port_forwards
+            .relayed
+            .keys()
+            .map(|port| (*port, true))
+            .chain(
+                port_forwards
+                    .served_locally
+                    .iter()
+                    .map(|port| (*port, false)),
+            )
+            .map(|(port, relayed)| ForwardedPort { port, relayed })
+            .collect();
+        forwarded_ports.sort_by_key(|forwarded| forwarded.port);
+        forwarded_ports
     }
 
     fn forward_port(&self, port: u16) -> futures::future::BoxFuture<'static, Result<()>> {
@@ -1120,13 +1140,15 @@ impl RemoteConnection for DockerExecConnection {
         async move {
             let proxy_command = proxy_command?;
             anyhow::ensure!(
-                !port_forwards.lock().contains_key(&port),
+                !port_forwards.lock().relayed.contains_key(&port),
                 "port {port} is already forwarded"
             );
             let listener = smol::net::TcpListener::bind(("127.0.0.1", port))
                 .await
                 .with_context(|| format!("listening on local port {port}"))?;
-            port_forwards.lock().insert(
+            let mut port_forwards = port_forwards.lock();
+            port_forwards.served_locally.remove(&port);
+            port_forwards.relayed.insert(
                 port,
                 executor.spawn(forward_connections(listener, proxy_command)),
             );
@@ -1136,7 +1158,7 @@ impl RemoteConnection for DockerExecConnection {
     }
 
     fn stop_forwarding_port(&self, port: u16) {
-        self.port_forwards.lock().remove(&port);
+        self.port_forwards.lock().relayed.remove(&port);
     }
 
     fn has_been_killed(&self) -> bool {
@@ -2533,7 +2555,15 @@ exit 0"#,
         smol::block_on(connection.forward_port(first_port))?;
         let mut expected_ports = vec![first_port, second_port];
         expected_ports.sort();
-        assert_eq!(connection.forwarded_ports(), expected_ports);
+        let relayed_ports = |connection: &DockerExecConnection| -> Vec<u16> {
+            connection
+                .forwarded_ports()
+                .into_iter()
+                .filter(|forwarded| forwarded.relayed)
+                .map(|forwarded| forwarded.port)
+                .collect()
+        };
+        assert_eq!(relayed_ports(&connection), expected_ports);
 
         let error = smol::block_on(connection.forward_port(first_port))
             .expect_err("the port is already forwarded");
@@ -2545,11 +2575,45 @@ exit 0"#,
         connection.stop_forwarding_port(second_port);
         // Lets the cancelled task release its listener.
         dispatcher.run_until_parked();
-        assert_eq!(connection.forwarded_ports(), [first_port]);
+        assert_eq!(relayed_ports(&connection), [first_port]);
         assert!(
             std::net::TcpListener::bind(("127.0.0.1", second_port)).is_ok(),
             "the local port is free again"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn relays_the_declared_ports_that_are_not_served_locally() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        // Stands for a port the container engine already publishes here.
+        let published = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let published_port = published.local_addr()?.port();
+        let unpublished_port = loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port();
+            if port != published_port {
+                break port;
+            }
+        };
+        connection.forward_ports = vec![published_port, unpublished_port];
+
+        smol::block_on(connection.start_port_forwards());
+
+        let mut expected_ports = vec![
+            ForwardedPort {
+                port: published_port,
+                relayed: false,
+            },
+            ForwardedPort {
+                port: unpublished_port,
+                relayed: true,
+            },
+        ];
+        expected_ports.sort_by_key(|forwarded| forwarded.port);
+        assert_eq!(connection.forwarded_ports(), expected_ports);
         Ok(())
     }
 

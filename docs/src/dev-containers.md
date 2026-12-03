@@ -89,10 +89,9 @@ Files are linked from your workspace into the container according to the dev con
 
 ### Forwarded ports
 
-The ports listed in `forwardPorts` are reachable on `localhost` of the machine Zed runs on.
-A container engine running on that machine publishes them itself.
-When the engine runs on a remote machine or in WSL, Zed listens on the same local port and relays each connection into the container.
-A port that is already in use locally is left alone, and ports of other Docker Compose services (`"service:port"`) are not relayed.
+The ports listed in `forwardPorts` are reachable on `localhost` of the machine Zed runs on, wherever the container engine runs: on that machine, on a remote machine or in WSL.
+Zed listens on the same local port and relays each connection into the container, unless the port is already served locally, as it is when the container engine publishes it there.
+Ports of other Docker Compose services (`"service:port"`) are not relayed.
 
 ### Closing the project
 

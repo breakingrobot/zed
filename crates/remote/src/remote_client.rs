@@ -118,6 +118,16 @@ pub struct RemotePlatform {
     pub arch: RemoteArch,
 }
 
+/// A port of the remote that is reachable on the same port of this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForwardedPort {
+    pub port: u16,
+    /// Whether the connection relays the port itself. Otherwise something
+    /// else already serves it here, like a port published by a container
+    /// engine, and the connection cannot stop it.
+    pub relayed: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct CommandTemplate {
     pub program: String,
@@ -1568,9 +1578,9 @@ pub trait RemoteConnection: Send + Sync {
     fn close(&self) -> BoxFuture<'static, Result<()>> {
         futures::future::ready(Ok(())).boxed()
     }
-    /// The ports of the remote that are relayed to the same port of this
+    /// The ports of the remote that are reachable on the same port of this
     /// machine, in increasing order.
-    fn forwarded_ports(&self) -> Vec<u16> {
+    fn forwarded_ports(&self) -> Vec<ForwardedPort> {
         Vec::new()
     }
     /// Makes `port` of the remote reachable on the same port of this machine.
