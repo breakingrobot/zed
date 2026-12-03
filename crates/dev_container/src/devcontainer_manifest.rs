@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use regex::Regex;
 
 use fs::{Fs, RenameOptions};
@@ -511,6 +512,21 @@ impl DevContainerManifest {
         let config: serde_json_lenient::Value = serde_json_lenient::from_str(&contents)
             .map_err(|error| log::warn!("Ignoring {config_path:?}: {error}"))
             .ok()?;
+
+        let credential_helper = config
+            .get("credHelpers")
+            .and_then(|helpers| helpers.get(registry))
+            .or_else(|| config.get("credsStore"))
+            .and_then(|helper| helper.as_str())
+            .filter(|helper| !helper.is_empty());
+        if let Some(credential_helper) = credential_helper
+            && let Some(credentials) = self
+                .credentials_from_helper(credential_helper, registry)
+                .await
+        {
+            return Some(credentials);
+        }
+
         config
             .get("auths")?
             .as_object()?
@@ -525,6 +541,44 @@ impl DevContainerManifest {
                     .then(|| login.get("auth")?.as_str().map(String::from))
                     .flatten()
             })
+    }
+
+    /// Asks a Docker credential helper for the login of a registry.
+    ///
+    /// See: https://github.com/docker/docker-credential-helpers#development
+    async fn credentials_from_helper(
+        &self,
+        credential_helper: &str,
+        registry: &str,
+    ) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct HelperCredentials {
+            username: String,
+            secret: String,
+        }
+
+        let program = format!("docker-credential-{credential_helper}");
+        let mut command = Command::new(&program);
+        command.arg("get");
+        let output = self
+            .command_runner
+            .run_command_with_input(&mut command, registry.as_bytes())
+            .await
+            .map_err(|error| log::warn!("Failed to run {program}: {error}"))
+            .ok()?;
+        if !output.status.success() {
+            // The helper has no login for registries the user never logged in to.
+            return None;
+        }
+        let credentials: HelperCredentials = serde_json_lenient::from_slice(&output.stdout)
+            .map_err(|error| log::warn!("Ignoring the output of {program}: {error}"))
+            .ok()?;
+        // An identity token cannot be used to log in with a password.
+        if credentials.username == "<token>" {
+            return None;
+        }
+        Some(BASE64_STANDARD.encode(format!("{}:{}", credentials.username, credentials.secret)))
     }
 
     /// The digest of the manifest that the lockfile next to the configuration
@@ -8524,6 +8578,96 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_logs_in_to_the_registry_of_a_feature_with_a_credential_helper(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        // Stands for a registry that only gives tokens to `user:secret`.
+        let public_registry = fake_http_client();
+        let private_registry = FakeHttpClient::create(move |request| {
+            let public_registry = public_registry.clone();
+            async move {
+                let authorization = request
+                    .headers()
+                    .get("Authorization")
+                    .and_then(|authorization| authorization.to_str().ok());
+                if request.uri().path() == "/token"
+                    && authorization != Some("Basic dXNlcjpzZWNyZXQ=")
+                {
+                    return Ok(http::Response::builder()
+                        .status(401)
+                        .body(AsyncBody::from("unauthorized".to_string()))
+                        .unwrap());
+                }
+                public_registry.send(request).await
+            }
+        });
+
+        for (docker_config, helper) in [
+            (
+                r#"{
+                    "auths": { "ghcr.io": {} },
+                    "credsStore": "desktop",
+                    "credHelpers": { "ghcr.io": "registry-login" }
+                }"#,
+                "docker-credential-registry-login",
+            ),
+            (
+                r#"{
+                    "auths": { "ghcr.io": {} },
+                    "credsStore": "desktop",
+                    "credHelpers": { "example.com": "registry-login" }
+                }"#,
+                "docker-credential-desktop",
+            ),
+        ] {
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(
+                util::paths::home_dir().join(".docker"),
+                serde_json::json!({ "config.json": docker_config }),
+            )
+            .await;
+            let command_runner = Arc::new(TestCommandRunner::new());
+            command_runner.outputs.lock().unwrap().insert(
+                helper.to_string(),
+                r#"{ "ServerURL": "ghcr.io", "Username": "user", "Secret": "secret" }"#.to_string(),
+            );
+            let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+                cx,
+                fs,
+                private_registry.clone(),
+                Arc::new(FakeDocker::new()),
+                command_runner,
+                HashMap::new(),
+                r#"{
+                    "name": "cli-credential-helper-test",
+                    "image": "test_image:latest",
+                    "features": { "ghcr.io/devcontainers/features/aws-cli:1": {} }
+                }"#,
+            )
+            .await
+            .unwrap();
+
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+
+            let installed_features: Vec<String> = test_dependencies
+                .fs
+                .files()
+                .iter()
+                .filter(|path| path.ends_with("devcontainer-features-install.sh"))
+                .filter_map(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned()))
+                .collect();
+            assert_eq!(installed_features, ["aws-cli_0"], "with {helper}");
+            let helper_commands = test_dependencies.command_runner.commands_by_program(helper);
+            assert_eq!(helper_commands.len(), 1);
+            assert_eq!(helper_commands[0].args, ["get"]);
+            assert_eq!(helper_commands[0].input.as_deref(), Some("ghcr.io"));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_spawns_devcontainer_with_local_feature(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         env_logger::try_init().ok();
@@ -9822,10 +9966,13 @@ RUN echo $RUBY_VERSION2
     pub(crate) struct TestCommand {
         pub(crate) program: String,
         pub(crate) args: Vec<String>,
+        pub(crate) input: Option<String>,
     }
 
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
+        /// What the programs with these names print.
+        outputs: Mutex<HashMap<String, String>>,
         running_commands: AtomicUsize,
         most_concurrent_commands: AtomicUsize,
     }
@@ -9834,6 +9981,7 @@ RUN echo $RUBY_VERSION2
         fn new() -> Self {
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
+                outputs: Mutex::new(HashMap::new()),
                 running_commands: AtomicUsize::new(0),
                 most_concurrent_commands: AtomicUsize::new(0),
             }
@@ -9852,15 +10000,36 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
+            self.record_and_run(command, None).await
+        }
+
+        async fn run_command_with_input(
+            &self,
+            command: &mut Command,
+            input: &[u8],
+        ) -> Result<Output, std::io::Error> {
+            self.record_and_run(command, Some(String::from_utf8_lossy(input).into_owned()))
+                .await
+        }
+    }
+
+    impl TestCommandRunner {
+        async fn record_and_run(
+            &self,
+            command: &mut Command,
+            input: Option<String>,
+        ) -> Result<Output, std::io::Error> {
+            let program = command.get_program().display().to_string();
             self.commands_recorded
                 .lock()
                 .expect("poisoned")
                 .push(TestCommand {
-                    program: command.get_program().display().to_string(),
+                    program: program.clone(),
                     args: command
                         .get_args()
                         .map(|a| a.display().to_string())
                         .collect(),
+                    input,
                 });
 
             // Stay pending once, so commands started together overlap.
@@ -9882,7 +10051,13 @@ RUN echo $RUBY_VERSION2
 
             Ok(Output {
                 status: ExitStatus::default(),
-                stdout: vec![],
+                stdout: self
+                    .outputs
+                    .lock()
+                    .expect("poisoned")
+                    .get(&program)
+                    .map(|output| output.clone().into_bytes())
+                    .unwrap_or_default(),
                 stderr: vec![],
             })
         }
