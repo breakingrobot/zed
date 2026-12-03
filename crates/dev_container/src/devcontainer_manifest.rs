@@ -644,7 +644,8 @@ impl DevContainerManifest {
             DevContainerBuildType::DockerCompose => true,
             _ => false,
         };
-        let use_buildkit = self.docker_client.supports_compose_buildkit() || !is_compose;
+        let use_buildkit = self.docker_client.supports_compose_buildkit()
+            || (!is_compose && self.docker_client.engine_kind() != EngineKind::Wslc);
 
         let dockerfile_base_content = if let Some(location) = &self.dockerfile_location().await {
             self.fs.load(location).await.log_err()
@@ -1602,6 +1603,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             }
         };
 
+        if self.docker_client.engine_kind() == EngineKind::Wslc {
+            self.build_feature_content_image().await?;
+        }
         let mut command = self.create_docker_build()?;
 
         let output = self
@@ -1906,20 +1910,27 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         };
         let mut command = Command::new(self.docker_client.docker_cli());
 
-        command.args(["buildx", "build"]);
+        // wslc has neither `buildx` nor named build contexts, so its
+        // Dockerfile.extended copies the features from an image built beforehand.
+        let supports_buildx = self.docker_client.engine_kind() != EngineKind::Wslc;
+        if supports_buildx {
+            command.args(["buildx", "build"]);
 
-        // --load is short for --output=docker, loading the built image into the local docker images
-        command.arg("--load");
+            // --load is short for --output=docker, loading the built image into the local docker images
+            command.arg("--load");
 
-        // BuildKit build context: provides the features content directory as a named context
-        // that the Dockerfile.extended can COPY from via `--from=dev_containers_feature_content_source`
-        command.args([
-            "--build-context",
-            &format!(
-                "dev_containers_feature_content_source={}",
-                features_build_info.features_content_dir.display()
-            ),
-        ]);
+            // BuildKit build context: provides the features content directory as a named context
+            // that the Dockerfile.extended can COPY from via `--from=dev_containers_feature_content_source`
+            command.args([
+                "--build-context",
+                &format!(
+                    "dev_containers_feature_content_source={}",
+                    features_build_info.features_content_dir.display()
+                ),
+            ]);
+        } else {
+            command.arg("build");
+        }
 
         // Build args matching the CLI reference implementation's `getFeaturesBuildOptions`
         if let Some(build_image) = &features_build_info.build_image {
@@ -1966,10 +1977,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
-        if let Some(cache_from_images) = dev_container
-            .build
-            .as_ref()
-            .and_then(|b| b.cache_from.as_ref())
+        if supports_buildx
+            && let Some(cache_from_images) = dev_container
+                .build
+                .as_ref()
+                .and_then(|b| b.cache_from.as_ref())
         {
             for cache_from_image in cache_from_images {
                 command.args(["--cache-from", cache_from_image]);
@@ -2157,14 +2169,18 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         let remote_workspace_mount = self.remote_workspace_mount()?;
 
         let docker_cli = self.docker_client.docker_cli();
+        let engine_kind = self.docker_client.engine_kind();
+        // wslc implements a subset of Docker's `run`: it has no `--init`,
+        // `--privileged`, `--security-opt` or `--sig-proxy`.
+        let supports_docker_run_options = engine_kind != EngineKind::Wslc;
         let mut command = Command::new(&docker_cli);
 
         command.arg("run");
 
-        if build_resources.privileged {
+        if build_resources.privileged && supports_docker_run_options {
             command.arg("--privileged");
         }
-        if build_resources.init {
+        if build_resources.init && supports_docker_run_options {
             command.arg("--init");
         }
 
@@ -2205,14 +2221,19 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
-        run_if_missing("--sig-proxy", "--sig-proxy=false", &mut command);
+        if supports_docker_run_options {
+            run_if_missing("--sig-proxy", "--sig-proxy=false", &mut command);
+        }
         command.arg("-d");
-        command.arg("--mount");
-        command.arg(remote_workspace_mount.to_string());
-
-        for mount in &build_resources.additional_mounts {
-            command.arg("--mount");
-            command.arg(mount.to_string());
+        for mount in
+            std::iter::once(&remote_workspace_mount).chain(&build_resources.additional_mounts)
+        {
+            if engine_kind == EngineKind::Wslc {
+                command.args(mount.to_volume_arguments());
+            } else {
+                command.arg("--mount");
+                command.arg(mount.to_string());
+            }
         }
 
         for (key, val) in self.identifying_labels() {
@@ -2259,9 +2280,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             command.arg("--cap-add");
             command.arg(cap);
         }
-        for opt in &build_resources.security_opt {
-            command.arg("--security-opt");
-            command.arg(opt);
+        if supports_docker_run_options {
+            for opt in &build_resources.security_opt {
+                command.arg("--security-opt");
+                command.arg(opt);
+            }
         }
 
         if let Some(forward_ports) = &self.dev_container().forward_ports {
@@ -2306,6 +2329,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
     async fn build_and_run(&mut self) -> Result<DevContainerUp, DevContainerError> {
         self.dev_container().validate_devcontainer_contents()?;
+        if self.docker_client.engine_kind() == EngineKind::Wslc
+            && self.dev_container().build_type() == DevContainerBuildType::DockerCompose
+        {
+            return Err(DevContainerError::DevContainerValidationFailed(
+                "wslc cannot run Docker Compose dev containers. Use an `image` or `build` \
+                 configuration, or switch to Docker or Podman."
+                    .to_string(),
+            ));
+        }
 
         self.run_initialize_commands().await?;
 
@@ -5070,6 +5102,140 @@ chmod +x ./install.sh
         .await;
 
         assert!(!arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_wslc_run_arguments_avoid_unsupported_options(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "wslc",
+            EngineKind::Wslc,
+            r#"{
+                "name": "cli-engine-test",
+                "image": "test_image:latest",
+                "init": true,
+                "privileged": true,
+                "securityOpt": ["seccomp=unconfined"],
+                "mounts": [
+                    "source=cache,target=/cache,type=volume",
+                    "source=/host/config,target=/config,type=bind,readonly"
+                ]
+            }"#,
+        )
+        .await;
+
+        for unsupported in [
+            "--init",
+            "--privileged",
+            "--security-opt",
+            "--sig-proxy",
+            "--userns",
+            "--mount",
+        ] {
+            assert!(
+                !arguments
+                    .iter()
+                    .any(|argument| argument.starts_with(unsupported)),
+                "wslc does not support {unsupported}: {arguments:?}"
+            );
+        }
+        let volumes = arguments
+            .windows(2)
+            .filter(|pair| pair[0] == "-v")
+            .map(|pair| pair[1].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            volumes,
+            [
+                "/path/to/local/project:/workspaces/project",
+                "cache:/cache",
+                "/host/config:/config:ro",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_wslc_builds_features_without_buildkit(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine("wslc", EngineKind::Wslc);
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{
+                "name": "cli-engine-test",
+                "image": "test_image:latest",
+                "features": { "ghcr.io/devcontainers/features/docker-in-docker:2": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let builds = test_dependencies
+            .command_runner
+            .commands_by_program("wslc")
+            .into_iter()
+            .filter(|command| command.args.iter().any(|argument| argument == "build"))
+            .collect::<Vec<_>>();
+        for build in &builds {
+            for unsupported in ["buildx", "--load", "--build-context"] {
+                assert!(
+                    !build.args.iter().any(|argument| argument == unsupported),
+                    "wslc does not support {unsupported}: {:?}",
+                    build.args
+                );
+            }
+        }
+        let tags = builds
+            .iter()
+            .filter_map(|build| {
+                let tag = build.args.iter().position(|argument| argument == "-t")?;
+                build.args.get(tag + 1).map(String::as_str)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tags.first().copied(),
+            Some("dev_container_feature_content_temp"),
+            "the feature content must be built as an image before the image that copies from it"
+        );
+        assert!(tags.len() >= 2, "{tags:?}");
+    }
+
+    #[gpui::test]
+    async fn test_wslc_rejects_compose_configurations(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine("wslc", EngineKind::Wslc);
+        let (_, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{ "dockerComposeFile": "docker-compose.yml", "service": "app" }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let error = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        assert_eq!(
+            error,
+            DevContainerError::DevContainerValidationFailed(
+                "wslc cannot run Docker Compose dev containers. Use an `image` or `build` \
+                 configuration, or switch to Docker or Podman."
+                    .to_string()
+            )
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
