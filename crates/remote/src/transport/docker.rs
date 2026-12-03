@@ -8,6 +8,7 @@ use semver::Version as SemanticVersion;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 use std::{
     path::{Path, PathBuf},
@@ -30,8 +31,8 @@ use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    ForwardedPort, RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions,
-    RemoteOs, RemotePlatform, SshConnectionOptions, WslConnectionOptions,
+    ForwardedPort, PortProtocol, RemoteArch, RemoteClientDelegate, RemoteConnection,
+    RemoteConnectionOptions, RemoteOs, RemotePlatform, SshConnectionOptions, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
@@ -141,6 +142,7 @@ pub(crate) struct DockerExecConnection {
     shell: String,
     shutdown_action: ShutdownAction,
     forward_ports: Vec<u16>,
+    ports_attributes: PortsAttributes,
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
     executor: BackgroundExecutor,
 }
@@ -198,6 +200,7 @@ impl DockerExecConnection {
             shell: "sh".to_owned(),
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
+            ports_attributes: PortsAttributes::default(),
             port_forwards: Default::default(),
             executor: cx.background_executor().clone(),
         };
@@ -747,6 +750,7 @@ impl DockerExecConnection {
         let labels = container.config.labels.unwrap_or_default();
         self.shutdown_action = shutdown_action_from_labels(&labels);
         self.forward_ports = forwarded_ports(&labels);
+        self.ports_attributes = PortsAttributes::from_labels(&labels);
 
         let mut post_start_scripts = Vec::new();
         if !container.state.running {
@@ -1127,7 +1131,7 @@ impl RemoteConnection for DockerExecConnection {
                     .iter()
                     .map(|port| (*port, false)),
             )
-            .map(|(port, relayed)| ForwardedPort { port, relayed })
+            .map(|(port, relayed)| self.ports_attributes.describe(port, relayed))
             .collect();
         forwarded_ports.sort_by_key(|forwarded| forwarded.port);
         forwarded_ports
@@ -1468,6 +1472,86 @@ fn forwarded_ports(labels: &HashMap<String, String>) -> Vec<u16> {
         }
     }
     ports
+}
+
+/// The `portsAttributes` and `otherPortsAttributes` a dev container was
+/// created with.
+#[derive(Debug, Default)]
+struct PortsAttributes {
+    by_ports: Vec<(RangeInclusive<u16>, PortAttributes)>,
+    other: PortAttributes,
+}
+
+#[derive(Clone, Debug, Default)]
+struct PortAttributes {
+    label: Option<String>,
+    protocol: PortProtocol,
+}
+
+impl PortsAttributes {
+    fn from_labels(labels: &HashMap<String, String>) -> Self {
+        let mut ports_attributes = Self::default();
+        for entry in metadata_entries(labels) {
+            if let Some(by_ports) = entry
+                .get("portsAttributes")
+                .and_then(|attributes| attributes.as_object())
+            {
+                for (ports, attributes) in by_ports {
+                    let Some(ports) = port_range(ports) else {
+                        continue;
+                    };
+                    let attributes = PortAttributes::from_json(attributes);
+                    ports_attributes
+                        .by_ports
+                        .retain(|(existing, _)| *existing != ports);
+                    ports_attributes.by_ports.push((ports, attributes));
+                }
+            }
+            if let Some(other) = entry.get("otherPortsAttributes") {
+                ports_attributes.other = PortAttributes::from_json(other);
+            }
+        }
+        // A single port is more specific than a range that contains it.
+        ports_attributes
+            .by_ports
+            .sort_by_key(|(ports, _)| ports.end() - ports.start());
+        ports_attributes
+    }
+
+    fn describe(&self, port: u16, relayed: bool) -> ForwardedPort {
+        let attributes = self
+            .by_ports
+            .iter()
+            .find(|(ports, _)| ports.contains(&port))
+            .map_or(&self.other, |(_, attributes)| attributes);
+        ForwardedPort {
+            port,
+            relayed,
+            label: attributes.label.clone(),
+            protocol: attributes.protocol,
+        }
+    }
+}
+
+impl PortAttributes {
+    fn from_json(attributes: &serde_json::Value) -> Self {
+        let text = |name: &str| attributes.get(name).and_then(|value| value.as_str());
+        Self {
+            label: text("label").map(String::from),
+            protocol: match text("protocol") {
+                Some("https") => PortProtocol::Https,
+                _ => PortProtocol::Http,
+            },
+        }
+    }
+}
+
+/// The ports a key of `portsAttributes` stands for: `3000` or `8000-8999`.
+fn port_range(ports: &str) -> Option<RangeInclusive<u16>> {
+    let (start, end) = ports.split_once('-').unwrap_or((ports, ports));
+    let start = start.trim().parse().ok()?;
+    let end = end.trim().parse().ok()?;
+    (start <= end).then_some(start..=end)
 }
 
 /// The entries of the dev container metadata a container was created with.
@@ -2613,15 +2697,69 @@ exit 0"#,
             ForwardedPort {
                 port: published_port,
                 relayed: false,
+                label: None,
+                protocol: PortProtocol::Http,
             },
             ForwardedPort {
                 port: unpublished_port,
                 relayed: true,
+                label: None,
+                protocol: PortProtocol::Http,
             },
         ];
         expected_ports.sort_by_key(|forwarded| forwarded.port);
         assert_eq!(connection.forwarded_ports(), expected_ports);
         Ok(())
+    }
+
+    #[test]
+    fn describes_forwarded_ports_with_their_attributes() {
+        let labels = HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            r#"[
+                {
+                    "portsAttributes": {
+                        "3000": { "label": "App", "protocol": "https" },
+                        "8000-8999": { "label": "Services", "protocol": "https" },
+                        "9229": { "label": "Debugger" }
+                    },
+                    "otherPortsAttributes": { "label": "Other" }
+                },
+                { "portsAttributes": { "3000": { "label": "Frontend" } } }
+            ]"#
+            .to_string(),
+        )]);
+        let attributes = PortsAttributes::from_labels(&labels);
+        let described = |port: u16| {
+            let forwarded = attributes.describe(port, true);
+            (forwarded.label, forwarded.protocol)
+        };
+
+        assert_eq!(
+            described(3000),
+            (Some("Frontend".to_string()), PortProtocol::Http)
+        );
+        assert_eq!(
+            described(8080),
+            (Some("Services".to_string()), PortProtocol::Https)
+        );
+        assert_eq!(
+            described(9229),
+            (Some("Debugger".to_string()), PortProtocol::Http)
+        );
+        assert_eq!(
+            described(5432),
+            (Some("Other".to_string()), PortProtocol::Http)
+        );
+        assert_eq!(
+            PortsAttributes::default().describe(5432, false),
+            ForwardedPort {
+                port: 5432,
+                relayed: false,
+                label: None,
+                protocol: PortProtocol::Http,
+            }
+        );
     }
 
     #[test]
@@ -2655,6 +2793,7 @@ exit 0"#,
             shell: "/bin/sh".to_string(),
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
+            ports_attributes: PortsAttributes::default(),
             port_forwards: Default::default(),
             executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }

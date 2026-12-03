@@ -97,6 +97,9 @@ To forward another port while you work, run {#action projects::ForwardPort} from
 The same command lists the forwarded ports: confirm one to open it in your browser, or stop forwarding it with {#kb menu::SecondaryConfirm}.
 Ports forwarded this way last until you close the project.
 
+The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
+The other properties of `portsAttributes` are ignored.
+
 ### Closing the project
 
 When you close the last Zed window that uses a dev container, Zed stops the container, or all the services of its Docker Compose project.

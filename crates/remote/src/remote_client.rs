@@ -119,13 +119,33 @@ pub struct RemotePlatform {
 }
 
 /// A port of the remote that is reachable on the same port of this machine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardedPort {
     pub port: u16,
     /// Whether the connection relays the port itself. Otherwise something
     /// else already serves it here, like a port published by a container
     /// engine, and the connection cannot stop it.
     pub relayed: bool,
+    /// What the project calls the service behind the port.
+    pub label: Option<String>,
+    pub protocol: PortProtocol,
+}
+
+/// The protocol to open a forwarded port with in a browser.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PortProtocol {
+    #[default]
+    Http,
+    Https,
+}
+
+impl PortProtocol {
+    pub fn scheme(&self) -> &'static str {
+        match self {
+            PortProtocol::Http => "http",
+            PortProtocol::Https => "https",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
