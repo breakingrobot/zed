@@ -5421,6 +5421,60 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_builds_from_legacy_dockerfile_properties(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-legacy-dockerfile",
+                "dockerFile": "Dockerfile.dev",
+                "context": ".."
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile.dev"),
+                "FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm".to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let build = test_dependencies
+            .command_runner
+            .commands_by_program("docker")
+            .into_iter()
+            .find(|command| command.args.iter().any(|argument| argument == "build"))
+            .expect("the engine should have been asked to build an image");
+        let dockerfile_argument = build
+            .args
+            .iter()
+            .position(|argument| argument == "-f")
+            .and_then(|index| build.args.get(index + 1))
+            .expect("the build should name a Dockerfile");
+        let built_dockerfile = test_dependencies
+            .fs
+            .load(Path::new(dockerfile_argument))
+            .await
+            .unwrap();
+        assert!(
+            built_dockerfile
+                .contains("FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm"),
+            "the image should be built from the legacy Dockerfile, got:\n{built_dockerfile}"
+        );
+        assert_eq!(
+            build.args.last(),
+            Some(&format!("{TEST_PROJECT_PATH}/.devcontainer/.."))
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_spawns_devcontainer_with_dockerfile_features_and_podman(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         env_logger::try_init().ok();
