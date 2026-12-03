@@ -6,6 +6,8 @@ use fs::Fs;
 use gpui::{App, AppContext, WeakEntity};
 use http_client::HttpClient;
 use project::{Project, ProjectEnvironment};
+use remote::DockerHost;
+use rpc::AnyProtoClient;
 use serde::Deserialize;
 use settings::{RegisterSetting, Settings};
 use util::shell::Shell;
@@ -66,6 +68,29 @@ pub struct DevContainerContext {
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
     pub environment: WeakEntity<ProjectEnvironment>,
+    /// Set when the project lives on another machine, in which case that
+    /// machine's container engine builds and runs the dev container.
+    pub host: Option<DevContainerHost>,
+}
+
+/// Whether dev containers can be started for this project: either it is local,
+/// or it lives on a remote machine whose container engine Zed can drive.
+pub fn supports_dev_containers(project: &Project, cx: &App) -> bool {
+    if project.is_via_collab() {
+        return false;
+    }
+    match project.remote_connection_options(cx) {
+        Some(options) => DockerHost::from_connection_options(options).is_some(),
+        None => project.is_local(),
+    }
+}
+
+/// The remote machine a project is opened on, together with the client used
+/// to ask its remote server to start dev containers.
+#[derive(Clone)]
+pub struct DevContainerHost {
+    pub options: DockerHost,
+    pub client: AnyProtoClient,
 }
 
 impl DevContainerContext {
@@ -77,6 +102,19 @@ impl DevContainerContext {
         let http_client = cx.http_client().clone();
         let fs = project.fs().clone();
         let environment = project.environment().downgrade();
+        let host = match project.remote_client() {
+            Some(remote_client) => {
+                let remote_client = remote_client.read(cx);
+                // A project that already runs inside a container has no engine to talk to.
+                let options =
+                    DockerHost::from_connection_options(&remote_client.connection_options())?;
+                Some(DevContainerHost {
+                    options,
+                    client: remote_client.proto_client(),
+                })
+            }
+            None => None,
+        };
         Some(Self {
             project_directory,
             use_podman,
@@ -84,10 +122,16 @@ impl DevContainerContext {
             fs,
             http_client,
             environment,
+            host,
         })
     }
 
+    /// The environment used to resolve `localEnv`. For a project on a remote
+    /// host this is empty, because the host resolves its own environment.
     pub async fn environment(&self, cx: &mut impl AppContext) -> HashMap<String, String> {
+        if self.host.is_some() {
+            return HashMap::default();
+        }
         let project_environment = match self.environment.update(cx, |environment, cx| {
             environment.local_directory_environment(
                 &Shell::System,
@@ -330,6 +374,7 @@ mod tests {
             fs: FakeFs::new(cx.executor()),
             http_client: FakeHttpClient::with_404_response(),
             environment: WeakEntity::new_invalid(),
+            host: None,
         };
 
         let environment = context.environment(cx).await;

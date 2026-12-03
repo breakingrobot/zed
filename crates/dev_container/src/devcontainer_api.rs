@@ -8,6 +8,7 @@ use std::{
 use futures::TryFutureExt;
 use gpui::{AsyncWindowContext, Entity};
 use project::{Project, Worktree};
+use rpc::proto;
 use serde::Deserialize;
 use settings::{DevContainerConnection, infer_json_indent_size, replace_value_in_json_text};
 use util::rel_path::RelPath;
@@ -15,7 +16,7 @@ use walkdir::WalkDir;
 use worktree::Snapshot;
 
 use crate::{
-    DevContainerContext, DevContainerFeature, DevContainerTemplate,
+    DevContainerContext, DevContainerFeature, DevContainerHost, DevContainerTemplate,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository, get_latest_oci_manifest, get_oci_token, ghcr_registry,
@@ -85,6 +86,9 @@ pub enum DevContainerError {
     /// expects those labels to be unique per project, so Zed can't choose
     /// which one to connect to. The user must remove the duplicate(s).
     MultipleMatchingContainers(Vec<String>),
+    /// The remote host that the project lives on failed to start the dev
+    /// container. Carries the host's own description of the failure.
+    RemoteHostFailed(String),
 }
 
 impl Display for DevContainerError {
@@ -124,6 +128,7 @@ impl Display for DevContainerError {
                      `docker stop <id>` and `docker rm <id>`, then try again.",
                     ids.join(", ")
                 ),
+                DevContainerError::RemoteHostFailed(message) => message.clone(),
             }
         )
     }
@@ -264,11 +269,15 @@ pub async fn start_dev_container_with_config(
     config: Option<DevContainerConfig>,
     environment: HashMap<String, String>,
 ) -> Result<(DevContainerConnection, String), DevContainerError> {
-    check_for_docker(context.use_podman).await?;
-
     let Some(actual_config) = config.clone() else {
         return Err(DevContainerError::NotInValidProject);
     };
+
+    if let Some(host) = &context.host {
+        return start_dev_container_on_host(host, &context, actual_config).await;
+    }
+
+    check_for_docker(context.use_podman).await?;
 
     match spawn_dev_container(
         &context,
@@ -311,6 +320,40 @@ pub async fn start_dev_container_with_config(
             Err(DevContainerError::DevContainerUpFailed(message))
         }
     }
+}
+
+/// Asks the remote server of the machine the project lives on to build and
+/// start the dev container with that machine's container engine.
+async fn start_dev_container_on_host(
+    host: &DevContainerHost,
+    context: &DevContainerContext,
+    config: DevContainerConfig,
+) -> Result<(DevContainerConnection, String), DevContainerError> {
+    let response = host
+        .client
+        .request(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: context.project_directory.to_string_lossy().into_owned(),
+            config_name: config.name,
+            config_path: config.config_path.to_string_lossy().into_owned(),
+            use_podman: context.use_podman,
+            use_buildkit: context.use_buildkit,
+        })
+        .await
+        .map_err(|error| {
+            log::error!("Failed to start dev container on remote host: {error:#}");
+            DevContainerError::RemoteHostFailed(format!("{error:#}"))
+        })?;
+
+    let connection = DevContainerConnection {
+        name: response.name,
+        container_id: response.container_id,
+        use_podman: context.use_podman,
+        remote_user: response.remote_user,
+        extension_ids: response.extension_ids,
+        remote_env: response.remote_env.into_iter().collect(),
+    };
+    Ok((connection, response.remote_workspace_folder))
 }
 
 async fn check_for_docker(use_podman: bool) -> Result<(), DevContainerError> {
