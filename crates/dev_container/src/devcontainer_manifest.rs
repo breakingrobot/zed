@@ -14,7 +14,7 @@ use http_client::HttpClient;
 use util::{ResultExt, command::Command, paths::normalize_path};
 
 use crate::{
-    DevContainerConfig, DevContainerContext,
+    DevContainerConfig, DevContainerContext, DotfilesSettings,
     command_json::{CommandRunner, DefaultCommandRunner},
     devcontainer_api::{DevContainerError, DevContainerUp},
     devcontainer_json::{
@@ -65,8 +65,62 @@ struct DevContainerManifest {
     root_image: Option<DockerInspect>,
     features_build_info: Option<FeaturesBuildInfo>,
     features: Vec<FeatureManifest>,
+    dotfiles: Option<DotfilesSettings>,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
+
+/// Installs the dotfiles repository `$1` at `$2`, with the install command
+/// `$3` when it is not empty. The marker makes it happen once per container.
+const DOTFILES_INSTALL_SCRIPT: &str = r#"marker_directory="$HOME/.devcontainer"
+marker="$marker_directory/.dotfilesMarker"
+if [ -e "$marker" ]; then
+  exit 0
+fi
+target_path="$2"
+case "$target_path" in
+  "~") target_path="$HOME" ;;
+  "~/"*) target_path="$HOME/${target_path#??}" ;;
+esac
+if [ ! -e "$target_path" ]; then
+  git clone --depth 1 "$1" "$target_path" || exit $?
+fi
+mkdir -p "$marker_directory" && : > "$marker"
+cd "$target_path" || exit $?
+if [ -n "$3" ]; then
+  if [ -f "./$3" ]; then
+    install_command="./$3"
+  elif [ -f "$3" ]; then
+    install_command="$3"
+  else
+    echo "Could not locate the dotfiles install command '$3'" >&2
+    exit 126
+  fi
+  chmod +x "$install_command" && exec "$install_command"
+fi
+for install_command in install.sh install bootstrap.sh bootstrap script/bootstrap setup.sh setup script/setup; do
+  if [ -f "$install_command" ]; then
+    chmod +x "$install_command" && exec "./$install_command"
+  fi
+done
+for dotfile in .*; do
+  case "$dotfile" in
+    .|..|.git) continue ;;
+  esac
+  ln -sf "$PWD/$dotfile" "$HOME/$dotfile" || exit $?
+done"#;
+
+fn dotfiles_install_command(dotfiles: &DotfilesSettings) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        DOTFILES_INSTALL_SCRIPT,
+        "sh",
+        &dotfiles.repository,
+        &dotfiles.target_path,
+        dotfiles.install_command.as_deref().unwrap_or_default(),
+    ]);
+    command
+}
 
 struct LifecycleRunner {
     docker_client: Arc<dyn DockerClient>,
@@ -149,6 +203,7 @@ impl DevContainerManifest {
             root_image: None,
             features_build_info: None,
             features: Vec::new(),
+            dotfiles: context.dotfiles.clone(),
         })
     }
 
@@ -2693,6 +2748,24 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
+        if let Some(dotfiles) = &self.dotfiles {
+            // Dotfiles follow the commands that create the container and are
+            // waited for like `postStartCommand`, which is the next to run.
+            let position = stages
+                .iter()
+                .position(|(hook, _)| {
+                    matches!(hook, LifecycleHook::PostStart | LifecycleHook::PostAttach)
+                })
+                .unwrap_or(stages.len());
+            stages.insert(
+                position,
+                (
+                    LifecycleHook::PostStart,
+                    vec![vec![dotfiles_install_command(dotfiles)]],
+                ),
+            );
+        }
+
         let metadata = existing_container
             .and_then(|container| container.config.labels.metadata.as_deref())
             .unwrap_or_else(|| self.root_image_metadata());
@@ -4020,6 +4093,7 @@ mod test {
             project_directory: SanitizedPath::cast_arc(project_path),
             use_podman: false,
             use_buildkit: None,
+            dotfiles: None,
             fs: fs.clone(),
             http_client: http_client.clone(),
             environment: project_environment.downgrade(),
@@ -4699,6 +4773,177 @@ mod test {
         assert!(!marker.exists());
 
         std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn dotfiles_script_clones_and_links_dotfiles_once() {
+        let home_directory = temporary_home_directory("dotfiles-link");
+        let repository = home_directory.join("repository");
+        std_fs::create_dir_all(repository.join(".config")).expect("repository should be created");
+        std_fs::write(repository.join(".profile"), "export EDITOR=zed\n")
+            .expect("dotfile should be written");
+        std_fs::write(repository.join(".config").join("tool"), "theme = one\n")
+            .expect("dotfile should be written");
+        std_fs::write(repository.join("README.md"), "dotfiles\n").expect("file should be written");
+        for arguments in [
+            vec!["init", "--quiet"],
+            vec!["add", "--all"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "--message",
+                "dotfiles",
+            ],
+        ] {
+            let mut command = Command::new("git");
+            command.args(arguments).current_dir(&repository);
+            let output = gpui::block_on(command.output()).expect("git should run");
+            assert!(
+                output.status.success(),
+                "git should succeed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let repository = repository.display().to_string();
+
+        let output = run_dotfiles_script(&home_directory, &repository, "~/dotfiles", None);
+
+        assert!(
+            output.status.success(),
+            "dotfiles should be installed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(home_directory.join("dotfiles").join("README.md").is_file());
+        assert_eq!(
+            std_fs::read_to_string(home_directory.join(".profile")).expect("dotfile is linked"),
+            "export EDITOR=zed\n"
+        );
+        assert_eq!(
+            std_fs::read_to_string(home_directory.join(".config").join("tool"))
+                .expect("dotfile directory is linked"),
+            "theme = one\n"
+        );
+        assert!(!home_directory.join(".git").exists());
+        assert!(!home_directory.join("README.md").exists());
+
+        std_fs::remove_file(home_directory.join(".profile")).expect("link should be removed");
+        let output = run_dotfiles_script(&home_directory, &repository, "~/dotfiles", None);
+        assert!(output.status.success());
+        assert!(
+            !home_directory.join(".profile").exists(),
+            "dotfiles must be installed only once per container"
+        );
+
+        std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn dotfiles_script_runs_the_install_command_instead_of_linking() {
+        let home_directory = temporary_home_directory("dotfiles-install-command");
+        let target_path = home_directory.join("files");
+        std_fs::create_dir_all(target_path.join("script")).expect("target should be created");
+        std_fs::write(target_path.join(".profile"), "export EDITOR=zed\n")
+            .expect("dotfile should be written");
+        std_fs::write(
+            target_path.join("script").join("install"),
+            "#!/bin/sh\nprintf custom > \"$HOME/installed\"\n",
+        )
+        .expect("install command should be written");
+        std_fs::write(
+            target_path.join("install.sh"),
+            "#!/bin/sh\nprintf default > \"$HOME/installed\"\n",
+        )
+        .expect("install script should be written");
+
+        let output = run_dotfiles_script(
+            &home_directory,
+            "unused-repository",
+            &target_path.display().to_string(),
+            Some("script/install"),
+        );
+
+        assert!(
+            output.status.success(),
+            "install command should run: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std_fs::read_to_string(home_directory.join("installed")).expect("command has run"),
+            "custom"
+        );
+        assert!(!home_directory.join(".profile").exists());
+
+        std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn dotfiles_script_runs_a_conventional_install_script() {
+        let home_directory = temporary_home_directory("dotfiles-install-script");
+        let target_path = home_directory.join("dotfiles");
+        std_fs::create_dir_all(target_path.join("script")).expect("target should be created");
+        std_fs::write(target_path.join(".profile"), "export EDITOR=zed\n")
+            .expect("dotfile should be written");
+        std_fs::write(
+            target_path.join("script").join("bootstrap"),
+            "#!/bin/sh\nbasename \"$PWD\" > \"$HOME/installed\"\n",
+        )
+        .expect("install script should be written");
+
+        let output = run_dotfiles_script(&home_directory, "unused-repository", "~/dotfiles", None);
+
+        assert!(
+            output.status.success(),
+            "install script should run: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std_fs::read_to_string(home_directory.join("installed")).expect("script has run"),
+            "dotfiles\n"
+        );
+        assert!(!home_directory.join(".profile").exists());
+
+        std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn dotfiles_script_fails_when_the_install_command_is_missing() {
+        let home_directory = temporary_home_directory("dotfiles-missing-command");
+        std_fs::create_dir_all(home_directory.join("dotfiles")).expect("target should be created");
+
+        let output = run_dotfiles_script(
+            &home_directory,
+            "unused-repository",
+            "~/dotfiles",
+            Some("missing.sh"),
+        );
+
+        assert_eq!(output.status.code(), Some(126));
+
+        std_fs::remove_dir_all(home_directory).expect("temporary home should be removed");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn run_dotfiles_script(
+        home_directory: &Path,
+        repository: &str,
+        target_path: &str,
+        install_command: Option<&str>,
+    ) -> Output {
+        let mut command = super::dotfiles_install_command(&crate::DotfilesSettings {
+            repository: repository.to_string(),
+            install_command: install_command.map(str::to_string),
+            target_path: target_path.to_string(),
+        });
+        command.env("HOME", home_directory);
+        gpui::block_on(command.output()).expect("shell should run the dotfiles script")
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -7828,6 +8073,71 @@ chmod +x ./install.sh
                 command(&["/bin/sh", "-c", "git commit --allow-empty -m first"]),
             ]
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_dotfiles_between_post_create_and_post_start(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-dotfiles-test",
+                "image": "test_image:latest",
+                "remoteUser": "dev",
+                "postCreateCommand": "echo post-create",
+                "postStartCommand": "echo post-start"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.dotfiles = Some(crate::DotfilesSettings {
+            repository: "https://github.com/octocat/dotfiles.git".to_string(),
+            install_command: Some("script/install".to_string()),
+            target_path: "~/dotfiles".to_string(),
+        });
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let executed: Vec<(String, Vec<String>)> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exec| {
+                let arguments = std::iter::once(exec._inner_command.get_program())
+                    .chain(exec._inner_command.get_args())
+                    .map(|argument| argument.to_string_lossy().into_owned())
+                    .collect();
+                (exec._user.clone(), arguments)
+            })
+            .collect();
+        let dotfiles_position = executed
+            .iter()
+            .position(|(user, arguments)| {
+                user == "dev"
+                    && arguments.len() == 7
+                    && arguments[..2] == ["/bin/sh", "-c"]
+                    && arguments[3..]
+                        == [
+                            "sh",
+                            "https://github.com/octocat/dotfiles.git",
+                            "~/dotfiles",
+                            "script/install",
+                        ]
+            })
+            .expect("dotfiles should be installed as the remote user");
+        let position_of = |script: &str| {
+            executed
+                .iter()
+                .position(|(_, arguments)| arguments.iter().any(|argument| argument.contains(script)))
+                .unwrap()
+        };
+        assert!(position_of("echo post-create") < dotfiles_position);
+        assert!(dotfiles_position < position_of("echo post-start"));
     }
 
     #[cfg(not(target_os = "windows"))]
