@@ -143,6 +143,41 @@ pub(crate) async fn download_oci_tarball(
     Ok(())
 }
 
+/// Downloads the tarball of a Feature that is published at a URL rather than
+/// in a registry, and extracts it into `dest_dir`.
+pub(crate) async fn download_feature_tarball(
+    url: &str,
+    dest_dir: &PathBuf,
+    client: &Arc<dyn HttpClient>,
+    fs: &Arc<dyn Fs>,
+) -> Result<(), DevContainerError> {
+    let request = Request::get(url).body(AsyncBody::default()).map_err(|e| {
+        log::error!("Failed to create the request for feature tarball {url}: {e}");
+        DevContainerError::ResourceFetchFailed
+    })?;
+    let mut response = client.send(request).await.map_err(|e| {
+        log::error!("Failed to download feature tarball {url}: {e}");
+        DevContainerError::ResourceFetchFailed
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        log::error!(
+            "Downloading feature tarball {url} returned HTTP {}",
+            status.as_u16()
+        );
+        return Err(DevContainerError::ResourceFetchFailed);
+    }
+
+    let body = BufReader::new(response.body_mut());
+    futures::pin_mut!(body);
+    let body: Pin<&mut (dyn AsyncRead + Send)> = body;
+    let archive = async_tar::Archive::new(body);
+    fs.extract_tar_file(dest_dir, archive).await.map_err(|e| {
+        log::error!("Failed to extract feature tarball {url}: {e}");
+        DevContainerError::FilesystemError
+    })
+}
+
 pub(crate) async fn get_deserialized_response<T>(
     token: &str,
     url: &str,

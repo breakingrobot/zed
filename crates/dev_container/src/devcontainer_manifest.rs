@@ -28,7 +28,7 @@ use crate::{
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
-    oci::{TokenResponse, download_oci_tarball, get_oci_manifest},
+    oci::{TokenResponse, download_feature_tarball, download_oci_tarball, get_oci_manifest},
     safe_id_lower,
 };
 
@@ -494,6 +494,8 @@ impl DevContainerManifest {
 
         if is_local_feature_ref(feature_ref) {
             self.copy_local_feature(feature_ref, &feature_dir).await?;
+        } else if is_tarball_feature_ref(feature_ref) {
+            download_feature_tarball(feature_ref, feature_dir, &self.http_client, &self.fs).await?;
         } else {
             let oci_ref = parse_oci_feature_ref(feature_ref).ok_or_else(|| {
                 log::error!(
@@ -3315,7 +3317,15 @@ fn compose_fragment_declares_name(contents: &str) -> bool {
 /// - `ghcr.io/user/repo/go` → `go`
 /// - `ghcr.io/devcontainers/features/rust@sha256:abc` → `rust`
 /// - `./myFeature` → `myFeature`
+/// - `https://example.com/devcontainer-feature-go.tgz` → `go`
 fn extract_feature_id(feature_ref: &str) -> &str {
+    if is_tarball_feature_ref(feature_ref) {
+        let file_name = feature_ref
+            .rsplit_once('/')
+            .map_or(feature_ref, |(_, file_name)| file_name);
+        let name = file_name.strip_suffix(".tgz").unwrap_or(file_name);
+        return name.strip_prefix("devcontainer-feature-").unwrap_or(name);
+    }
     let without_version = if let Some(at_idx) = feature_ref.rfind('@') {
         &feature_ref[..at_idx]
     } else {
@@ -3334,6 +3344,11 @@ fn extract_feature_id(feature_ref: &str) -> &str {
 
 fn is_local_feature_ref(feature_ref: &str) -> bool {
     feature_ref.starts_with("./") || feature_ref.starts_with("../")
+}
+
+/// Whether a Feature is referenced by the URL of its tarball.
+fn is_tarball_feature_ref(feature_ref: &str) -> bool {
+    feature_ref.starts_with("https://")
 }
 
 /// Generates a shell command that looks up a user's passwd entry.
@@ -7830,6 +7845,55 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_installs_features_published_as_tarballs(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-tarball-test",
+                "image": "test_image:latest",
+                "features": {
+                    "https://example.com/releases/devcontainer-feature-tooling.tgz": {}
+                }
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let installed_features: Vec<String> = test_dependencies
+            .fs
+            .files()
+            .iter()
+            .filter(|path| path.ends_with("devcontainer-features-install.sh"))
+            .filter_map(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(installed_features, ["tooling_0"]);
+
+        let executed: Vec<String> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exec| {
+                Some(
+                    exec._inner_command
+                        .get_args()
+                        .last()?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(executed, ["echo tooling-from-tarball"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_spawns_devcontainer_with_local_feature(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         env_logger::try_init().ok();
@@ -10882,6 +10946,24 @@ RUN echo $RUBY_VERSION2
 
                     echo "Done!"
                         "#),
+                ])
+                .await;
+                return Ok(http::Response::builder()
+                    .status(200)
+                    .body(AsyncBody::from(response))
+                    .unwrap());
+            }
+            if parts.uri.path() == "/releases/devcontainer-feature-tooling.tgz" {
+                let response = build_tarball(vec![
+                    (
+                        "./devcontainer-feature.json",
+                        r#"{
+                            "id": "tooling",
+                            "version": "1.0.0",
+                            "onCreateCommand": "echo tooling-from-tarball"
+                        }"#,
+                    ),
+                    ("./install.sh", "#!/bin/sh\nset -e"),
                 ])
                 .await;
                 return Ok(http::Response::builder()
