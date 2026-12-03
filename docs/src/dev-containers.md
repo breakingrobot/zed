@@ -43,6 +43,14 @@ If you modify `.devcontainer/devcontainer.json`, Zed does not currently rebuild 
 Once connected, Zed operates inside the container environment for tasks, terminals, and language servers.
 Files are linked from your workspace into the container according to the dev container specification.
 
+## Lifecycle commands
+
+Zed runs the lifecycle commands of `devcontainer.json`, and the ones declared by the Features it installs, in the order the specification defines: `initializeCommand` on the host, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand`, `postStartCommand` and `postAttachCommand` in the container.
+A command written as an object runs its named entries in parallel.
+
+Zed connects to the container as soon as the command named by `waitFor` has finished, which is `updateContentCommand` unless you set it.
+The commands after it keep running in the background, so a `postStartCommand` that starts a long-running process does not hold up the editor. Their failures are reported in the Zed log (`zed: open log`).
+
 ## Extensions
 
 You can specify extensions in `.devcontainer/devcontainer.json` under the "customizations" field like so:

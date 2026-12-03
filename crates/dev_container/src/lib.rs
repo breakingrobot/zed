@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::anyhow;
 use fs::Fs;
 use gpui::AppContext;
+use gpui::BackgroundExecutor;
 use gpui::Entity;
 use gpui::Task;
 use gpui::WeakEntity;
@@ -102,6 +103,7 @@ pub struct DevContainerContext {
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
     pub environment: WeakEntity<ProjectEnvironment>,
+    pub background_executor: BackgroundExecutor,
 }
 
 impl DevContainerContext {
@@ -120,6 +122,7 @@ impl DevContainerContext {
             fs,
             http_client,
             environment,
+            background_executor: cx.background_executor().clone(),
         })
     }
 
@@ -1714,6 +1717,7 @@ mod tests {
             fs: FakeFs::new(cx.executor()),
             http_client: FakeHttpClient::with_404_response(),
             environment: WeakEntity::new_invalid(),
+            background_executor: cx.executor(),
         };
 
         let environment = context.environment(cx).await;

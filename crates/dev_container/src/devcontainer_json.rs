@@ -331,6 +331,13 @@ pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, 
 }
 
 impl DevContainer {
+    /// The last lifecycle command to finish before the editor connects.
+    pub(crate) fn wait_for(&self) -> LifecycleCommand {
+        self.wait_for
+            .clone()
+            .unwrap_or(LifecycleCommand::UpdateContentCommand)
+    }
+
     pub(crate) fn build_type(&self) -> DevContainerBuildType {
         if let Some(image) = &self.image {
             DevContainerBuildType::Image(image.clone())
@@ -419,13 +426,28 @@ impl<'de> Deserialize<'de> for ZedCustomizationsWrapper {
 }
 
 /// The points of a container's lifecycle at which commands run inside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LifecycleHook {
     OnCreate,
     UpdateContent,
     PostCreate,
     PostStart,
     PostAttach,
+}
+
+impl LifecycleCommand {
+    /// Whether the commands of `hook` have to finish before the editor
+    /// connects to the container, when this is the `waitFor` command.
+    pub(crate) fn waits_for(&self, hook: LifecycleHook) -> bool {
+        let last_awaited_hook = match self {
+            LifecycleCommand::InitializeCommand => return false,
+            LifecycleCommand::OnCreateCommand => LifecycleHook::OnCreate,
+            LifecycleCommand::UpdateContentCommand => LifecycleHook::UpdateContent,
+            LifecycleCommand::PostCreateCommand => LifecycleHook::PostCreate,
+            LifecycleCommand::PostStartCommand => LifecycleHook::PostStart,
+        };
+        hook <= last_awaited_hook
+    }
 }
 
 impl LifecycleScript {
