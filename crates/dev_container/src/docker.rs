@@ -191,8 +191,34 @@ pub(crate) struct DockerComposeConfig {
     pub(crate) volumes: HashMap<String, DockerComposeVolume>,
 }
 
+/// The container engine behind a CLI. Engines mostly share Docker's command
+/// line, and this identifies where they do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineKind {
+    Docker,
+    Podman,
+}
+
+impl EngineKind {
+    /// Identifies the engine from the output of `<docker_cli> -v`, which
+    /// names the engine even when it is installed under another name, as the
+    /// `podman-docker` package does. Falls back to the name of the binary.
+    pub(crate) fn detect(docker_cli: &str, version_output: &str) -> Self {
+        let binary_name = docker_cli.rsplit(['/', '\\']).next().unwrap_or(docker_cli);
+        [version_output, binary_name]
+            .into_iter()
+            .find_map(|text| {
+                text.to_lowercase()
+                    .contains("podman")
+                    .then_some(Self::Podman)
+            })
+            .unwrap_or(Self::Docker)
+    }
+}
+
 pub(crate) struct Docker {
     docker_cli: String,
+    kind: EngineKind,
     has_buildx: bool,
 }
 
@@ -204,7 +230,15 @@ impl DockerInspect {
 
 impl Docker {
     pub(crate) async fn new(docker_cli: &str, use_buildkit: Option<bool>) -> Self {
-        let has_buildx = if docker_cli == "podman" {
+        let version_output = match Command::new(docker_cli).arg("-v").output().await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(error) => {
+                log::warn!("Failed to run `{docker_cli} -v` to identify the engine: {error}");
+                String::new()
+            }
+        };
+        let kind = EngineKind::detect(docker_cli, &version_output);
+        let has_buildx = if kind == EngineKind::Podman {
             false
         } else if let Some(use_buildkit) = use_buildkit {
             // Honor the explicit `dev_container_use_buildkit` setting. Setting it
@@ -222,19 +256,20 @@ impl Docker {
                 .await;
             output.map(|o| o.status.success()).unwrap_or(false)
         };
-        if !has_buildx && docker_cli != "podman" {
+        if !has_buildx && kind == EngineKind::Docker {
             log::info!(
                 "Using the classic Docker builder for dev container builds (BuildKit unavailable or disabled)"
             );
         }
         Self {
             docker_cli: docker_cli.to_string(),
+            kind,
             has_buildx,
         }
     }
 
     fn is_podman(&self) -> bool {
-        self.docker_cli == "podman"
+        self.kind == EngineKind::Podman
     }
 
     async fn pull_image(&self, image: &String) -> Result<(), DevContainerError> {
@@ -454,6 +489,10 @@ impl DockerClient for Docker {
     fn supports_compose_buildkit(&self) -> bool {
         self.has_buildx
     }
+
+    fn engine_kind(&self) -> EngineKind {
+        self.kind
+    }
 }
 
 /// Parses output of `docker ps -a --format={{ json . }}`. When a single
@@ -510,6 +549,7 @@ pub(crate) trait DockerClient {
         filters: Vec<String>,
     ) -> Result<Option<DockerPs>, DevContainerError>;
     fn supports_compose_buildkit(&self) -> bool;
+    fn engine_kind(&self) -> EngineKind;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
     fn docker_cli(&self) -> String;
@@ -765,12 +805,45 @@ mod test {
         devcontainer_json::MountDefinition,
         docker::{
             Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
+            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
             parse_find_process_output,
         },
     };
     #[cfg(not(target_os = "windows"))]
     use util::command::Command;
+
+    #[test]
+    fn identifies_the_engine_from_its_version_output() {
+        for (cli, version_output, expected) in [
+            (
+                "docker",
+                "Docker version 27.3.1, build ce12230",
+                EngineKind::Docker,
+            ),
+            ("podman", "podman version 5.2.2", EngineKind::Podman),
+            // The `podman-docker` package installs Podman under Docker's name.
+            ("docker", "podman version 4.9.3", EngineKind::Podman),
+            (
+                "/opt/tools/container-engine",
+                "podman.exe version 5.4.0",
+                EngineKind::Podman,
+            ),
+            // Without version output, the name of the binary is all there is to go on.
+            ("/usr/local/bin/podman", "", EngineKind::Podman),
+            (
+                r"C:\Program Files\Podman\podman.exe",
+                "",
+                EngineKind::Podman,
+            ),
+            ("nerdctl", "", EngineKind::Docker),
+        ] {
+            assert_eq!(
+                EngineKind::detect(cli, version_output),
+                expected,
+                "{cli}: {version_output}"
+            );
+        }
+    }
 
     #[test]
     fn use_buildkit_setting_overrides_buildx_detection() {
@@ -874,6 +947,7 @@ mod test {
     #[test]
     fn should_create_docker_inspect_command() {
         let docker = Docker {
+            kind: EngineKind::Docker,
             docker_cli: "docker".to_string(),
             has_buildx: false,
         };
@@ -895,6 +969,7 @@ mod test {
     #[test]
     fn docker_exec_returns_error_on_nonzero_exit() {
         let docker = Docker {
+            kind: EngineKind::Docker,
             docker_cli: "false".to_string(),
             has_buildx: false,
         };
