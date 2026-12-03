@@ -3296,7 +3296,9 @@ fn get_remote_user_from_config(
         return Ok(user.clone());
     }
     if let Some(metadata) = &docker_config.config.labels.metadata {
-        for metadatum in metadata {
+        // Later entries come from layers closer to the final image and
+        // override earlier ones.
+        for metadatum in metadata.iter().rev() {
             if let Some(remote_user) = metadatum.get("remoteUser") {
                 if let Some(remote_user_str) = remote_user.as_str() {
                     return Ok(remote_user_str.to_string());
@@ -3321,7 +3323,7 @@ fn get_container_user_from_config(
         return Ok(user.to_string());
     }
     if let Some(metadata) = &docker_config.config.labels.metadata {
-        for metadatum in metadata {
+        for metadatum in metadata.iter().rev() {
             if let Some(container_user) = metadatum.get("containerUser") {
                 if let Some(container_user_str) = container_user.as_str() {
                     return Ok(container_user_str.to_string());
@@ -3694,6 +3696,78 @@ mod test {
         assert_eq!(
             get_container_user_from_config(&docker_config, &devcontainer_manifest).unwrap(),
             "root"
+        );
+    }
+
+    #[gpui::test]
+    async fn should_get_container_user_from_the_last_metadata_entry(cx: &mut TestAppContext) {
+        let (_, devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, "{}").await.unwrap();
+        let docker_config = DockerInspect {
+            id: "docker_id".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels {
+                    metadata: Some(vec![
+                        HashMap::from([(
+                            "containerUser".to_string(),
+                            Value::String("base".to_string()),
+                        )]),
+                        HashMap::from([(
+                            "containerUser".to_string(),
+                            Value::String("feature".to_string()),
+                        )]),
+                        HashMap::from([(
+                            "remoteUser".to_string(),
+                            Value::String("unrelated".to_string()),
+                        )]),
+                    ]),
+                },
+                image_user: Some("root".to_string()),
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+
+        assert_eq!(
+            get_container_user_from_config(&docker_config, &devcontainer_manifest).unwrap(),
+            "feature"
+        );
+    }
+
+    #[gpui::test]
+    async fn should_get_remote_user_from_the_last_metadata_entry(cx: &mut TestAppContext) {
+        let (_, devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, "{}").await.unwrap();
+        let docker_config = DockerInspect {
+            id: "docker_id".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels {
+                    metadata: Some(vec![
+                        HashMap::from([(
+                            "remoteUser".to_string(),
+                            Value::String("base".to_string()),
+                        )]),
+                        HashMap::from([(
+                            "remoteUser".to_string(),
+                            Value::String("feature".to_string()),
+                        )]),
+                        HashMap::from([(
+                            "containerUser".to_string(),
+                            Value::String("unrelated".to_string()),
+                        )]),
+                    ]),
+                },
+                image_user: Some("root".to_string()),
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+
+        assert_eq!(
+            get_remote_user_from_config(&docker_config, &devcontainer_manifest).unwrap(),
+            "feature"
         );
     }
 
