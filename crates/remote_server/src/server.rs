@@ -97,6 +97,36 @@ pub enum Commands {
     },
     #[cfg(unix)]
     Exec,
+    /// Serves SSH agent requests on a socket, relaying them over stdio to
+    /// the agent of the machine Zed runs on.
+    #[cfg(unix)]
+    SshAgent {
+        socket: std::path::PathBuf,
+    },
+}
+
+#[cfg(unix)]
+fn serve_ssh_agent(socket: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // A previous relay leaves its socket behind: removing it on exit could
+    // remove the socket of the relay that replaces it when Zed reconnects.
+    match std::fs::remove_file(socket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("removing the previous SSH agent socket"),
+    }
+    let listener = smol::net::unix::UnixListener::bind(socket)
+        .with_context(|| format!("listening on {socket:?}"))?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+        .context("restricting the SSH agent socket to its user")?;
+    smol::block_on(remote::ssh_agent::serve(
+        listener,
+        smol::Unblock::new(std::io::stdout()),
+        smol::Unblock::new(std::io::stdin()),
+        tcp::stdin_closed(),
+    ))
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -123,6 +153,8 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
         #[cfg(unix)]
         Commands::Exec => execute_command(),
+        #[cfg(unix)]
+        Commands::SshAgent { socket } => serve_ssh_agent(&socket),
         Commands::Tcp {
             address,
             timeout,
