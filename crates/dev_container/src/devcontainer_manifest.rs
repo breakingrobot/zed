@@ -8,7 +8,7 @@ use std::{
 
 use regex::Regex;
 
-use fs::Fs;
+use fs::{Fs, RenameOptions};
 use gpui::BackgroundExecutor;
 use http_client::HttpClient;
 use util::{ResultExt, command::Command, paths::normalize_path};
@@ -567,21 +567,26 @@ impl DevContainerManifest {
                 DevContainerError::FilesystemError
             })?;
 
-        let ordered_features =
-            resolve_feature_order(features, &dev_container.override_feature_install_order);
+        // The order Features are installed in depends on what they declare,
+        // which is only known once they are fetched.
+        let mut enabled_features: Vec<_> = features
+            .iter()
+            .filter(|(feature_ref, options)| {
+                let disabled = matches!(options, FeatureOptions::Bool(false));
+                if disabled {
+                    log::debug!("Feature '{feature_ref}' is disabled (set to false), skipping");
+                }
+                !disabled
+            })
+            .collect();
+        enabled_features.sort_by_key(|(feature_ref, _)| feature_ref.as_str());
 
-        for (index, (feature_ref, options)) in ordered_features.iter().enumerate() {
-            if matches!(options, FeatureOptions::Bool(false)) {
-                log::debug!(
-                    "Feature '{}' is disabled (set to false), skipping",
-                    feature_ref
-                );
-                continue;
-            }
-
+        let mut fetched_features = Vec::new();
+        for (index, (feature_ref, options)) in enabled_features.into_iter().enumerate() {
             let feature_id = extract_feature_id(feature_ref);
-            let consecutive_id = format!("{}_{}", feature_id, index);
-            let feature_dir = build_info.features_content_dir.join(&consecutive_id);
+            let feature_dir = build_info
+                .features_content_dir
+                .join(format!("{feature_id}_fetched_{index}"));
 
             self.fs.create_dir(&feature_dir).await.map_err(|e| {
                 log::error!(
@@ -673,6 +678,41 @@ impl DevContainerManifest {
                 serde_json_lenient::from_value(contents_parsed).map_err(|e| {
                     log::error!("Failed to parse devcontainer-feature.json: {e}");
                     DevContainerError::ResourceFetchFailed
+                })?;
+
+            fetched_features.push(Some((feature_ref, options, feature_dir, feature_json)));
+        }
+
+        let install_order = feature_install_order(
+            &fetched_features
+                .iter()
+                .flatten()
+                .map(|(feature_ref, _, _, feature_json)| {
+                    (feature_ref.as_str(), feature_json.installs_after.as_slice())
+                })
+                .collect::<Vec<_>>(),
+            dev_container
+                .override_feature_install_order
+                .as_deref()
+                .unwrap_or_default(),
+        );
+
+        for (index, fetched_index) in install_order.into_iter().enumerate() {
+            let Some((feature_ref, options, fetched_dir, feature_json)) = fetched_features
+                .get_mut(fetched_index)
+                .and_then(|fetched| fetched.take())
+            else {
+                continue;
+            };
+            let feature_id = extract_feature_id(feature_ref);
+            let consecutive_id = format!("{}_{}", feature_id, index);
+            let feature_dir = build_info.features_content_dir.join(&consecutive_id);
+            self.fs
+                .rename(&fetched_dir, &feature_dir, RenameOptions::default())
+                .await
+                .map_err(|e| {
+                    log::error!("Failed to move the content of feature {feature_ref}: {e}");
+                    DevContainerError::FilesystemError
                 })?;
 
             let feature_manifest = FeatureManifest::new(
@@ -3196,32 +3236,74 @@ fn get_ent_passwd_shell_command(user: &str) -> String {
     )
 }
 
-/// Determines feature installation order, respecting `overrideFeatureInstallOrder`.
+/// The order to install Features in, as indices into `features`, which pairs
+/// the reference of each Feature with its `installsAfter`.
 ///
-/// Features listed in the override come first (in the specified order), followed
-/// by any remaining features sorted lexicographically by their full reference ID.
-fn resolve_feature_order<'a>(
-    features: &'a HashMap<String, FeatureOptions>,
-    override_order: &Option<Vec<String>>,
-) -> Vec<(&'a String, &'a FeatureOptions)> {
-    if let Some(order) = override_order {
-        let mut ordered: Vec<(&'a String, &'a FeatureOptions)> = Vec::new();
-        for ordered_id in order {
-            if let Some((key, options)) = features.get_key_value(ordered_id) {
-                ordered.push((key, options));
-            }
-        }
-        let mut remaining: Vec<_> = features
+/// Follows the rounds of the specification: each round installs the Features
+/// that no longer wait for another one, keeping only those that
+/// `overrideFeatureInstallOrder` ranks first when it ranks some of them, in
+/// the lexicographic order of their references.
+///
+/// See: https://containers.dev/implementors/features/#installation-order
+fn feature_install_order(features: &[(&str, &[String])], override_order: &[String]) -> Vec<usize> {
+    let priority = |feature_ref: &str| {
+        override_order
             .iter()
-            .filter(|(id, _)| !order.iter().any(|o| o == *id))
+            .position(|overridden| {
+                overridden == feature_ref
+                    || feature_ref_without_version(overridden)
+                        == feature_ref_without_version(feature_ref)
+            })
+            .map_or(0, |position| override_order.len() - position)
+    };
+
+    let mut remaining: Vec<usize> = (0..features.len()).collect();
+    remaining.sort_by_key(|index| features.get(*index).map(|(feature_ref, _)| *feature_ref));
+    let mut install_order = Vec::with_capacity(features.len());
+    while !remaining.is_empty() {
+        let waits = |index: &usize| {
+            features.get(*index).is_some_and(|(_, installs_after)| {
+                installs_after.iter().any(|awaited| {
+                    remaining.iter().any(|other| {
+                        other != index
+                            && features.get(*other).is_some_and(|(other_ref, _)| {
+                                feature_ref_without_version(other_ref)
+                                    == feature_ref_without_version(awaited)
+                            })
+                    })
+                })
+            })
+        };
+        let mut round: Vec<usize> = remaining
+            .iter()
+            .copied()
+            .filter(|index| !waits(index))
             .collect();
-        remaining.sort_by_key(|(id, _)| id.as_str());
-        ordered.extend(remaining);
-        ordered
-    } else {
-        let mut entries: Vec<_> = features.iter().collect();
-        entries.sort_by_key(|(id, _)| id.as_str());
-        entries
+        if round.is_empty() {
+            log::warn!("Features wait for each other to be installed; ignoring `installsAfter`");
+            round = remaining.clone();
+        }
+        let round_priority = |index: &usize| {
+            features
+                .get(*index)
+                .map_or(0, |(feature_ref, _)| priority(feature_ref))
+        };
+        let highest_priority = round.iter().map(round_priority).max().unwrap_or(0);
+        round.retain(|index| round_priority(index) == highest_priority);
+        remaining.retain(|index| !round.contains(index));
+        install_order.extend(round);
+    }
+    install_order
+}
+
+/// The reference of a Feature without the tag or the digest of its version.
+fn feature_ref_without_version(feature_ref: &str) -> &str {
+    let feature_ref = feature_ref
+        .split_once('@')
+        .map_or(feature_ref, |(name, _digest)| name);
+    match feature_ref.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => name,
+        _ => feature_ref,
     }
 }
 
@@ -7374,6 +7456,62 @@ chmod +x ./install.sh
                 vec!["echo", "configured-attach"],
             ]
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_features_after_the_ones_they_name(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-order-test",
+                "image": "test_image:latest",
+                "features": { "./alpha": {}, "./beta": {}, "./gamma": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+        let feature = |id: &str, installs_after: &[&str]| {
+            serde_json::json!({
+                "devcontainer-feature.json": serde_json::json!({
+                    "id": id,
+                    "version": "1.0.0",
+                    "installsAfter": installs_after,
+                    "onCreateCommand": format!("echo {id}"),
+                })
+                .to_string(),
+                "install.sh": "#!/bin/sh\nset -e",
+            })
+        };
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({
+                    "alpha": feature("alpha", &["./gamma", "ghcr.io/devcontainers/features/absent"]),
+                    "beta": feature("beta", &[]),
+                    "gamma": feature("gamma", &[]),
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let installed: Vec<String> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exec| {
+                let script = exec._inner_command.get_args().last()?.to_string_lossy();
+                Some(script.strip_prefix("echo ")?.to_string())
+            })
+            .collect();
+        assert_eq!(installed, ["beta", "gamma", "alpha"]);
     }
 
     #[cfg(not(target_os = "windows"))]
