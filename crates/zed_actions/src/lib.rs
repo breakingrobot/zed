@@ -736,6 +736,14 @@ pub struct OpenDevContainer;
 #[serde(deny_unknown_fields)]
 pub struct ReopenFolderLocally;
 
+/// Opens the dev container configuration of the project: the
+/// `devcontainer.json` its container was created from, in the window of a
+/// dev container.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct OpenDevContainerConfiguration;
+
 /// Replaces the project's dev container with a newly built one and opens it.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

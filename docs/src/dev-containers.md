@@ -75,6 +75,8 @@ Zed asks the tool which engine it is (through `<engine> -v`), so a Podman instal
 
 ## Editing the dev container configuration
 
+Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.
+
 Zed does not rebuild or reload the container automatically when you modify `.devcontainer/devcontainer.json`. After changing the configuration, run one of these commands from the command palette, in the window of the container or of the project itself:
 
 - {#action projects::RebuildDevContainer} removes the project's existing container, builds a new one and opens the project in it.

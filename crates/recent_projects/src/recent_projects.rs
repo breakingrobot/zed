@@ -55,8 +55,8 @@ use workspace::{
     notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
 use zed_actions::{
-    OpenDevContainer, OpenRecent, OpenRemote, RebuildDevContainer, RebuildDevContainerWithoutCache,
-    ReopenFolderLocally,
+    OpenDevContainer, OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
+    RebuildDevContainerWithoutCache, ReopenFolderLocally,
 };
 
 actions!(
@@ -342,6 +342,70 @@ fn rebuild_from_container(
     );
 }
 
+fn open_dev_container_configuration(cx: &mut App) {
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        let project = workspace.project().read(cx);
+        let origin = project
+            .remote_client()
+            .and_then(|client| client.read(cx).remote_connection())
+            .and_then(|connection| connection.dev_container_origin());
+        let config_file = match origin {
+            // The project is mounted in its container, configuration included.
+            Some(origin) => origin
+                .workspace_folder
+                .as_ref()
+                .zip(origin.relative_config_file())
+                .map(|(workspace_folder, config_file)| {
+                    PathBuf::from(format!(
+                        "{}/{config_file}",
+                        workspace_folder.trim_end_matches('/')
+                    ))
+                }),
+            None => project.active_project_directory(cx).and_then(|directory| {
+                let config = find_devcontainer_configs(project, cx).into_iter().next()?;
+                Some(directory.join(config.config_path))
+            }),
+        };
+        let Some(config_file) = config_file else {
+            let answer = window.prompt(
+                gpui::PromptLevel::Info,
+                "This project has no dev container configuration",
+                None,
+                &["Create One", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |_, cx| {
+                if answer.await == Ok(0) {
+                    cx.update(|window, cx| {
+                        let create = cx.build_action("projects::InitializeDevContainer", None)?;
+                        window.dispatch_action(create, cx);
+                        anyhow::Ok(())
+                    })??;
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+            return;
+        };
+        workspace
+            .open_abs_path(
+                config_file,
+                OpenOptions {
+                    visible: Some(OpenVisible::None),
+                    ..OpenOptions::default()
+                },
+                window,
+                cx,
+            )
+            .detach_and_prompt_err(
+                "Failed to open the dev container configuration",
+                window,
+                cx,
+                |error, _, _| Some(format!("{error:#}")),
+            );
+    });
+}
+
 fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
     with_active_or_new_workspace(cx, move |workspace, window, cx| {
         show_dev_container_modal(workspace, build_mode, None, window, cx);
@@ -623,6 +687,7 @@ pub fn init(cx: &mut App) {
 
     cx.observe_new(register_container_actions).detach();
 
+    cx.on_action(|_: &OpenDevContainerConfiguration, cx| open_dev_container_configuration(cx));
     cx.on_action(|_: &OpenDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Reuse, cx)
     });
