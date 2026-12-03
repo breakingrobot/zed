@@ -91,7 +91,7 @@ Files are linked from your workspace into the container according to the dev con
 
 When you close the last Zed window that uses a dev container, Zed stops the container, or all the services of its Docker Compose project.
 Set `"shutdownAction": "none"` in `devcontainer.json` to keep it running.
-Opening the project again from the recent projects starts the container again.
+Opening the project again from the recent projects starts the container and runs its `postStartCommand` again.
 
 Zed leaves containers it did not create as dev containers running.
 

@@ -191,8 +191,14 @@ impl DockerExecConnection {
                 AppCommitSha::try_global(cx),
             )
         });
-        this.start_container().await?;
-        this.shutdown_action = this.discover_shutdown_action().await;
+        let post_start = this.resume_container().await?;
+        cx.background_spawn(async move {
+            post_start
+                .await
+                .context("running the postStartCommand of the dev container")
+                .log_err();
+        })
+        .detach();
         let remote_platform = this.check_remote_platform().await?;
 
         this.path_style = match remote_platform.os {
@@ -705,35 +711,75 @@ impl DockerExecConnection {
         .await
     }
 
-    /// The container of a project opened earlier may have been stopped since,
-    /// for instance by a reboot. Starting a running container does nothing.
-    async fn start_container(&self) -> Result<()> {
-        self.run_docker_command("start", &[&self.connection_options.container_id])
+    /// Brings the container back to the state its project expects. The
+    /// container of a project opened earlier may have been stopped since, by a
+    /// reboot or by closing the project.
+    ///
+    /// Returns the `postStartCommand`s to run when the container had to be
+    /// started. They are not awaited here because they may never return, like
+    /// a development server.
+    async fn resume_container(&mut self) -> Result<impl Future<Output = Result<()>> + use<>> {
+        let container_id = self.connection_options.container_id.clone();
+        let inspect = self
+            .run_docker_command("inspect", &["--format", "{{json .}}", &container_id])
             .await
-            .context("starting the dev container")?;
-        Ok(())
-    }
+            .context("inspecting the dev container")?;
+        let container: ContainerInspect =
+            serde_json::from_str(&inspect).context("reading the state of the dev container")?;
+        let labels = container.config.labels.unwrap_or_default();
+        self.shutdown_action = shutdown_action_from_labels(&labels);
 
-    async fn discover_shutdown_action(&self) -> ShutdownAction {
-        let labels = self
-            .run_docker_command(
-                "inspect",
-                &[
-                    "--format",
-                    "{{json .Config.Labels}}",
-                    &self.connection_options.container_id,
-                ],
-            )
-            .await;
-        match labels {
-            Ok(labels) => shutdown_action_from_labels(&labels),
-            Err(error) => {
-                // Without its labels there is no telling whether the container
-                // is meant to be stopped, so it is left alone.
-                log::warn!("Failed to read the labels of the dev container: {error:#}");
-                ShutdownAction::None
+        let mut post_start_scripts = Vec::new();
+        if !container.state.running {
+            self.run_docker_command("start", &[&container_id])
+                .await
+                .context("starting the dev container")?;
+
+            let workspace_folder = labels.get("devcontainer.local_folder").and_then(|folder| {
+                let mounts = container.mounts.as_deref().unwrap_or_default();
+                let mount = mounts.iter().find(|mount| &mount.source == folder)?;
+                Some(mount.destination.as_str())
+            });
+            for script in metadata_post_start_scripts(&labels) {
+                let mut commands = Vec::new();
+                for arguments in script {
+                    let Some((program, arguments)) = arguments.split_first() else {
+                        continue;
+                    };
+                    let mut exec_arguments = vec!["exec".to_string()];
+                    exec_arguments.extend(self.docker_exec_arguments(
+                        program,
+                        workspace_folder,
+                        &HashMap::default(),
+                        arguments,
+                    ));
+                    commands.push(new_docker_command(
+                        self.docker_cli(),
+                        self.host.as_ref(),
+                        exec_arguments,
+                    )?);
+                }
+                post_start_scripts.push(commands);
             }
         }
+
+        Ok(async move {
+            for commands in post_start_scripts {
+                // The named commands of one script are independent of each
+                // other and run in parallel; scripts run one after the other.
+                let commands = commands.into_iter().map(|mut command| async move {
+                    let output = command.output().await?;
+                    anyhow::ensure!(
+                        output.status.success(),
+                        "postStartCommand failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    Ok(())
+                });
+                futures::future::try_join_all(commands).await?;
+            }
+            Ok(())
+        })
     }
 
     async fn run_docker_command(
@@ -1188,10 +1234,77 @@ impl RemoteConnection for DockerExecConnection {
 
 const EXIT_AFTER_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Reads the `shutdownAction` of a dev container from the JSON object of its
-/// labels. The last entry of its metadata that sets one wins.
-fn shutdown_action_from_labels(labels: &str) -> ShutdownAction {
-    let labels: HashMap<String, String> = serde_json::from_str(labels).unwrap_or_default();
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerInspect {
+    state: ContainerState,
+    config: ContainerConfig,
+    mounts: Option<Vec<ContainerMount>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerState {
+    running: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerConfig {
+    labels: Option<HashMap<String, String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerMount {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    destination: String,
+}
+
+/// The entries of the dev container metadata a container was created with.
+fn metadata_entries(labels: &HashMap<String, String>) -> Vec<serde_json::Value> {
+    let metadata = labels
+        .get("devcontainer.metadata")
+        .and_then(|metadata| serde_json::from_str::<serde_json::Value>(metadata).ok());
+    match metadata {
+        Some(serde_json::Value::Array(entries)) => entries,
+        Some(entry) => vec![entry],
+        None => Vec::new(),
+    }
+}
+
+/// The `postStartCommand` of each metadata entry, as the argument lists of
+/// the commands it stands for.
+fn metadata_post_start_scripts(labels: &HashMap<String, String>) -> Vec<Vec<Vec<String>>> {
+    fn command(value: &serde_json::Value) -> Option<Vec<String>> {
+        match value {
+            serde_json::Value::String(script) => {
+                Some(vec!["sh".to_string(), "-c".to_string(), script.clone()])
+            }
+            serde_json::Value::Array(arguments) => arguments
+                .iter()
+                .map(|argument| argument.as_str().map(String::from))
+                .collect(),
+            _ => None,
+        }
+    }
+
+    metadata_entries(labels)
+        .iter()
+        .filter_map(|entry| match entry.get("postStartCommand")? {
+            serde_json::Value::Object(commands) => {
+                Some(commands.values().filter_map(command).collect())
+            }
+            value => Some(vec![command(value)?]),
+        })
+        .collect()
+}
+
+/// The `shutdownAction` of a dev container. The last entry of its metadata
+/// that sets one wins.
+fn shutdown_action_from_labels(labels: &HashMap<String, String>) -> ShutdownAction {
     // A container Zed merely attached to is not Zed's to stop.
     if !labels.contains_key("devcontainer.metadata")
         && !labels.contains_key("devcontainer.local_folder")
@@ -1199,14 +1312,7 @@ fn shutdown_action_from_labels(labels: &str) -> ShutdownAction {
         return ShutdownAction::None;
     }
     let compose_project = labels.get("com.docker.compose.project").cloned();
-    let metadata = labels
-        .get("devcontainer.metadata")
-        .and_then(|metadata| serde_json::from_str::<serde_json::Value>(metadata).ok());
-    let entries = match metadata {
-        Some(serde_json::Value::Array(entries)) => entries,
-        Some(entry) => vec![entry],
-        None => Vec::new(),
-    };
+    let entries = metadata_entries(labels);
     let configured = entries
         .iter()
         .rev()
@@ -1940,20 +2046,125 @@ mod tests {
         Ok(())
     }
 
+    /// Runs the fake engine for a container whose `inspect` output is
+    /// `inspect`, and returns the other calls it received, sorted.
     #[cfg(unix)]
-    #[test]
-    fn starts_the_container_before_using_it() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let docker_cli = fake_docker_cli(directory.path(), "")?;
+    fn engine_calls(
+        directory: &Path,
+        inspect: &str,
+        use_connection: impl AsyncFnOnce(&mut DockerExecConnection) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        let docker_cli = fake_docker_cli(
+            directory,
+            &format!("[ \"$1\" = inspect ] && cat <<'INSPECT'\n{inspect}\nINSPECT\nexit 0"),
+        )?;
         let mut connection = connection(&[]);
         connection.connection_options.engine = Some(docker_cli.clone());
 
-        smol::block_on(connection.start_container())?;
+        smol::block_on(use_connection(&mut connection))?;
 
-        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
-            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?))
+        let mut calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
             .collect::<Result<Vec<_>>>()?;
-        assert_eq!(calls, ["start\ncontainer_id\n"]);
+        calls.retain(|call| !call.starts_with("inspect "));
+        calls.sort();
+        Ok(calls)
+    }
+
+    #[cfg(unix)]
+    fn calls_when_resuming(directory: &Path, inspect: &str) -> Result<Vec<String>> {
+        engine_calls(directory, inspect, async |connection| {
+            connection.resume_container().await?.await
+        })
+    }
+
+    #[cfg(unix)]
+    fn calls_when_closing(directory: &Path, labels: &str) -> Result<Vec<String>> {
+        let inspect = format!(r#"{{"State":{{"Running":true}},"Config":{{"Labels":{labels}}}}}"#);
+        engine_calls(directory, &inspect, async |connection| {
+            connection.resume_container().await?.await?;
+            connection.close().await
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn starts_a_stopped_container_before_using_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            calls_when_resuming(
+                directory.path(),
+                r#"{"State":{"Running":false},"Config":{"Labels":null}}"#
+            )?,
+            ["start container_id "]
+        );
+        assert_eq!(
+            calls_when_resuming(
+                &directory.path().join("running"),
+                r#"{"State":{"Running":true},"Config":{"Labels":null}}"#
+            )?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_the_post_start_commands_of_a_container_it_started() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let inspect = r#"{
+            "State": { "Running": false },
+            "Config": { "Labels": {
+                "devcontainer.local_folder": "/projects/shop",
+                "devcontainer.metadata": "[{\"postStartCommand\":\"service postgresql start\"},{\"postStartCommand\":{\"cache\":[\"redis-server\",\"--daemonize\",\"yes\"]}}]"
+            } },
+            "Mounts": [
+                { "Source": "/var/cache", "Destination": "/cache" },
+                { "Source": "/projects/shop", "Destination": "/workspaces/shop" }
+            ]
+        }"#;
+        assert_eq!(
+            calls_when_resuming(directory.path(), inspect)?,
+            [
+                "exec -w /workspaces/shop -u user container_id redis-server --daemonize yes ",
+                "exec -w /workspaces/shop -u user container_id sh -c service postgresql start ",
+                "start container_id ",
+            ]
+        );
+
+        let running = inspect.replace(r#""Running": false"#, r#""Running": true"#);
+        assert_eq!(
+            calls_when_resuming(&directory.path().join("running"), &running)?,
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_wait_for_the_post_start_commands() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            r#"[ "$1" = exec ] && sleep 20
+[ "$1" = inspect ] && echo '{"State":{"Running":false},"Config":{"Labels":{"devcontainer.metadata":"{\"postStartCommand\":\"serve\"}"}}}'
+exit 0"#,
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+
+        let resumed = smol::block_on(smol::future::or(
+            async { Some(connection.resume_container().await.map(|_| ())) },
+            async {
+                smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                None
+            },
+        ));
+        assert!(
+            resumed
+                .context("a long-running postStartCommand held up the connection")?
+                .is_ok()
+        );
         Ok(())
     }
 
@@ -1968,34 +2179,14 @@ mod tests {
         let mut connection = connection(&[]);
         connection.connection_options.engine = Some(docker_cli);
 
-        let error = smol::block_on(connection.start_container())
-            .expect_err("the engine refused to start the container");
+        let error = smol::block_on(connection.resume_container())
+            .map(|_| ())
+            .expect_err("the engine does not know the container");
         assert!(
             format!("{error:#}").contains("No such container"),
             "{error:#}"
         );
         Ok(())
-    }
-
-    #[cfg(unix)]
-    fn calls_when_closing(directory: &Path, labels: &str) -> Result<Vec<String>> {
-        let docker_cli = fake_docker_cli(
-            directory,
-            &format!("[ \"$1\" = inspect ] && cat <<'LABELS'\n{labels}\nLABELS\nexit 0"),
-        )?;
-        let mut connection = connection(&[]);
-        connection.connection_options.engine = Some(docker_cli.clone());
-
-        smol::block_on(async {
-            connection.shutdown_action = connection.discover_shutdown_action().await;
-            connection.close().await
-        })?;
-
-        let mut calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
-            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
-            .collect::<Result<Vec<_>>>()?;
-        calls.retain(|call| !call.starts_with("inspect "));
-        Ok(calls)
     }
 
     #[cfg(unix)]
