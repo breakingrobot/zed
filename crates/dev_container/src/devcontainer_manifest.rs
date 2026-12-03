@@ -23,7 +23,7 @@ use crate::{
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs,
+        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     get_oci_token,
@@ -708,7 +708,7 @@ impl DevContainerManifest {
         let update_remote_user_uid = self.dev_container().update_remote_user_uid.unwrap_or(true);
         #[cfg(target_os = "windows")]
         let update_remote_user_uid = false;
-        let use_podman = self.docker_client.docker_cli() == "podman";
+        let use_podman = self.docker_client.engine_kind() == EngineKind::Podman;
         let feature_layers: String = self
             .features
             .iter()
@@ -1745,7 +1745,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         // `FROM $BASE_IMAGE` references the locally-built features image, which
         // only resolves from the daemon's image store under the classic builder.
         if !self.docker_client.supports_compose_buildkit()
-            && self.docker_client.docker_cli() != "podman"
+            && self.docker_client.engine_kind() != EngineKind::Podman
         {
             command.env("DOCKER_BUILDKIT", "0");
         }
@@ -1855,7 +1855,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         // This path runs only when BuildKit is unavailable, so force the classic
         // builder: the feature content image is consumed by a later multi-stage
         // `FROM`, which requires it to live in the daemon's image store.
-        if self.docker_client.docker_cli() != "podman" {
+        if self.docker_client.engine_kind() != EngineKind::Podman {
             command.env("DOCKER_BUILDKIT", "0");
         }
         command.args([
@@ -2188,7 +2188,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         };
 
-        if &docker_cli == "podman" {
+        if self.docker_client.engine_kind() == EngineKind::Podman {
             run_if_missing(
                 "--security-opt",
                 "--security-opt=label=disable",
@@ -3488,7 +3488,7 @@ mod test {
         docker::{
             DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
             DockerComposeVolume, DockerConfigLabels, DockerInspectConfig, DockerInspectMount,
-            DockerPs,
+            DockerPs, EngineKind,
         },
         oci::TokenResponse,
     };
@@ -4988,6 +4988,54 @@ chmod +x ./install.sh
                     ),
                 ])
         }))
+    }
+
+    /// Starts a dev container with the given engine and returns the arguments
+    /// of the `run` command that the engine received.
+    async fn engine_run_arguments(
+        cx: &mut TestAppContext,
+        engine_cli: &str,
+        engine_kind: EngineKind,
+        devcontainer_contents: &str,
+    ) -> Vec<String> {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine(engine_cli, engine_kind);
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            devcontainer_contents,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        test_dependencies
+            .command_runner
+            .commands_by_program(engine_cli)
+            .into_iter()
+            .find(|command| command.args.first().is_some_and(|arg| arg == "run"))
+            .expect("the engine should have been asked to run a container")
+            .args
+    }
+
+    #[gpui::test]
+    async fn test_podman_run_arguments_do_not_depend_on_the_engine_path(cx: &mut TestAppContext) {
+        let arguments = engine_run_arguments(
+            cx,
+            "/opt/podman/bin/podman",
+            EngineKind::Podman,
+            r#"{ "name": "cli-engine-test", "image": "test_image:latest", "remoteUser": "vscode" }"#,
+        )
+        .await;
+
+        assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
+        assert!(arguments.contains(&"--userns=keep-id".to_string()));
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -7481,7 +7529,8 @@ RUN echo $RUBY_VERSION2
 
     pub(crate) struct FakeDocker {
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
-        podman: bool,
+        engine_cli: String,
+        engine_kind: EngineKind,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
@@ -7495,7 +7544,8 @@ RUN echo $RUBY_VERSION2
     impl FakeDocker {
         pub(crate) fn new() -> Self {
             Self {
-                podman: false,
+                engine_cli: "docker".to_string(),
+                engine_kind: EngineKind::Docker,
                 has_buildx: true,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
@@ -7511,7 +7561,15 @@ RUN echo $RUBY_VERSION2
         }
         #[cfg(not(target_os = "windows"))]
         fn set_podman(&mut self, podman: bool) {
-            self.podman = podman;
+            if podman {
+                self.set_engine("podman", EngineKind::Podman);
+            } else {
+                self.set_engine("docker", EngineKind::Docker);
+            }
+        }
+        fn set_engine(&mut self, cli: &str, kind: EngineKind) {
+            self.engine_cli = cli.to_string();
+            self.engine_kind = kind;
         }
         #[cfg(not(target_os = "windows"))]
         fn set_duplicate_container_ids(&self, ids: Vec<String>) {
@@ -7874,14 +7932,13 @@ RUN echo $RUBY_VERSION2
             }))
         }
         fn supports_compose_buildkit(&self) -> bool {
-            !self.podman && self.has_buildx
+            self.engine_kind == EngineKind::Docker && self.has_buildx
         }
         fn docker_cli(&self) -> String {
-            if self.podman {
-                "podman".to_string()
-            } else {
-                "docker".to_string()
-            }
+            self.engine_cli.clone()
+        }
+        fn engine_kind(&self) -> EngineKind {
+            self.engine_kind
         }
     }
 
