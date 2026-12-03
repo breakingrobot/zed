@@ -1,3 +1,5 @@
+mod forwarded_ports;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
@@ -31,6 +33,7 @@ use workspace::{ModalView, Workspace, with_active_or_new_workspace};
 struct InitializeDevContainer;
 
 pub fn init(cx: &mut App) {
+    forwarded_ports::init(cx);
     cx.on_action(|_: &InitializeDevContainer, cx| {
         with_active_or_new_workspace(cx, move |workspace, window, cx| {
             let weak_entity = cx.weak_entity();
