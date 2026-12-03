@@ -2538,12 +2538,50 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         Ok(scripts)
     }
 
+    /// Gives git in the container the identity of the user, unless the
+    /// container has a git configuration of its own.
+    async fn copy_git_config(&self, devcontainer_up: &DevContainerUp) {
+        let git_config_path = util::paths::home_dir().join(".gitconfig");
+        if !self.fs.is_file(&git_config_path).await {
+            return;
+        }
+        let git_config = match self.fs.load(&git_config_path).await {
+            Ok(git_config) => git_config,
+            Err(error) => {
+                log::warn!("Failed to read {git_config_path:?}: {error}");
+                return;
+            }
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"[ -e "$HOME/.gitconfig" ] || printf %s "$1" > "$HOME/.gitconfig""#,
+            "sh",
+            &git_config,
+        ]);
+        let copied = self
+            .docker_client
+            .run_docker_exec(
+                &devcontainer_up.container_id,
+                &devcontainer_up.remote_workspace_folder,
+                &devcontainer_up.remote_user,
+                &HashMap::default(),
+                command,
+            )
+            .await;
+        if let Err(error) = copied {
+            log::warn!("Failed to copy the git configuration into the dev container: {error}");
+        }
+    }
+
     async fn run_remote_scripts(
         &self,
         devcontainer_up: &DevContainerUp,
         existing_container: Option<&DockerInspect>,
         container_started: bool,
     ) -> Result<(), DevContainerError> {
+        self.copy_git_config(devcontainer_up).await;
+
         let mut hooks = Vec::new();
         if existing_container.is_none() {
             hooks.extend([
@@ -7636,6 +7674,74 @@ chmod +x ./install.sh
                 ("base_0".to_string(), "FLAVOR=configured\n".to_string()),
                 ("runtime_2".to_string(), "FLAVOR=required\n".to_string()),
                 ("toolchain_1".to_string(), "FLAVOR=plain\n".to_string()),
+            ]
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_copies_the_git_configuration_of_the_user_into_the_container(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let git_config = "[user]\n\tname = It's Me\n\temail = me@example.com\n";
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-git-config-test",
+                "image": "test_image:latest",
+                "remoteUser": "dev",
+                "onCreateCommand": "git commit --allow-empty -m first"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .insert_tree(
+                util::paths::home_dir(),
+                serde_json::json!({ ".gitconfig": git_config }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let executed: Vec<(String, Vec<String>)> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exec| {
+                let arguments = std::iter::once(exec._inner_command.get_program())
+                    .chain(exec._inner_command.get_args())
+                    .map(|argument| argument.to_string_lossy().into_owned())
+                    .collect();
+                (exec._user.clone(), arguments)
+            })
+            .collect();
+        let command = |arguments: &[&str]| {
+            (
+                "dev".to_string(),
+                arguments
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            executed,
+            [
+                command(&[
+                    "/bin/sh",
+                    "-c",
+                    r#"[ -e "$HOME/.gitconfig" ] || printf %s "$1" > "$HOME/.gitconfig""#,
+                    "sh",
+                    git_config,
+                ]),
+                command(&["/bin/sh", "-c", "git commit --allow-empty -m first"]),
             ]
         );
     }
