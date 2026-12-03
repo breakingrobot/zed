@@ -1,0 +1,113 @@
+# Builds the dev container preview of Zed for Windows together with the Linux
+# remote server it uploads to WSL distributions, SSH hosts and dev containers.
+#
+# Runs on GitHub-hosted runners and needs no secrets. The binaries are unsigned.
+name: dev_container_preview_build
+on:
+  push:
+    branches:
+    - develop
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Publish the build as a prerelease with this tag. Leave empty to only upload artifacts.
+        required: false
+        type: string
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+jobs:
+  remote_server_linux:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+    - name: checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: install_linux_dependencies
+      run: |
+        ./script/linux
+        sudo apt-get install -y musl-tools
+    - name: build_remote_server
+      run: |
+        rustup target add x86_64-unknown-linux-musl
+        cargo build --release --target x86_64-unknown-linux-musl --package remote_server
+      env:
+        CC_x86_64_unknown_linux_musl: musl-gcc
+    - name: package_remote_server
+      run: |
+        strip target/x86_64-unknown-linux-musl/release/remote-server
+        gzip --best --stdout target/x86_64-unknown-linux-musl/release/remote-server > zed-remote-server-linux-x86_64.gz
+    - name: upload_remote_server
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: zed-remote-server-linux-x86_64
+        path: zed-remote-server-linux-x86_64.gz
+        if-no-files-found: error
+    timeout-minutes: 120
+  zed_windows:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+    - name: checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    # The `build-remote-server-binary` feature lets this build upload the remote
+    # server named by ZED_COPY_REMOTE_SERVER instead of downloading a released one.
+    - name: build_zed
+      run: cargo build --release --package zed --package remote --features remote/build-remote-server-binary
+      shell: pwsh
+    - name: upload_zed
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: zed-windows-x86_64
+        path: target/release/zed.exe
+        if-no-files-found: error
+    timeout-minutes: 240
+  package:
+    needs:
+    - remote_server_linux
+    - zed_windows
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+    - name: checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: download_artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: artifacts
+    - name: assemble_package
+      run: |
+        mkdir zed-dev-container-preview
+        cp artifacts/zed-windows-x86_64/zed.exe zed-dev-container-preview/
+        cp artifacts/zed-remote-server-linux-x86_64/zed-remote-server-linux-x86_64.gz zed-dev-container-preview/
+        cp script/dev-container-preview/start-zed.cmd script/dev-container-preview/README.md zed-dev-container-preview/
+        cp docs/src/dev-containers.md zed-dev-container-preview/dev-containers.md
+        zip -r zed-dev-container-preview-windows-x86_64.zip zed-dev-container-preview
+    - name: upload_package
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: zed-dev-container-preview-windows-x86_64
+        path: zed-dev-container-preview-windows-x86_64.zip
+        if-no-files-found: error
+    - name: publish_prerelease
+      if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+      run: |
+        gh release create "$RELEASE_TAG" \
+          --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
+          --prerelease \
+          --title "Dev container preview $RELEASE_TAG" \
+          --notes-file script/dev-container-preview/README.md \
+          zed-dev-container-preview-windows-x86_64.zip \
+          artifacts/zed-remote-server-linux-x86_64/zed-remote-server-linux-x86_64.gz
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+    timeout-minutes: 15
