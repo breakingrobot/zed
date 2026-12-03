@@ -2538,21 +2538,23 @@ exit 0"#,
         connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
         let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
         connection.executor = BackgroundExecutor::new(dispatcher.clone());
-        let free_port = |taken: &[u16]| -> Result<u16> {
+        // Another test can take a free port between finding it and forwarding
+        // it, hence the attempts.
+        let forward_free_port = |connection: &DockerExecConnection| -> Result<u16> {
+            let mut attempts = 0;
             loop {
                 let port = std::net::TcpListener::bind("127.0.0.1:0")?
                     .local_addr()?
                     .port();
-                if !taken.contains(&port) {
-                    return Ok(port);
+                match smol::block_on(connection.forward_port(port)) {
+                    Ok(()) => return Ok(port),
+                    Err(error) if attempts == 20 => return Err(error),
+                    Err(_) => attempts += 1,
                 }
             }
         };
-        let first_port = free_port(&[])?;
-        let second_port = free_port(&[first_port])?;
-
-        smol::block_on(connection.forward_port(second_port))?;
-        smol::block_on(connection.forward_port(first_port))?;
+        let second_port = forward_free_port(&connection)?;
+        let first_port = forward_free_port(&connection)?;
         let mut expected_ports = vec![first_port, second_port];
         expected_ports.sort();
         let relayed_ports = |connection: &DockerExecConnection| -> Vec<u16> {
@@ -2573,13 +2575,18 @@ exit 0"#,
         );
 
         connection.stop_forwarding_port(second_port);
-        // Lets the cancelled task release its listener.
         dispatcher.run_until_parked();
         assert_eq!(relayed_ports(&connection), [first_port]);
-        assert!(
-            std::net::TcpListener::bind(("127.0.0.1", second_port)).is_ok(),
-            "the local port is free again"
-        );
+        // The listener is closed shortly after its task is cancelled, not
+        // synchronously.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Err(error) = std::net::TcpListener::bind(("127.0.0.1", second_port)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the local port is free again: {error}"
+            );
+            std::thread::yield_now();
+        }
         Ok(())
     }
 
