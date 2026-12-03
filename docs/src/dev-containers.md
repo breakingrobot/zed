@@ -62,6 +62,12 @@ Zed fetches the Features of a private registry with the credentials that `docker
 
 When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own.
 
+## Host requirements
+
+When `hostRequirements` asks for a GPU (`"gpu": true`, `"gpu": "optional"`, or the cores and memory it needs), Zed gives the container all the GPUs of the machine, provided that the container engine can: Docker needs the NVIDIA Container Toolkit for that. Without it the container is created without a GPU, and Zed says so in its log when the GPU is not optional.
+
+The `cpus`, `memory` and `storage` requirements are not checked.
+
 ## Dotfiles
 
 Zed can install your dotfiles into every dev container you open. Name their repository in your settings.json:

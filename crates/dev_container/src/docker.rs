@@ -150,6 +150,8 @@ pub(crate) struct DockerComposeService {
     pub(crate) privileged: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) init: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) deploy: Option<serde_json_lenient::Value>,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -481,6 +483,20 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
     fn supports_compose_buildkit(&self) -> bool {
         self.has_buildx
     }
+
+    async fn supports_gpu(&self) -> bool {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["info", "--format", "{{.Runtimes.nvidia}}"]);
+        match command.output().await {
+            Ok(output) => {
+                String::from_utf8_lossy(&output.stdout).contains("nvidia-container-runtime")
+            }
+            Err(error) => {
+                log::warn!("Failed to ask the container engine about GPUs: {error}");
+                false
+            }
+        }
+    }
 }
 
 /// Parses output of `docker ps -a --format={{ json . }}`. When a single
@@ -545,6 +561,8 @@ pub(crate) trait DockerClient: Send + Sync {
         filters: Vec<String>,
     ) -> Result<Option<DockerPs>, DevContainerError>;
     fn supports_compose_buildkit(&self) -> bool;
+    /// Whether containers can be given the GPUs of the machine.
+    async fn supports_gpu(&self) -> bool;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
     fn docker_cli(&self) -> String;

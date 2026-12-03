@@ -1209,7 +1209,30 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             cap_add,
             security_opt,
             entrypoint_script,
+            gpu: false,
         })
+    }
+
+    /// Whether to give the container the GPUs of the machine: the
+    /// configuration asks for them and the engine can provide them.
+    async fn gpu_for_container(&self) -> bool {
+        let requirement = self
+            .dev_container()
+            .host_requirements
+            .as_ref()
+            .and_then(|host_requirements| host_requirements.gpu.as_ref());
+        match requirement {
+            None | Some(serde_json_lenient::Value::Bool(false)) => false,
+            Some(requirement) => {
+                let supported = self.docker_client.supports_gpu().await;
+                if !supported && requirement.as_str() != Some("optional") {
+                    log::warn!(
+                        "The dev container requires a GPU, but the container engine has no GPU support. Mark it as \"optional\" if the container works without one"
+                    );
+                }
+                supported
+            }
+        }
     }
 
     async fn build_resources(&self) -> Result<DevContainerBuildResources, DevContainerError> {
@@ -1248,7 +1271,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 } else {
                     &base_image
                 };
-                let resources = self.build_merged_resources(built_docker_image, image_tag)?;
+                let mut resources = self.build_merged_resources(built_docker_image, image_tag)?;
+                resources.gpu = self.gpu_for_container().await;
                 Ok(DevContainerBuildResources::Docker(resources))
             }
             DevContainerBuildType::Dockerfile(_) => {
@@ -1263,8 +1287,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     .update_remote_user_uid(built_docker_image, &features_build_info.image_tag)
                     .await?;
 
-                let resources = self
+                let mut resources = self
                     .build_merged_resources(built_docker_image, &features_build_info.image_tag)?;
+                resources.gpu = self.gpu_for_container().await;
                 Ok(DevContainerBuildResources::Docker(resources))
             }
             DevContainerBuildType::DockerCompose => {
@@ -1601,8 +1626,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             .update_remote_user_uid(built_service_image, built_service_image_tag)
             .await?;
 
-        let resources =
+        let mut resources =
             self.build_merged_resources(built_service_image, built_service_image_tag)?;
+        resources.gpu = self.gpu_for_container().await;
 
         let network_mode = main_service.network_mode.as_ref();
         let network_mode_service = network_mode.and_then(|mode| mode.strip_prefix("service:"));
@@ -1746,8 +1772,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         };
         let privileged = resources.privileged.then_some(true);
         let init = resources.init.then_some(true);
+        let deploy = resources.gpu.then(|| {
+            serde_json_lenient::json!({
+                "resources": { "reservations": { "devices": [{ "capabilities": ["gpu"] }] } }
+            })
+        });
 
         let mut main_service = DockerComposeService {
+            deploy,
             entrypoint,
             cap_add,
             security_opt,
@@ -2455,6 +2487,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
         if build_resources.init {
             command.arg("--init");
+        }
+        if build_resources.gpu {
+            command.args(["--gpus", "all"]);
         }
 
         let run_args = match &self.dev_container().run_args {
@@ -3184,6 +3219,7 @@ struct DockerBuildResources {
     cap_add: Vec<String>,
     security_opt: Vec<String>,
     entrypoint_script: Option<String>,
+    gpu: bool,
 }
 
 #[derive(Debug)]
@@ -4274,6 +4310,7 @@ mod test {
             cap_add: vec!["SYS_PTRACE".to_string()],
             security_opt: vec!["seccomp=unconfined".to_string()],
             entrypoint_script: Some("echo Container started\n    trap \"exit 0\" 15\n    exec \"$@\"\n    while sleep 1 & wait $!; do :; done".to_string()),
+            gpu: false,
         };
         let docker_run_command = devcontainer_manifest.create_docker_run_command(build_resources);
 
@@ -4550,6 +4587,29 @@ mod test {
         assert_eq!(
             runtime_override["services"]["app"]["volumes"],
             Value::Array(volumes)
+        );
+    }
+
+    #[gpui::test]
+    async fn should_reserve_gpus_in_compose_override(cx: &mut TestAppContext) {
+        let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", None, resources)
+            .unwrap();
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        assert_eq!(runtime_override["services"]["app"].get("deploy"), None);
+
+        let (devcontainer_manifest, mut resources) = mount_options_test_resources(cx).await;
+        resources.gpu = true;
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", None, resources)
+            .unwrap();
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        assert_eq!(
+            runtime_override["services"]["app"]["deploy"],
+            serde_json_lenient::json!({
+                "resources": { "reservations": { "devices": [{ "capabilities": ["gpu"] }] } }
+            })
         );
     }
 
@@ -8077,6 +8137,76 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_gives_the_container_the_gpus_the_host_requirements_ask_for(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let gpu_arguments_for = async |gpu: &str, gpu_support: bool, cx: &mut TestAppContext| {
+            let mut fake_docker = FakeDocker::new();
+            fake_docker.gpu_support = gpu_support;
+            let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+                cx,
+                FakeFs::new(cx.executor()),
+                fake_http_client(),
+                Arc::new(fake_docker),
+                Arc::new(TestCommandRunner::new()),
+                HashMap::new(),
+                &format!(
+                    r#"{{
+                        "name": "cli-gpu-test",
+                        "image": "test_image:latest",
+                        "hostRequirements": {{ "cpus": 2, "gpu": {gpu} }}
+                    }}"#
+                ),
+            )
+            .await
+            .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+            cx.run_until_parked();
+
+            let docker_commands = test_dependencies
+                .command_runner
+                .commands_by_program("docker");
+            let run_arguments = &docker_commands
+                .iter()
+                .find(|command| {
+                    command
+                        .args
+                        .first()
+                        .is_some_and(|argument| argument == "run")
+                })
+                .expect("docker run command recorded")
+                .args;
+            run_arguments
+                .iter()
+                .position(|argument| argument == "--gpus")
+                .map(|position| run_arguments[position + 1].clone())
+        };
+
+        assert_eq!(
+            gpu_arguments_for("true", true, cx).await.as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            gpu_arguments_for(r#""optional""#, true, cx)
+                .await
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            gpu_arguments_for(r#"{ "cores": 2, "memory": "8gb" }"#, true, cx)
+                .await
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(gpu_arguments_for("false", true, cx).await, None);
+        assert_eq!(gpu_arguments_for("true", false, cx).await, None);
+        assert_eq!(gpu_arguments_for(r#""optional""#, false, cx).await, None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_installs_dotfiles_between_post_create_and_post_start(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
@@ -9112,6 +9242,7 @@ RUN echo $RUBY_VERSION2
         user_environment_probes: Mutex<Vec<UserEnvProbe>>,
         podman: bool,
         has_buildx: bool,
+        gpu_support: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
         /// duplicate-container error path.
@@ -9126,6 +9257,7 @@ RUN echo $RUBY_VERSION2
             Self {
                 podman: false,
                 has_buildx: true,
+                gpu_support: false,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
@@ -9587,6 +9719,9 @@ RUN echo $RUBY_VERSION2
         }
         fn supports_compose_buildkit(&self) -> bool {
             !self.podman && self.has_buildx
+        }
+        async fn supports_gpu(&self) -> bool {
+            self.gpu_support
         }
         fn docker_cli(&self) -> String {
             if self.podman {
