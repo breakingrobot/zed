@@ -89,7 +89,7 @@ Files are linked from your workspace into the container according to the dev con
 
 ## Lifecycle commands
 
-Zed runs the lifecycle commands of `devcontainer.json`, and the ones declared by the Features it installs, in the order the specification defines: `initializeCommand` on the host, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand`, `postStartCommand` and `postAttachCommand` in the container.
+Zed runs the lifecycle commands of `devcontainer.json`, after the ones declared by the image and by the Features it installs, in the order the specification defines: `initializeCommand` on the host, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand`, `postStartCommand` and `postAttachCommand` in the container.
 A command written as an object runs its named entries in parallel.
 
 Zed connects to the container as soon as the command named by `waitFor` has finished, which is `updateContentCommand` unless you set it.

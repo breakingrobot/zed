@@ -380,9 +380,11 @@ pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, 
 
 impl DevContainer {
     /// The last lifecycle command to finish before the editor connects.
-    pub(crate) fn wait_for(&self) -> LifecycleCommand {
+    /// `inherited` is the one named by the image metadata, if any.
+    pub(crate) fn wait_for(&self, inherited: Option<LifecycleCommand>) -> LifecycleCommand {
         self.wait_for
             .clone()
+            .or(inherited)
             .unwrap_or(LifecycleCommand::UpdateContentCommand)
     }
 
@@ -481,6 +483,19 @@ pub(crate) enum LifecycleHook {
     PostCreate,
     PostStart,
     PostAttach,
+}
+
+impl LifecycleHook {
+    /// The name of the property declaring the commands of this hook.
+    pub(crate) fn property_name(&self) -> &'static str {
+        match self {
+            LifecycleHook::OnCreate => "onCreateCommand",
+            LifecycleHook::UpdateContent => "updateContentCommand",
+            LifecycleHook::PostCreate => "postCreateCommand",
+            LifecycleHook::PostStart => "postStartCommand",
+            LifecycleHook::PostAttach => "postAttachCommand",
+        }
+    }
 }
 
 impl LifecycleCommand {

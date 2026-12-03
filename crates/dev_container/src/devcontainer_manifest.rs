@@ -247,22 +247,50 @@ impl DevContainerManifest {
         Ok(())
     }
 
+    /// The environment of the processes run in the container. `metadata` is
+    /// the image metadata the container was created from: each entry
+    /// overrides the variables of the ones before it, and the configuration
+    /// overrides them all.
     fn runtime_remote_env(
         &self,
         container_env: &HashMap<String, String>,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
     ) -> Result<HashMap<String, String>, DevContainerError> {
         let mut merged_remote_env = container_env.clone();
         // HOME is user-specific, and we will often not run as the image user
         merged_remote_env.remove("HOME");
-        if let Some(mut remote_env) = self.dev_container().remote_env.clone() {
-            remote_env.values_mut().for_each(|value| {
-                *value = Self::replace_environment_variables(value, "containerEnv", &container_env)
-            });
-            for (k, v) in remote_env {
-                merged_remote_env.insert(k, v);
+
+        let mut remote_env = HashMap::new();
+        for entry in metadata {
+            let Some(entry_remote_env) = entry.get("remoteEnv") else {
+                continue;
+            };
+            let mut entry_remote_env = entry_remote_env.clone();
+            self.substitute_nonremote_vars_in_value(&mut entry_remote_env)?;
+            if let serde_json_lenient::Value::Object(entry_remote_env) = entry_remote_env {
+                for (name, value) in entry_remote_env {
+                    if let serde_json_lenient::Value::String(value) = value {
+                        remote_env.insert(name, value);
+                    }
+                }
             }
         }
+        remote_env.extend(self.dev_container().remote_env.clone().unwrap_or_default());
+
+        for (name, value) in remote_env {
+            merged_remote_env.insert(
+                name,
+                Self::replace_environment_variables(&value, "containerEnv", container_env),
+            );
+        }
         Ok(merged_remote_env)
+    }
+
+    fn root_image_metadata(&self) -> &[HashMap<String, serde_json_lenient::Value>] {
+        self.root_image
+            .as_ref()
+            .and_then(|image| image.config.labels.metadata.as_deref())
+            .unwrap_or_default()
     }
 
     fn replace_environment_variables(
@@ -921,7 +949,18 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             push_unique_string(&mut security_opt, &opt);
         }
 
-        let entrypoint_script = if dev_container.override_command() {
+        // The last metadata entry that sets it wins, and the configuration
+        // comes after the image.
+        let override_command = dev_container
+            .override_command
+            .or_else(|| {
+                metadata_entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.get("overrideCommand")?.as_bool())
+            })
+            .unwrap_or_else(|| dev_container.override_command());
+        let entrypoint_script = if override_command {
             let mut entrypoint_script_lines = vec![
                 "echo Container started".to_string(),
                 "trap \"exit 0\" 15".to_string(),
@@ -1060,7 +1099,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         let remote_user = get_remote_user_from_config(&running_container, self)?;
         let remote_workspace_folder = self.remote_workspace_folder()?;
 
-        let remote_env = self.runtime_remote_env(&running_container.config.env_as_map()?)?;
+        let remote_env = self.runtime_remote_env(
+            &running_container.config.env_as_map()?,
+            self.root_image_metadata(),
+        )?;
 
         Ok(DevContainerUp {
             started_at: running_container
@@ -2416,7 +2458,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
         let devcontainer_up = self.run_dev_container(build_resources).await?;
 
-        self.run_remote_scripts(&devcontainer_up, true, true)
+        self.run_remote_scripts(&devcontainer_up, None, true)
             .await?;
 
         Ok(devcontainer_up)
@@ -2424,10 +2466,20 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
     /// The commands to run at the given point of the container's lifecycle:
     /// those of the Features in installation order, then the configured ones.
+    /// The scripts to run for `hook`, in order. An existing container is
+    /// described by its own metadata, which already holds what its image, its
+    /// Features and its configuration declared when it was created.
     fn lifecycle_scripts(
         &self,
         hook: LifecycleHook,
+        existing_container: Option<&DockerInspect>,
     ) -> Result<Vec<LifecycleScript>, DevContainerError> {
+        if let Some(container_metadata) =
+            existing_container.and_then(|container| container.config.labels.metadata.as_deref())
+        {
+            return self.lifecycle_scripts_from_metadata(container_metadata, hook);
+        }
+
         let ConfigStatus::VariableParsed(config) = &self.config else {
             log::error!("Config not yet parsed, cannot proceed with remote scripts");
             return Err(DevContainerError::DevContainerScriptsFailed);
@@ -2440,21 +2492,48 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             LifecycleHook::PostAttach => &config.post_attach_command,
         };
         Ok(self
-            .features
-            .iter()
-            .filter_map(|feature| feature.lifecycle_script(hook))
+            .lifecycle_scripts_from_metadata(self.root_image_metadata(), hook)?
+            .into_iter()
+            .chain(
+                self.features
+                    .iter()
+                    .filter_map(|feature| feature.lifecycle_script(hook)),
+            )
             .chain(configured.clone())
             .collect())
+    }
+
+    fn lifecycle_scripts_from_metadata(
+        &self,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
+        hook: LifecycleHook,
+    ) -> Result<Vec<LifecycleScript>, DevContainerError> {
+        let mut scripts = Vec::new();
+        for entry in metadata {
+            let Some(value) = entry.get(hook.property_name()) else {
+                continue;
+            };
+            let mut value = value.clone();
+            self.substitute_nonremote_vars_in_value(&mut value)?;
+            match serde_json_lenient::from_value(value) {
+                Ok(script) => scripts.push(script),
+                Err(error) => log::warn!(
+                    "Skipping {} of the image metadata: {error}",
+                    hook.property_name()
+                ),
+            }
+        }
+        Ok(scripts)
     }
 
     async fn run_remote_scripts(
         &self,
         devcontainer_up: &DevContainerUp,
-        new_container: bool,
+        existing_container: Option<&DockerInspect>,
         container_started: bool,
     ) -> Result<(), DevContainerError> {
         let mut hooks = Vec::new();
-        if new_container {
+        if existing_container.is_none() {
             hooks.extend([
                 LifecycleHook::OnCreate,
                 LifecycleHook::UpdateContent,
@@ -2468,7 +2547,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
         let mut stages = Vec::new();
         for hook in hooks {
-            let scripts = self.lifecycle_scripts(hook)?;
+            let scripts = self.lifecycle_scripts(hook, existing_container)?;
             let commands: Vec<Vec<Command>> = match &devcontainer_up.started_at {
                 Some(started_at) if hook == LifecycleHook::PostStart => {
                     let commands: Vec<Command> = scripts
@@ -2493,7 +2572,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
-        let wait_for = self.dev_container().wait_for();
+        let metadata = existing_container
+            .and_then(|container| container.config.labels.metadata.as_deref())
+            .unwrap_or_else(|| self.root_image_metadata());
+        let inherited_wait_for = metadata
+            .iter()
+            .rev()
+            .find_map(|entry| serde_json_lenient::from_value(entry.get("waitFor")?.clone()).ok());
+        let wait_for = self.dev_container().wait_for(inherited_wait_for);
         let awaited_count = stages
             .iter()
             .take_while(|(hook, _)| wait_for.waits_for(*hook))
@@ -2567,7 +2653,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
             let remote_folder = self.remote_workspace_folder()?;
 
-            let remote_env = self.runtime_remote_env(&docker_inspect.config.env_as_map()?)?;
+            let remote_env = self.runtime_remote_env(
+                &docker_inspect.config.env_as_map()?,
+                docker_inspect
+                    .config
+                    .labels
+                    .metadata
+                    .as_deref()
+                    .unwrap_or_default(),
+            )?;
 
             let dev_container_up = DevContainerUp {
                 started_at: docker_inspect
@@ -2581,7 +2675,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 remote_env,
             };
 
-            self.run_remote_scripts(&dev_container_up, false, container_started)
+            self.run_remote_scripts(&dev_container_up, Some(&docker_inspect), container_started)
                 .await?;
 
             Ok(Some(dev_container_up))
@@ -4250,8 +4344,19 @@ mod test {
             remote_env: HashMap::new(),
         };
 
+        let container_without_metadata = DockerInspect {
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+
         devcontainer_manifest
-            .run_remote_scripts(&devcontainer_up, false, false)
+            .run_remote_scripts(&devcontainer_up, Some(&container_without_metadata), false)
             .await
             .unwrap();
         cx.run_until_parked();
@@ -7364,6 +7469,241 @@ chmod +x ./install.sh
     }
 
     #[gpui::test]
+    async fn test_lifecycle_commands_of_the_image_run_before_the_configured_ones(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-hooks-test",
+                "image": "test_image:latest",
+                "postCreateCommand": "echo configured-post-create"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[
+                { "onCreateCommand": "echo image-create" },
+                { "postCreateCommand": { "tools": ["echo", "image-post-create"] } }
+            ]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            [
+                "'/bin/sh' '-c' 'echo image-create'",
+                "'echo' 'image-post-create'",
+                "'/bin/sh' '-c' 'echo configured-post-create'",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_existing_container_runs_the_lifecycle_commands_of_its_metadata(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-existing-container-hooks-test",
+                "image": "test_image:latest",
+                "postCreateCommand": "echo configured-post-create",
+                "postAttachCommand": "echo configured-attach"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "found_docker_ps",
+            r#"[
+                { "postAttachCommand": "echo image-attach" },
+                { "id": "./tooling", "postAttachCommand": ["echo", "feature-attach"] },
+                {
+                    "postCreateCommand": "echo configured-post-create",
+                    "postAttachCommand": "echo configured-attach"
+                }
+            ]"#,
+        );
+        test_dependencies.docker.set_running("found_docker_ps");
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest
+            .check_for_existing_devcontainer()
+            .await
+            .unwrap()
+            .expect("the container exists");
+        cx.run_until_parked();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            [
+                "'/bin/sh' '-c' 'echo image-attach'",
+                "'echo' 'feature-attach'",
+                "'/bin/sh' '-c' 'echo configured-attach'",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remote_env_of_the_image_metadata_is_overridden_per_variable(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-remote-env-test",
+                "image": "test_image:latest",
+                "remoteEnv": { "EDITOR": "zed --wait" }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[
+                { "remoteEnv": { "EDITOR": "vi", "CARGO_HOME": "/usr/local/cargo" } },
+                { "remoteEnv": { "CARGO_HOME": "/opt/cargo", "TOOLS": "${containerEnv:PATH}:/tools" } }
+            ]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            devcontainer_up.remote_env.get("EDITOR").map(String::as_str),
+            Some("zed --wait")
+        );
+        assert_eq!(
+            devcontainer_up
+                .remote_env
+                .get("CARGO_HOME")
+                .map(String::as_str),
+            Some("/opt/cargo")
+        );
+        assert_eq!(
+            devcontainer_up.remote_env.get("TOOLS").map(String::as_str),
+            Some("/initial/path:/tools")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_existing_container_uses_the_remote_env_of_its_metadata(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-existing-container-remote-env-test",
+                "image": "test_image:latest",
+                "remoteEnv": { "EDITOR": "zed --wait" }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "found_docker_ps",
+            r#"[{ "remoteEnv": { "EDITOR": "vi", "CARGO_HOME": "/usr/local/cargo" } }]"#,
+        );
+        test_dependencies.docker.set_running("found_docker_ps");
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest
+            .check_for_existing_devcontainer()
+            .await
+            .unwrap()
+            .expect("the container exists");
+
+        assert_eq!(
+            devcontainer_up.remote_env.get("EDITOR").map(String::as_str),
+            Some("zed --wait")
+        );
+        assert_eq!(
+            devcontainer_up
+                .remote_env
+                .get("CARGO_HOME")
+                .map(String::as_str),
+            Some("/usr/local/cargo")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_image_metadata_can_keep_the_command_of_the_image(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-override-command-test",
+                "image": "test_image:latest"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[{ "overrideCommand": true }, { "overrideCommand": false }]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let docker_commands = test_dependencies
+            .command_runner
+            .commands_by_program("docker");
+        let docker_run_command = docker_commands
+            .iter()
+            .find(|command| {
+                command
+                    .args
+                    .first()
+                    .is_some_and(|argument| argument == "run")
+            })
+            .expect("the container is run");
+        assert!(
+            !docker_run_command
+                .args
+                .contains(&"--entrypoint".to_string()),
+            "the image asks to keep its command: {:?}",
+            docker_run_command.args
+        );
+    }
+
+    #[gpui::test]
+    async fn test_image_metadata_can_name_the_command_to_wait_for(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-image-wait-for-test",
+                "image": "test_image:latest",
+                "postCreateCommand": "echo post-created"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[{ "waitFor": "postCreateCommand" }]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            ["'/bin/sh' '-c' 'echo post-created'"],
+            "the command is not left to run in the background"
+        );
+    }
+
+    #[gpui::test]
     async fn test_named_initialize_commands_run_in_parallel(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
@@ -8263,6 +8603,10 @@ RUN echo $RUBY_VERSION2
         engine_kind: EngineKind,
         running_execs: AtomicUsize,
         most_concurrent_execs: AtomicUsize,
+        /// Replaces the `devcontainer.metadata` label of the images and
+        /// containers with these IDs.
+        metadata_overrides: Mutex<HashMap<String, Vec<HashMap<String, Value>>>>,
+        running_container_ids: Mutex<Vec<String>>,
         has_buildx: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
@@ -8284,6 +8628,8 @@ RUN echo $RUBY_VERSION2
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
+                metadata_overrides: Mutex::new(HashMap::new()),
+                running_container_ids: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
                 removed_container_ids: Mutex::new(Vec::new()),
@@ -8318,9 +8664,31 @@ RUN echo $RUBY_VERSION2
         }
     }
 
-    #[async_trait]
-    impl DockerClient for FakeDocker {
-        async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
+    impl FakeDocker {
+        fn set_metadata(&self, id: &str, metadata: &str) {
+            self.metadata_overrides.lock().unwrap().insert(
+                id.to_string(),
+                serde_json_lenient::from_str(metadata).expect("valid metadata"),
+            );
+        }
+
+        fn set_running(&self, container_id: &str) {
+            self.running_container_ids
+                .lock()
+                .unwrap()
+                .push(container_id.to_string());
+        }
+
+        fn recorded_exec_commands(&self) -> Vec<String> {
+            self.exec_commands_recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|exec| super::command_to_shell_string(&exec._inner_command))
+                .collect()
+        }
+
+        fn default_inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {
                 return Ok(DockerInspect {
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc104"
@@ -8462,6 +8830,23 @@ RUN echo $RUBY_VERSION2
             }
 
             Err(DevContainerError::DockerNotAvailable)
+        }
+    }
+
+    #[async_trait]
+    impl DockerClient for FakeDocker {
+        async fn inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
+            let mut inspect = self.default_inspect(id)?;
+            if let Some(metadata) = self.metadata_overrides.lock().unwrap().get(id) {
+                inspect.config.labels.metadata = Some(metadata.clone());
+            }
+            if self.running_container_ids.lock().unwrap().contains(id) {
+                inspect.state = Some(crate::docker::DockerState {
+                    running: true,
+                    started_at: None,
+                });
+            }
+            Ok(inspect)
         }
         async fn get_docker_compose_config(
             &self,
