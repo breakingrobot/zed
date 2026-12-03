@@ -109,6 +109,7 @@ The other properties of `portsAttributes` are ignored.
 The SSH agent of your machine is available in the container, so `git` and `ssh` there can use your keys without the keys being copied into it. Zed sets `SSH_AUTH_SOCK` for the terminals, the tasks and the git operations of the project, and relays what is asked of the agent to the one of the machine Zed runs on: the agent that `SSH_AUTH_SOCK` names, or the OpenSSH Authentication Agent service on Windows.
 
 The agent is not forwarded when the machine has none, or when the dev container sets `SSH_AUTH_SOCK` itself in `remoteEnv`.
+The lifecycle commands of `devcontainer.json`, such as `postCreateCommand`, run without the agent and without the git credentials of your machine: both are only available once Zed is connected to the container.
 
 ### Git credentials
 
