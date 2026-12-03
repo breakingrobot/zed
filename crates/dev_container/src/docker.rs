@@ -369,6 +369,7 @@ impl DockerClient for Docker {
         config_files: &Vec<PathBuf>,
         project_name: &str,
         services: Option<&Vec<String>>,
+        no_cache: bool,
     ) -> Result<(), DevContainerError> {
         let mut command = Command::new(&self.docker_cli);
         if !self.is_podman() {
@@ -387,6 +388,9 @@ impl DockerClient for Docker {
             command.args(&["-f", &docker_compose_file.display().to_string()]);
         }
         command.arg("build");
+        if no_cache {
+            command.arg("--no-cache");
+        }
         if let Some(services) = services {
             command.args(services);
         }
@@ -462,6 +466,27 @@ impl DockerClient for Docker {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             log::error!("Non-success status from docker start: {stderr}");
+            return Err(DevContainerError::CommandFailed(
+                command.get_program().display().to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn remove_container(&self, id: &str) -> Result<(), DevContainerError> {
+        let mut command = Command::new(&self.docker_cli);
+
+        command.args(&["rm", "-f", id]);
+
+        let output = command.output().await.map_err(|e| {
+            log::error!("Error removing container: {e}");
+            DevContainerError::CommandFailed(command.get_program().display().to_string())
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            log::error!("Non-success status from container removal: {stderr}");
             return Err(DevContainerError::CommandFailed(
                 command.get_program().display().to_string(),
             ));
@@ -581,6 +606,7 @@ pub(crate) trait DockerClient {
         config_files: &Vec<PathBuf>,
         project_name: &str,
         services: Option<&Vec<String>>,
+        no_cache: bool,
     ) -> Result<(), DevContainerError>;
     async fn run_docker_exec(
         &self,
@@ -591,6 +617,7 @@ pub(crate) trait DockerClient {
         inner_command: Command,
     ) -> Result<(), DevContainerError>;
     async fn start_container(&self, id: &str) -> Result<(), DevContainerError>;
+    async fn remove_container(&self, id: &str) -> Result<(), DevContainerError>;
     async fn find_process_by_filters(
         &self,
         filters: Vec<String>,

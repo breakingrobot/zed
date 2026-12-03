@@ -81,6 +81,8 @@ message StartDevContainer {
   bool use_podman = 5;
   optional bool use_buildkit = 6;
   optional string engine = 7;
+  bool rebuild = 8;
+  bool rebuild_without_cache = 9;
 }
 
 message StartDevContainerResponse {
