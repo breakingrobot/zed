@@ -67,7 +67,7 @@ Zed asks the tool which engine it is (through `<engine> -v`), so a Podman instal
 
 ### wslc
 
-`wslc` is the container command line tool that ships with recent versions of the Windows Subsystem for Linux. Its command line is not fully compatible with Docker's, so some of the dev container specification is not available with it:
+`wslc` is the container command line tool that ships with recent versions of the Windows Subsystem for Linux. Support for it is experimental. Its command line is not fully compatible with Docker's, so some of the dev container specification is not available with it:
 
 - Docker Compose configurations (`dockerComposeFile`) are not supported.
 - Images are built without BuildKit. Features are installed from a prepared build context instead of an additional build context, and `cacheFrom` is ignored.
