@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use regex::Regex;
 
 use fs::{Fs, RenameOptions};
@@ -513,6 +514,21 @@ impl DevContainerManifest {
         let config: serde_json_lenient::Value = serde_json_lenient::from_str(&contents)
             .map_err(|error| log::warn!("Ignoring {config_path:?}: {error}"))
             .ok()?;
+
+        let credential_helper = config
+            .get("credHelpers")
+            .and_then(|helpers| helpers.get(registry))
+            .or_else(|| config.get("credsStore"))
+            .and_then(|helper| helper.as_str())
+            .filter(|helper| !helper.is_empty());
+        if let Some(credential_helper) = credential_helper
+            && let Some(credentials) = self
+                .credentials_from_helper(credential_helper, registry)
+                .await
+        {
+            return Some(credentials);
+        }
+
         config
             .get("auths")?
             .as_object()?
@@ -527,6 +543,44 @@ impl DevContainerManifest {
                     .then(|| login.get("auth")?.as_str().map(String::from))
                     .flatten()
             })
+    }
+
+    /// Asks a Docker credential helper for the login of a registry.
+    ///
+    /// See: https://github.com/docker/docker-credential-helpers#development
+    async fn credentials_from_helper(
+        &self,
+        credential_helper: &str,
+        registry: &str,
+    ) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct HelperCredentials {
+            username: String,
+            secret: String,
+        }
+
+        let program = format!("docker-credential-{credential_helper}");
+        let mut command = Command::new(&program);
+        command.arg("get");
+        let output = self
+            .command_runner
+            .run_command_with_input(&mut command, registry.as_bytes())
+            .await
+            .map_err(|error| log::warn!("Failed to run {program}: {error}"))
+            .ok()?;
+        if !output.status.success() {
+            // The helper has no login for registries the user never logged in to.
+            return None;
+        }
+        let credentials: HelperCredentials = serde_json_lenient::from_slice(&output.stdout)
+            .map_err(|error| log::warn!("Ignoring the output of {program}: {error}"))
+            .ok()?;
+        // An identity token cannot be used to log in with a password.
+        if credentials.username == "<token>" {
+            return None;
+        }
+        Some(BASE64_STANDARD.encode(format!("{}:{}", credentials.username, credentials.secret)))
     }
 
     /// The digest of the manifest that the lockfile next to the configuration
@@ -846,6 +900,30 @@ impl DevContainerManifest {
             fetched_features.push(Some((feature_ref, options, feature_dir, feature_json)));
         }
 
+        // A Feature that was renamed is still named by its former ids in the
+        // `installsAfter` of other Features and in configurations.
+        let renamed_features: HashMap<String, &str> = fetched_features
+            .iter()
+            .flatten()
+            .flat_map(|(feature_ref, _, _, feature_json)| {
+                let current_ref = feature_ref_without_version(feature_ref);
+                let namespace = current_ref
+                    .rsplit_once('/')
+                    .map_or("", |(namespace, _id)| namespace);
+                feature_json
+                    .legacy_ids
+                    .iter()
+                    .map(move |legacy_id| (format!("{namespace}/{legacy_id}"), current_ref))
+            })
+            .collect();
+        let current_feature_ref = |feature_ref: &String| {
+            renamed_features
+                .get(feature_ref_without_version(feature_ref))
+                .map_or_else(
+                    || feature_ref.clone(),
+                    |current_ref| current_ref.to_string(),
+                )
+        };
         let install_order = feature_install_order(
             &fetched_features
                 .iter()
@@ -855,15 +933,17 @@ impl DevContainerManifest {
                         .depends_on
                         .keys()
                         .chain(&feature_json.installs_after)
-                        .cloned()
+                        .map(current_feature_ref)
                         .collect();
                     (feature_ref.as_str(), installed_first)
                 })
                 .collect::<Vec<_>>(),
-            dev_container
+            &dev_container
                 .override_feature_install_order
-                .as_deref()
-                .unwrap_or_default(),
+                .iter()
+                .flatten()
+                .map(current_feature_ref)
+                .collect::<Vec<_>>(),
         );
 
         for (index, fetched_index) in install_order.into_iter().enumerate() {
@@ -1212,7 +1292,30 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             cap_add,
             security_opt,
             entrypoint_script,
+            gpu: false,
         })
+    }
+
+    /// Whether to give the container the GPUs of the machine: the
+    /// configuration asks for them and the engine can provide them.
+    async fn gpu_for_container(&self) -> bool {
+        let requirement = self
+            .dev_container()
+            .host_requirements
+            .as_ref()
+            .and_then(|host_requirements| host_requirements.gpu.as_ref());
+        match requirement {
+            None | Some(serde_json_lenient::Value::Bool(false)) => false,
+            Some(requirement) => {
+                let supported = self.docker_client.supports_gpu().await;
+                if !supported && requirement.as_str() != Some("optional") {
+                    log::warn!(
+                        "The dev container requires a GPU, but the container engine has no GPU support. Mark it as \"optional\" if the container works without one"
+                    );
+                }
+                supported
+            }
+        }
     }
 
     async fn build_resources(&self) -> Result<DevContainerBuildResources, DevContainerError> {
@@ -1251,7 +1354,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 } else {
                     &base_image
                 };
-                let resources = self.build_merged_resources(built_docker_image, image_tag)?;
+                let mut resources = self.build_merged_resources(built_docker_image, image_tag)?;
+                resources.gpu = self.gpu_for_container().await;
                 Ok(DevContainerBuildResources::Docker(resources))
             }
             DevContainerBuildType::Dockerfile(_) => {
@@ -1266,8 +1370,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     .update_remote_user_uid(built_docker_image, &features_build_info.image_tag)
                     .await?;
 
-                let resources = self
+                let mut resources = self
                     .build_merged_resources(built_docker_image, &features_build_info.image_tag)?;
+                resources.gpu = self.gpu_for_container().await;
                 Ok(DevContainerBuildResources::Docker(resources))
             }
             DevContainerBuildType::DockerCompose => {
@@ -1606,8 +1711,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             .update_remote_user_uid(built_service_image, built_service_image_tag)
             .await?;
 
-        let resources =
+        let mut resources =
             self.build_merged_resources(built_service_image, built_service_image_tag)?;
+        resources.gpu = self.gpu_for_container().await;
 
         let network_mode = main_service.network_mode.as_ref();
         let network_mode_service = network_mode.and_then(|mode| mode.strip_prefix("service:"));
@@ -1751,8 +1857,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         };
         let privileged = resources.privileged.then_some(true);
         let init = resources.init.then_some(true);
+        let deploy = resources.gpu.then(|| {
+            serde_json_lenient::json!({
+                "resources": { "reservations": { "devices": [{ "capabilities": ["gpu"] }] } }
+            })
+        });
 
         let mut main_service = DockerComposeService {
+            deploy,
             entrypoint,
             cap_add,
             security_opt,
@@ -2479,6 +2591,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
         if build_resources.init && supports_docker_run_options {
             command.arg("--init");
+        }
+        if build_resources.gpu {
+            command.args(["--gpus", "all"]);
         }
 
         let run_args = match &self.dev_container().run_args {
@@ -3235,6 +3350,7 @@ struct DockerBuildResources {
     cap_add: Vec<String>,
     security_opt: Vec<String>,
     entrypoint_script: Option<String>,
+    gpu: bool,
 }
 
 #[derive(Debug)]
@@ -4402,6 +4518,7 @@ mod test {
             cap_add: vec!["SYS_PTRACE".to_string()],
             security_opt: vec!["seccomp=unconfined".to_string()],
             entrypoint_script: Some("echo Container started\n    trap \"exit 0\" 15\n    exec \"$@\"\n    while sleep 1 & wait $!; do :; done".to_string()),
+            gpu: false,
         };
         let docker_run_command = devcontainer_manifest.create_docker_run_command(build_resources);
 
@@ -4678,6 +4795,29 @@ mod test {
         assert_eq!(
             runtime_override["services"]["app"]["volumes"],
             Value::Array(volumes)
+        );
+    }
+
+    #[gpui::test]
+    async fn should_reserve_gpus_in_compose_override(cx: &mut TestAppContext) {
+        let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", None, resources)
+            .unwrap();
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        assert_eq!(runtime_override["services"]["app"].get("deploy"), None);
+
+        let (devcontainer_manifest, mut resources) = mount_options_test_resources(cx).await;
+        resources.gpu = true;
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", None, resources)
+            .unwrap();
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        assert_eq!(
+            runtime_override["services"]["app"]["deploy"],
+            serde_json_lenient::json!({
+                "resources": { "reservations": { "devices": [{ "capabilities": ["gpu"] }] } }
+            })
         );
     }
 
@@ -8491,6 +8631,66 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_installs_features_after_the_ones_they_name_by_a_legacy_id(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-legacy-ids-test",
+                "image": "test_image:latest",
+                "features": { "./alpha": {}, "./beta": {}, "./zeta": {} },
+                "overrideFeatureInstallOrder": ["./formerly-beta"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        let feature = |id: &str, legacy_ids: &[&str], installs_after: &[&str]| {
+            serde_json::json!({
+                "devcontainer-feature.json": serde_json::json!({
+                    "id": id,
+                    "version": "1.0.0",
+                    "legacyIds": legacy_ids,
+                    "installsAfter": installs_after,
+                    "onCreateCommand": format!("echo {id}"),
+                })
+                .to_string(),
+                "install.sh": "#!/bin/sh\nset -e",
+            })
+        };
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({
+                    "alpha": feature("alpha", &[], &["./formerly-zeta:1"]),
+                    "beta": feature("beta", &["formerly-beta"], &[]),
+                    "zeta": feature("zeta", &["first-zeta", "formerly-zeta"], &[]),
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let installed: Vec<String> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exec| {
+                let script = exec._inner_command.get_args().last()?.to_string_lossy();
+                Some(script.strip_prefix("echo ")?.to_string())
+            })
+            .collect();
+        assert_eq!(installed, ["beta", "zeta", "alpha"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_installs_the_features_that_features_depend_on(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
@@ -8637,6 +8837,76 @@ chmod +x ./install.sh
                 command(&["/bin/sh", "-c", "git commit --allow-empty -m first"]),
             ]
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_gives_the_container_the_gpus_the_host_requirements_ask_for(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let gpu_arguments_for = async |gpu: &str, gpu_support: bool, cx: &mut TestAppContext| {
+            let mut fake_docker = FakeDocker::new();
+            fake_docker.gpu_support = gpu_support;
+            let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+                cx,
+                FakeFs::new(cx.executor()),
+                fake_http_client(),
+                Arc::new(fake_docker),
+                Arc::new(TestCommandRunner::new()),
+                HashMap::new(),
+                &format!(
+                    r#"{{
+                        "name": "cli-gpu-test",
+                        "image": "test_image:latest",
+                        "hostRequirements": {{ "cpus": 2, "gpu": {gpu} }}
+                    }}"#
+                ),
+            )
+            .await
+            .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+            cx.run_until_parked();
+
+            let docker_commands = test_dependencies
+                .command_runner
+                .commands_by_program("docker");
+            let run_arguments = &docker_commands
+                .iter()
+                .find(|command| {
+                    command
+                        .args
+                        .first()
+                        .is_some_and(|argument| argument == "run")
+                })
+                .expect("docker run command recorded")
+                .args;
+            run_arguments
+                .iter()
+                .position(|argument| argument == "--gpus")
+                .map(|position| run_arguments[position + 1].clone())
+        };
+
+        assert_eq!(
+            gpu_arguments_for("true", true, cx).await.as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            gpu_arguments_for(r#""optional""#, true, cx)
+                .await
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(
+            gpu_arguments_for(r#"{ "cores": 2, "memory": "8gb" }"#, true, cx)
+                .await
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(gpu_arguments_for("false", true, cx).await, None);
+        assert_eq!(gpu_arguments_for("true", false, cx).await, None);
+        assert_eq!(gpu_arguments_for(r#""optional""#, false, cx).await, None);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -8868,6 +9138,96 @@ chmod +x ./install.sh
             .filter_map(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned()))
             .collect();
         assert_eq!(installed_features, ["aws-cli_0"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_logs_in_to_the_registry_of_a_feature_with_a_credential_helper(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        // Stands for a registry that only gives tokens to `user:secret`.
+        let public_registry = fake_http_client();
+        let private_registry = FakeHttpClient::create(move |request| {
+            let public_registry = public_registry.clone();
+            async move {
+                let authorization = request
+                    .headers()
+                    .get("Authorization")
+                    .and_then(|authorization| authorization.to_str().ok());
+                if request.uri().path() == "/token"
+                    && authorization != Some("Basic dXNlcjpzZWNyZXQ=")
+                {
+                    return Ok(http::Response::builder()
+                        .status(401)
+                        .body(AsyncBody::from("unauthorized".to_string()))
+                        .unwrap());
+                }
+                public_registry.send(request).await
+            }
+        });
+
+        for (docker_config, helper) in [
+            (
+                r#"{
+                    "auths": { "ghcr.io": {} },
+                    "credsStore": "desktop",
+                    "credHelpers": { "ghcr.io": "registry-login" }
+                }"#,
+                "docker-credential-registry-login",
+            ),
+            (
+                r#"{
+                    "auths": { "ghcr.io": {} },
+                    "credsStore": "desktop",
+                    "credHelpers": { "example.com": "registry-login" }
+                }"#,
+                "docker-credential-desktop",
+            ),
+        ] {
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(
+                util::paths::home_dir().join(".docker"),
+                serde_json::json!({ "config.json": docker_config }),
+            )
+            .await;
+            let command_runner = Arc::new(TestCommandRunner::new());
+            command_runner.outputs.lock().unwrap().insert(
+                helper.to_string(),
+                r#"{ "ServerURL": "ghcr.io", "Username": "user", "Secret": "secret" }"#.to_string(),
+            );
+            let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+                cx,
+                fs,
+                private_registry.clone(),
+                Arc::new(FakeDocker::new()),
+                command_runner,
+                HashMap::new(),
+                r#"{
+                    "name": "cli-credential-helper-test",
+                    "image": "test_image:latest",
+                    "features": { "ghcr.io/devcontainers/features/aws-cli:1": {} }
+                }"#,
+            )
+            .await
+            .unwrap();
+
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+
+            let installed_features: Vec<String> = test_dependencies
+                .fs
+                .files()
+                .iter()
+                .filter(|path| path.ends_with("devcontainer-features-install.sh"))
+                .filter_map(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned()))
+                .collect();
+            assert_eq!(installed_features, ["aws-cli_0"], "with {helper}");
+            let helper_commands = test_dependencies.command_runner.commands_by_program(helper);
+            assert_eq!(helper_commands.len(), 1);
+            assert_eq!(helper_commands[0].args, ["get"]);
+            assert_eq!(helper_commands[0].input.as_deref(), Some("ghcr.io"));
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -9677,6 +10037,7 @@ RUN echo $RUBY_VERSION2
         user_environment: Mutex<HashMap<String, String>>,
         user_environment_probes: Mutex<Vec<UserEnvProbe>>,
         has_buildx: bool,
+        gpu_support: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
         /// duplicate-container error path.
@@ -9694,6 +10055,7 @@ RUN echo $RUBY_VERSION2
                 engine_cli: "docker".to_string(),
                 engine_kind: EngineKind::Docker,
                 has_buildx: true,
+                gpu_support: false,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
@@ -10178,6 +10540,9 @@ RUN echo $RUBY_VERSION2
         fn supports_compose_buildkit(&self) -> bool {
             self.engine_kind == EngineKind::Docker && self.has_buildx
         }
+        async fn supports_gpu(&self) -> bool {
+            self.gpu_support
+        }
         fn docker_cli(&self) -> String {
             self.engine_cli.clone()
         }
@@ -10190,10 +10555,13 @@ RUN echo $RUBY_VERSION2
     pub(crate) struct TestCommand {
         pub(crate) program: String,
         pub(crate) args: Vec<String>,
+        pub(crate) input: Option<String>,
     }
 
     pub(crate) struct TestCommandRunner {
         commands_recorded: Mutex<Vec<TestCommand>>,
+        /// What the programs with these names print.
+        outputs: Mutex<HashMap<String, String>>,
         running_commands: AtomicUsize,
         most_concurrent_commands: AtomicUsize,
     }
@@ -10202,6 +10570,7 @@ RUN echo $RUBY_VERSION2
         fn new() -> Self {
             Self {
                 commands_recorded: Mutex::new(Vec::new()),
+                outputs: Mutex::new(HashMap::new()),
                 running_commands: AtomicUsize::new(0),
                 most_concurrent_commands: AtomicUsize::new(0),
             }
@@ -10220,15 +10589,36 @@ RUN echo $RUBY_VERSION2
     #[async_trait]
     impl CommandRunner for TestCommandRunner {
         async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
+            self.record_and_run(command, None).await
+        }
+
+        async fn run_command_with_input(
+            &self,
+            command: &mut Command,
+            input: &[u8],
+        ) -> Result<Output, std::io::Error> {
+            self.record_and_run(command, Some(String::from_utf8_lossy(input).into_owned()))
+                .await
+        }
+    }
+
+    impl TestCommandRunner {
+        async fn record_and_run(
+            &self,
+            command: &mut Command,
+            input: Option<String>,
+        ) -> Result<Output, std::io::Error> {
+            let program = command.get_program().display().to_string();
             self.commands_recorded
                 .lock()
                 .expect("poisoned")
                 .push(TestCommand {
-                    program: command.get_program().display().to_string(),
+                    program: program.clone(),
                     args: command
                         .get_args()
                         .map(|a| a.display().to_string())
                         .collect(),
+                    input,
                 });
 
             // Stay pending once, so commands started together overlap.
@@ -10250,7 +10640,13 @@ RUN echo $RUBY_VERSION2
 
             Ok(Output {
                 status: ExitStatus::default(),
-                stdout: vec![],
+                stdout: self
+                    .outputs
+                    .lock()
+                    .expect("poisoned")
+                    .get(&program)
+                    .map(|output| output.clone().into_bytes())
+                    .unwrap_or_default(),
                 stderr: vec![],
             })
         }

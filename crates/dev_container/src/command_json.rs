@@ -1,8 +1,9 @@
 use std::process::Output;
 
 use async_trait::async_trait;
+use futures::AsyncWriteExt as _;
 use serde::Deserialize;
-use util::command::Command;
+use util::command::{Command, Stdio};
 
 use crate::devcontainer_api::DevContainerError;
 
@@ -19,11 +20,34 @@ impl CommandRunner for DefaultCommandRunner {
     async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
         command.output().await
     }
+
+    async fn run_command_with_input(
+        &self,
+        command: &mut Command,
+        input: &[u8],
+    ) -> Result<Output, std::io::Error> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input).await?;
+            stdin.flush().await?;
+        }
+        child.output().await
+    }
 }
 
 #[async_trait]
 pub(crate) trait CommandRunner: Send + Sync {
     async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error>;
+    /// Runs a command that reads `input` from its standard input.
+    async fn run_command_with_input(
+        &self,
+        command: &mut Command,
+        input: &[u8],
+    ) -> Result<Output, std::io::Error>;
 }
 
 pub(crate) async fn evaluate_json_command<T>(

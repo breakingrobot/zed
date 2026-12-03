@@ -138,11 +138,17 @@ The commands after it keep running in the background, so a `postStartCommand` th
 
 When a `devcontainer-lock.json` file sits next to `devcontainer.json`, Zed installs the version of each Feature that the lockfile pins, rather than the newest version its reference matches. Zed does not write or update that file.
 
-Zed fetches the Features of a private registry with the credentials that `docker login` saved for it in `~/.docker/config.json`. Credentials that are kept in a credential helper are not used.
+Zed fetches the Features of a private registry with the credentials that `docker login` saved for it: the ones in `~/.docker/config.json`, or the ones kept by the credential helper that this file names in `credHelpers` or `credsStore`, as Docker Desktop does.
 
 ## Git
 
 When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own.
+
+## Host requirements
+
+When `hostRequirements` asks for a GPU (`"gpu": true`, `"gpu": "optional"`, or the cores and memory it needs), Zed gives the container all the GPUs of the machine, provided that the container engine can: Docker needs the NVIDIA Container Toolkit for that. Without it the container is created without a GPU, and Zed says so in its log when the GPU is not optional.
+
+The `cpus`, `memory` and `storage` requirements are not checked.
 
 ## Dotfiles
 

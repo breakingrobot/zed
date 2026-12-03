@@ -260,6 +260,8 @@ pub(crate) struct HostRequirements {
     cpus: Option<u16>,
     memory: Option<String>,
     storage: Option<String>,
+    /// `true`, `false`, `"optional"`, or the cores and memory that are needed.
+    pub(crate) gpu: Option<Value>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -323,7 +325,7 @@ pub(crate) struct DevContainer {
     pub(crate) post_start_command: Option<LifecycleScript>,
     pub(crate) post_attach_command: Option<LifecycleScript>,
     wait_for: Option<LifecycleCommand>,
-    host_requirements: Option<HostRequirements>,
+    pub(crate) host_requirements: Option<HostRequirements>,
 }
 
 pub(crate) fn deserialize_devcontainer_json_to_value(
@@ -1121,6 +1123,7 @@ mod test {
                     cpus: Some(2),
                     memory: Some("8gb".to_string()),
                     storage: Some("32gb".to_string()),
+                    gpu: Some(serde_json_lenient::Value::Bool(true)),
                 }),
                 app_port: vec!["8081:8081".to_string()],
                 container_env: Some(HashMap::from([
@@ -1352,6 +1355,7 @@ mod test {
                     cpus: Some(2),
                     memory: Some("8gb".to_string()),
                     storage: Some("32gb".to_string()),
+                    gpu: Some(serde_json_lenient::Value::Bool(true)),
                 }),
                 docker_compose_file: Some(vec!["docker-compose.yml".to_string()]),
                 service: Some("myService".to_string()),
@@ -1589,6 +1593,7 @@ mod test {
                     cpus: Some(2),
                     memory: Some("8gb".to_string()),
                     storage: Some("32gb".to_string()),
+                    gpu: Some(serde_json_lenient::Value::Bool(true)),
                 }),
                 app_port: vec!["8081:8081".to_string()],
                 container_env: Some(HashMap::from([
