@@ -1,12 +1,15 @@
 use std::{path::PathBuf, sync::Arc};
 
-use dev_container::{ContainerEngine, RunningContainer, attach_to_container, running_containers};
+use dev_container::{
+    ContainerEngine, DevContainerHost, RunningContainer, attach_to_container, running_containers,
+};
 use gpui::{
     Action as _, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, PromptLevel, SharedString, Task, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
-use remote::{DockerConnectionOptions, RemoteConnectionOptions};
+use remote::{DockerConnectionOptions, RemoteClient, RemoteConnectionOptions};
+use remote_connection::{connect_with_modal, dismiss_connection_modal};
 use ui::{
     ActiveTheme as _, Button, Clickable as _, Color, FluentBuilder as _, Icon, IconName,
     IntoElement, KeyBinding, Label, LabelCommon, ListItem, ListItemSpacing, ParentElement, Render,
@@ -22,15 +25,59 @@ use crate::{default_open_in_new_window, open_remote_project};
 
 pub(crate) fn open_attach_to_container_modal(cx: &mut App) {
     with_active_or_new_workspace(cx, |workspace, window, cx| {
-        let engine = ContainerEngine::from_project(workspace.project().read(cx), cx);
-        let containers = cx.background_spawn({
-            let engine = engine.clone();
-            async move { running_containers(&engine).await }
-        });
+        let project = workspace.project().read(cx);
+        let engine = ContainerEngine::from_project(project, cx);
+        // The window of a container whose engine runs on another machine has
+        // no connection to that machine's remote server, which is what lists
+        // its containers.
+        let engine_host = match project.remote_connection_options(cx) {
+            Some(RemoteConnectionOptions::Docker(options)) => options.host.clone(),
+            _ => None,
+        };
+        let workspace_entity = cx.entity();
         cx.spawn_in(window, async move |workspace, cx| {
-            let containers = match containers.await {
+            let mut engine = engine;
+            let mut host_client = None;
+            if let Some(options) = engine_host {
+                let connecting = cx.update(|window, cx| {
+                    connect_with_modal(&workspace_entity, options.connection_options(), window, cx)
+                });
+                let client = match connecting {
+                    Ok(connecting) => connecting.await,
+                    Err(error) => Err(error),
+                };
+                let client = match client {
+                    Ok(Some(client)) => client,
+                    Ok(None) => return,
+                    Err(error) => {
+                        dismiss_connection_modal(&workspace_entity, cx);
+                        cx.prompt(
+                            PromptLevel::Critical,
+                            "Failed to list the running containers",
+                            Some(&format!("{error:#}")),
+                            &["OK"],
+                        )
+                        .await
+                        .ok();
+                        return;
+                    }
+                };
+                engine.host = Some(DevContainerHost {
+                    options,
+                    client: client.read_with(cx, |client, _| client.proto_client()),
+                });
+                host_client = Some(client);
+            }
+            let containers = cx
+                .background_spawn({
+                    let engine = engine.clone();
+                    async move { running_containers(&engine).await }
+                })
+                .await;
+            let containers = match containers {
                 Ok(containers) => containers,
                 Err(error) => {
+                    dismiss_connection_modal(&workspace_entity, cx);
                     cx.prompt(
                         PromptLevel::Critical,
                         "Failed to list the running containers",
@@ -45,7 +92,7 @@ pub(crate) fn open_attach_to_container_modal(cx: &mut App) {
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        AttachToContainerModal::new(engine, containers, window, cx)
+                        AttachToContainerModal::new(engine, host_client, containers, window, cx)
                     });
                 })
                 .log_err();
@@ -61,6 +108,7 @@ struct AttachToContainerModal {
 impl AttachToContainerModal {
     fn new(
         engine: ContainerEngine,
+        host_client: Option<Entity<RemoteClient>>,
         containers: Vec<RunningContainer>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -68,6 +116,7 @@ impl AttachToContainerModal {
         let delegate = AttachToContainerDelegate {
             modal: cx.weak_entity(),
             engine,
+            _host_client: host_client,
             matches: containers.clone(),
             containers,
             selected_index: 0,
@@ -96,6 +145,9 @@ impl ModalView for AttachToContainerModal {}
 struct AttachToContainerDelegate {
     modal: WeakEntity<AttachToContainerModal>,
     engine: ContainerEngine,
+    /// Keeps the connection to the machine of the engine open while the
+    /// containers are listed, when the window is not connected to it.
+    _host_client: Option<Entity<RemoteClient>>,
     containers: Vec<RunningContainer>,
     matches: Vec<RunningContainer>,
     selected_index: usize,
