@@ -25,8 +25,8 @@ use paths::{global_ssh_config_file, user_ssh_config_file};
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::{Fs, Project};
 use remote::{
-    RemoteClient, RemoteConnectionOptions, SshConnectionOptions, WslConnectionOptions,
-    remote_client::ConnectionIdentifier,
+    DockerConnectionOptions, RemoteClient, RemoteConnectionOptions, SshConnectionOptions,
+    WslConnectionOptions, remote_client::ConnectionIdentifier,
 };
 use settings::{
     RemoteProject, RemoteSettingsContent, Settings as _, SettingsStore, update_settings_file,
@@ -852,7 +852,7 @@ struct RemoteServerPickerDelegate {
     selected_index: usize,
     query: String,
     has_open_project: bool,
-    is_local: bool,
+    supports_dev_containers: bool,
 }
 
 impl RemoteServerPickerDelegate {
@@ -860,7 +860,7 @@ impl RemoteServerPickerDelegate {
         remote_server_projects: WeakEntity<RemoteServerProjects>,
         ssh_config_servers: &BTreeSet<SharedString>,
         has_open_project: bool,
-        is_local: bool,
+        supports_dev_containers: bool,
         cx: &mut App,
     ) -> Self {
         let mut this = Self {
@@ -870,7 +870,7 @@ impl RemoteServerPickerDelegate {
             selected_index: 0,
             query: String::new(),
             has_open_project,
-            is_local,
+            supports_dev_containers,
         };
         this.rebuild_matches();
         this
@@ -880,11 +880,11 @@ impl RemoteServerPickerDelegate {
         &mut self,
         ssh_config_servers: &BTreeSet<SharedString>,
         has_open_project: bool,
-        is_local: bool,
+        supports_dev_containers: bool,
         cx: &mut App,
     ) {
         self.has_open_project = has_open_project;
-        self.is_local = is_local;
+        self.supports_dev_containers = supports_dev_containers;
         self.state = DefaultState::new(ssh_config_servers, cx);
         // Settings/ssh-config changes are rare, so re-applying the active query
         // synchronously here is fine; the per-keystroke path filters off-thread.
@@ -898,12 +898,12 @@ impl RemoteServerPickerDelegate {
     /// [`DefaultState::filtered_servers`].
     fn rebuild_matches(&mut self) {
         let has_open_project = self.has_open_project;
-        let is_local = self.is_local;
+        let supports_dev_containers = self.supports_dev_containers;
 
         let mut matches = Vec::new();
         if self.query.trim().is_empty() {
             matches.push(RemoteMatch::AddServer);
-            if has_open_project && is_local {
+            if has_open_project && supports_dev_containers {
                 matches.push(RemoteMatch::AddDevContainer);
             }
             if cfg!(target_os = "windows") {
@@ -1969,20 +1969,26 @@ impl RemoteServerProjects {
                     .is_some()
             })
             .unwrap_or(false);
-        let is_local = workspace
+        let supports_dev_containers = workspace
             .upgrade()
-            .map(|workspace| workspace.read(cx).project().read(cx).is_local())
+            .map(|workspace| {
+                dev_container::supports_dev_containers(workspace.read(cx).project().read(cx), cx)
+            })
             .unwrap_or(true);
-        (has_open_project, is_local)
+        (has_open_project, supports_dev_containers)
     }
 
     fn refresh_default_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ssh_config_servers = self.ssh_config_servers.clone();
-        let (has_open_project, is_local) = Self::workspace_flags(&self.workspace, cx);
+        let (has_open_project, supports_dev_containers) =
+            Self::workspace_flags(&self.workspace, cx);
         self.default_picker.update(cx, |picker, cx| {
-            picker
-                .delegate
-                .reload(&ssh_config_servers, has_open_project, is_local, cx);
+            picker.delegate.reload(
+                &ssh_config_servers,
+                has_open_project,
+                supports_dev_containers,
+                cx,
+            );
             picker.refresh(window, cx);
         });
     }
@@ -2257,6 +2263,7 @@ impl RemoteServerProjects {
 
         cx.spawn_in(window, async move |entity, cx| {
             let environment = context.environment(cx).await;
+            let host = context.host.as_ref().map(|host| host.options.clone());
 
             let (dev_container_connection, starting_dir) =
                 match start_dev_container_with_config(context, config, environment).await {
@@ -2306,7 +2313,15 @@ impl RemoteServerProjects {
                 return;
             };
             let result = open_remote_project(
-                Connection::DevContainer(dev_container_connection).into(),
+                RemoteConnectionOptions::Docker(DockerConnectionOptions {
+                    name: dev_container_connection.name,
+                    remote_user: dev_container_connection.remote_user,
+                    container_id: dev_container_connection.container_id,
+                    upload_binary_over_docker_exec: false,
+                    use_podman: dev_container_connection.use_podman,
+                    remote_env: dev_container_connection.remote_env,
+                    host,
+                }),
                 vec![starting_dir].into_iter().map(PathBuf::from).collect(),
                 app_state,
                 OpenOptions {

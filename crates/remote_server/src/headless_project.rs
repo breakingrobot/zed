@@ -3,6 +3,7 @@ use anyhow::{Context as _, Result, anyhow};
 use client::ProjectId;
 use collections::HashMap;
 use collections::HashSet;
+use dev_container::{DevContainerConfig, DevContainerContext, DevContainerError};
 use gpui::TasksIncluded;
 use language::File;
 use lsp::LanguageServerId;
@@ -57,6 +58,7 @@ use worktree::Worktree;
 
 pub struct HeadlessProject {
     pub fs: Arc<dyn Fs>,
+    pub http_client: Arc<dyn HttpClient>,
     pub session: AnyProtoClient,
     pub worktree_store: Entity<WorktreeStore>,
     pub buffer_store: Entity<BufferStore>,
@@ -317,6 +319,7 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_ping);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_processes);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_profiling_data);
+        session.add_request_handler(cx.weak_entity(), Self::handle_start_dev_container);
 
         session.add_entity_request_handler(Self::handle_add_worktree);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
@@ -420,6 +423,7 @@ impl HeadlessProject {
             session,
             settings_observer,
             fs,
+            http_client,
             worktree_store,
             buffer_store,
             lsp_store,
@@ -1414,6 +1418,48 @@ impl HeadlessProject {
         processes.sort_by_key(|p| p.name.clone());
 
         Ok(proto::GetProcessesResponse { processes })
+    }
+
+    async fn handle_start_dev_container(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::StartDevContainer>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::StartDevContainerResponse> {
+        let request = envelope.payload;
+        let context = this.read_with(&cx, |this, _| DevContainerContext {
+            project_directory: Arc::from(Path::new(&request.project_directory)),
+            use_podman: request.use_podman,
+            use_buildkit: request.use_buildkit,
+            fs: this.fs.clone(),
+            http_client: this.http_client.clone(),
+            environment: this.environment.downgrade(),
+            host: None,
+        });
+        let config = DevContainerConfig {
+            name: request.config_name,
+            config_path: PathBuf::from(request.config_path),
+        };
+        let environment = context.environment(&mut cx).await;
+        let (connection, remote_workspace_folder) =
+            dev_container::start_dev_container_with_config(context, Some(config), environment)
+                .await
+                .map_err(|error| match error {
+                    // The nested failure is only logged here, on a machine whose
+                    // logs the user is unlikely to look at, so send it along.
+                    DevContainerError::DevContainerUpFailed(details) => {
+                        anyhow!("Dev container creation failed. {details}")
+                    }
+                    error => anyhow!("{error}"),
+                })?;
+
+        Ok(proto::StartDevContainerResponse {
+            name: connection.name,
+            container_id: connection.container_id,
+            remote_user: connection.remote_user,
+            remote_workspace_folder,
+            extension_ids: connection.extension_ids,
+            remote_env: connection.remote_env.into_iter().collect(),
+        })
     }
 
     async fn handle_get_remote_profiling_data(

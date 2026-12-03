@@ -437,6 +437,8 @@ messages!(
     (KillKernel, Background),
     (GetRemoteProfilingData, Background),
     (GetRemoteProfilingDataResponse, Background),
+    (StartDevContainer, Background),
+    (StartDevContainerResponse, Background),
 );
 
 request_messages!(
@@ -678,6 +680,7 @@ request_messages!(
     (SpawnKernel, SpawnKernelResponse),
     (KillKernel, Ack),
     (GetRemoteProfilingData, GetRemoteProfilingDataResponse),
+    (StartDevContainer, StartDevContainerResponse),
 );
 
 lsp_messages!(
@@ -914,7 +917,8 @@ entity_messages!(
     FindSearchCandidatesChunk,
     FindSearchCandidatesCancelled,
     DownloadFileByPath,
-    GetRemoteProfilingData
+    GetRemoteProfilingData,
+    StartDevContainer
 );
 
 entity_messages!(

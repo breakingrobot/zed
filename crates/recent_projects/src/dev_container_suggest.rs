@@ -96,7 +96,7 @@ pub fn suggest_on_worktree_updated(
 
     let worktree = worktree.read(cx);
 
-    if !worktree.is_local() {
+    if !dev_container::supports_dev_containers(project.read(cx), cx) {
         return;
     }
 

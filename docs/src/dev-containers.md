@@ -31,6 +31,21 @@ When you open a project that contains the `.devcontainer/devcontainer.json` dire
 If you dismiss the prompt or want to reopen the project inside a container later, you can use Zed's command palette to run the "Project: Open Remote" command and select the option to open the project in a dev container.
 Alternatively, you can reach for the Remote Projects modal (through the {#kb projects::OpenRemote} binding) and choose the "Connect Dev Container" option.
 
+## Dev containers on a remote machine or in WSL
+
+Zed can also open a dev container when the project itself lives on another machine: a server you are connected to [over SSH](./remote-development.md), or a WSL distribution on Windows.
+
+1. Open the project on the SSH host or in the WSL distribution, as you would for regular remote development.
+2. Accept the "Open in Container" prompt, or run the "Project: Open Remote" command and choose "Connect Dev Container".
+
+The container is built and started by the container engine of the machine that holds the project, not by the machine Zed runs on.
+Docker or Podman must therefore be installed and available in the `PATH` of the SSH host or WSL distribution; nothing needs to be installed locally.
+Zed's remote server on that machine reads the configuration, downloads Features, builds the image and starts the container. Zed then connects to the container through the existing SSH or WSL connection.
+
+Variables such as `${localWorkspaceFolder}` and `${localEnv:...}` refer to the machine that holds the project, and `initializeCommand` runs there.
+
+Settings such as `use_podman` and `dev_container_use_buildkit` are read from your local settings and applied to the engine of the machine that holds the project.
+
 ## Editing the dev container configuration
 
 If you modify `.devcontainer/devcontainer.json`, Zed does not currently rebuild or reload the container automatically. After changing configuration:
