@@ -5,7 +5,7 @@ use collections::HashMap;
 use collections::HashSet;
 use dev_container::{
     ContainerEngine, DevContainerBuildMode, DevContainerConfig, DevContainerContext,
-    DevContainerError, RunningContainer,
+    DevContainerError, DotfilesSettings, RunningContainer,
 };
 use gpui::TasksIncluded;
 use language::File;
@@ -1444,7 +1444,11 @@ impl HeadlessProject {
                 DevContainerBuildMode::Reuse
             },
             use_buildkit: request.use_buildkit,
-            dotfiles: None,
+            dotfiles: request.dotfiles.map(|dotfiles| DotfilesSettings {
+                repository: dotfiles.repository,
+                install_command: dotfiles.install_command,
+                target_path: dotfiles.target_path,
+            }),
             fs: this.fs.clone(),
             http_client: this.http_client.clone(),
             environment: this.environment.downgrade(),

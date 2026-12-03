@@ -83,6 +83,13 @@ message StartDevContainer {
   optional string engine = 7;
   bool rebuild = 8;
   bool rebuild_without_cache = 9;
+  optional DevContainerDotfiles dotfiles = 10;
+}
+
+message DevContainerDotfiles {
+  string repository = 1;
+  optional string install_command = 2;
+  string target_path = 3;
 }
 
 message StartDevContainerResponse {

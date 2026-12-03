@@ -345,6 +345,14 @@ async fn start_dev_container_on_host(
             engine: context.engine.clone(),
             rebuild: context.build_mode != DevContainerBuildMode::Reuse,
             rebuild_without_cache: context.build_mode == DevContainerBuildMode::RebuildWithoutCache,
+            dotfiles: context
+                .dotfiles
+                .clone()
+                .map(|dotfiles| proto::DevContainerDotfiles {
+                    repository: dotfiles.repository,
+                    install_command: dotfiles.install_command,
+                    target_path: dotfiles.target_path,
+                }),
         })
         .await
         .map_err(|error| {
