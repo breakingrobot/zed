@@ -26,9 +26,10 @@ use crate::oci::get_oci_token;
 
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
-    find_configs_in_snapshot, find_devcontainer_configs, has_default_devcontainer_configuration,
-    start_dev_container_with_config,
+    attach_to_container, find_configs_in_snapshot, find_devcontainer_configs,
+    has_default_devcontainer_configuration, running_containers, start_dev_container_with_config,
 };
+pub use docker::RunningContainer;
 
 /// Converts a string to a safe environment variable name.
 ///
@@ -177,6 +178,45 @@ impl DevContainerContext {
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .chain(project_environment.into_iter().flatten())
             .collect()
+    }
+}
+
+/// The container engine the user configured, to work with containers that
+/// do not belong to a project.
+#[derive(Clone)]
+pub struct ContainerEngine {
+    pub use_podman: bool,
+    /// The name or path of the container engine CLI, when the user chose one.
+    pub engine: Option<String>,
+    /// Set when the engine runs on the remote machine a project is opened on.
+    pub host: Option<DevContainerHost>,
+}
+
+impl ContainerEngine {
+    /// The engine of the machine the project lives on: this one, or the
+    /// machine it is opened on over SSH or in WSL.
+    pub fn from_project(project: &Project, cx: &App) -> Self {
+        let settings = DevContainerSettings::get_global(cx);
+        let host = project.remote_client().and_then(|remote_client| {
+            let remote_client = remote_client.read(cx);
+            Some(DevContainerHost {
+                options: DockerHost::from_connection_options(&remote_client.connection_options())?,
+                client: remote_client.proto_client(),
+            })
+        });
+        Self {
+            use_podman: settings.use_podman,
+            engine: settings.engine.clone(),
+            host,
+        }
+    }
+
+    pub fn cli(&self) -> String {
+        match &self.engine {
+            Some(engine) => engine.clone(),
+            None if self.use_podman => "podman".to_string(),
+            None => "docker".to_string(),
+        }
     }
 }
 

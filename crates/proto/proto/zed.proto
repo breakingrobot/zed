@@ -529,7 +529,12 @@ message Envelope {
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
 
     StartDevContainer start_dev_container = 505;
-    StartDevContainerResponse start_dev_container_response = 506; // current max
+    StartDevContainerResponse start_dev_container_response = 506;
+
+    ListRunningContainers list_running_containers = 507;
+    ListRunningContainersResponse list_running_containers_response = 508;
+    GetContainerAttachTarget get_container_attach_target = 509;
+    GetContainerAttachTargetResponse get_container_attach_target_response = 510; // current max
   }
 
   reserved 87 to 88;

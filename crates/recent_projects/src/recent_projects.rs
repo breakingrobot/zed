@@ -1,3 +1,4 @@
+mod attach_to_container;
 mod dev_container_suggest;
 pub mod disconnected_overlay;
 mod remote_connections;
@@ -53,7 +54,8 @@ use workspace::{
     notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
 use zed_actions::{
-    OpenDevContainer, OpenRecent, OpenRemote, RebuildDevContainer, RebuildDevContainerWithoutCache,
+    AttachToRunningContainer, OpenDevContainer, OpenRecent, OpenRemote, RebuildDevContainer,
+    RebuildDevContainerWithoutCache,
 };
 
 actions!(
@@ -473,6 +475,9 @@ pub fn init(cx: &mut App) {
 
     cx.on_action(|_: &OpenDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Reuse, cx)
+    });
+    cx.on_action(|_: &AttachToRunningContainer, cx| {
+        attach_to_container::open_attach_to_container_modal(cx)
     });
     cx.on_action(|_: &RebuildDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Rebuild, cx)

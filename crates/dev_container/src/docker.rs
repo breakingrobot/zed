@@ -311,6 +311,55 @@ impl Docker {
         command
     }
 
+    fn create_docker_list_running_containers(&self) -> Command {
+        let mut command = Command::new(&self.docker_cli);
+        command.arg("ps");
+        if self.kind == EngineKind::Wslc {
+            command.arg("-q");
+        } else {
+            command.arg("--format={{ json . }}");
+        }
+        command
+    }
+
+    pub(crate) async fn attach_target(
+        &self,
+        container_id: &str,
+    ) -> Result<AttachTarget, DevContainerError> {
+        let mut command = self.create_docker_inspect(container_id);
+        let output = command.output().await.map_err(|error| {
+            log::error!("Error running command {command:?}: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        })?;
+        if !output.status.success() {
+            log::error!(
+                "Inspecting the container to attach to failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+        }
+        parse_attach_target(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    /// The containers that are running, to offer attaching to one of them.
+    pub(crate) async fn running_containers(
+        &self,
+    ) -> Result<Vec<RunningContainer>, DevContainerError> {
+        let mut command = self.create_docker_list_running_containers();
+        let output = command.output().await.map_err(|error| {
+            log::error!("Error running command {command:?}: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        })?;
+        if !output.status.success() {
+            log::error!(
+                "Listing the running containers failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+        }
+        parse_running_containers(self.kind, &String::from_utf8_lossy(&output.stdout))
+    }
+
     fn create_docker_inspect(&self, id: &str) -> Command {
         let mut command = Command::new(&self.docker_cli);
         if self.kind == EngineKind::Wslc {
@@ -587,6 +636,146 @@ impl InspectOutput {
             Self::Single(inspect) => Some(inspect),
         }
     }
+}
+
+/// The user and the folder to open a container with, when it is attached to
+/// rather than created from a dev container configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttachTarget {
+    pub(crate) remote_user: String,
+    pub(crate) workspace_folder: String,
+}
+
+fn parse_attach_target(inspect_output: &str) -> Result<AttachTarget, DevContainerError> {
+    let invalid = |reason: String| {
+        DevContainerError::CommandFailed(format!(
+            "failed to read the container to attach to: {reason}"
+        ))
+    };
+    let inspect: serde_json_lenient::Value =
+        serde_json_lenient::from_str(inspect_output).map_err(|error| invalid(error.to_string()))?;
+    let container = match &inspect {
+        serde_json_lenient::Value::Array(containers) => containers
+            .first()
+            .ok_or_else(|| invalid("no such container".to_string()))?,
+        container => container,
+    };
+    let config = &container["Config"];
+    let text = |value: &serde_json_lenient::Value| {
+        value
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(String::from)
+    };
+    let label = |name: &str| text(&config["Labels"][name]);
+
+    // A container created as a dev container is opened like one: as the
+    // `remoteUser` of its metadata, in the folder its project is mounted at.
+    let metadata_user = label("devcontainer.metadata")
+        .and_then(|metadata| {
+            serde_json_lenient::from_str::<serde_json_lenient::Value>(&metadata).ok()
+        })
+        .and_then(|metadata| {
+            let entries = match metadata {
+                serde_json_lenient::Value::Array(entries) => entries,
+                entry => vec![entry],
+            };
+            entries
+                .iter()
+                .rev()
+                .find_map(|entry| text(&entry["remoteUser"]))
+        });
+    let image_user = text(&config["User"])
+        .and_then(|user| user.split(':').next().map(String::from))
+        .filter(|user| !user.is_empty());
+    let project_mount = label("devcontainer.local_folder").and_then(|local_folder| {
+        container["Mounts"].as_array()?.iter().find_map(|mount| {
+            (mount["Source"].as_str() == Some(local_folder.as_str()))
+                .then(|| text(&mount["Destination"]))
+                .flatten()
+        })
+    });
+
+    Ok(AttachTarget {
+        remote_user: metadata_user
+            .or(image_user)
+            .unwrap_or_else(|| "root".to_string()),
+        workspace_folder: project_mount
+            .or_else(|| text(&config["WorkingDir"]))
+            .unwrap_or_else(|| "/".to_string()),
+    })
+}
+
+/// A running container, as the engine lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+}
+
+fn parse_running_containers(
+    kind: EngineKind,
+    raw: &str,
+) -> Result<Vec<RunningContainer>, DevContainerError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Listed {
+        #[serde(alias = "ID")]
+        id: String,
+        #[serde(default)]
+        image: String,
+        #[serde(default)]
+        names: ListedNames,
+    }
+
+    // Docker joins the names of a container with commas, Podman lists them.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListedNames {
+        Joined(String),
+        Listed(Vec<String>),
+    }
+
+    impl Default for ListedNames {
+        fn default() -> Self {
+            Self::Listed(Vec::new())
+        }
+    }
+
+    if kind == EngineKind::Wslc {
+        return Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| RunningContainer {
+                id: id.to_string(),
+                name: id.to_string(),
+                image: String::new(),
+            })
+            .collect());
+    }
+    serde_json_lenient::Deserializer::from_str(raw)
+        .into_iter::<Listed>()
+        .map(|listed| {
+            let listed = listed.map_err(|error| {
+                DevContainerError::CommandFailed(format!(
+                    "failed to parse the list of running containers: {error}"
+                ))
+            })?;
+            let name = match listed.names {
+                ListedNames::Joined(names) => names.split(',').next().map(String::from),
+                ListedNames::Listed(names) => names.into_iter().next(),
+            }
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| listed.id.clone());
+            Ok(RunningContainer {
+                id: listed.id,
+                name,
+                image: listed.image,
+            })
+        })
+        .collect()
 }
 
 /// wslc formats `ps` output only as a table or as JSON whose shape is its
@@ -934,9 +1123,10 @@ mod test {
         devcontainer_api::DevContainerError,
         devcontainer_json::MountDefinition,
         docker::{
-            Docker, DockerClient, DockerComposeConfig, DockerComposeService,
+            AttachTarget, Docker, DockerClient, DockerComposeConfig, DockerComposeService,
             DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
-            InspectOutput, parse_find_process_output,
+            InspectOutput, RunningContainer, parse_attach_target, parse_find_process_output,
+            parse_running_containers,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -1090,6 +1280,116 @@ mod test {
                 OsStr::new(given_id)
             ]
         )
+    }
+
+    #[test]
+    fn lists_the_running_containers_of_each_engine() {
+        let docker = Docker {
+            kind: EngineKind::Docker,
+            docker_cli: "docker".to_string(),
+            has_buildx: false,
+        };
+        assert_eq!(
+            docker
+                .create_docker_list_running_containers()
+                .get_args()
+                .collect::<Vec<&OsStr>>(),
+            ["ps", "--format={{ json . }}"]
+        );
+        let wslc = Docker {
+            kind: EngineKind::Wslc,
+            docker_cli: "wslc".to_string(),
+            has_buildx: false,
+        };
+        assert_eq!(
+            wslc.create_docker_list_running_containers()
+                .get_args()
+                .collect::<Vec<&OsStr>>(),
+            ["ps", "-q"]
+        );
+
+        let container = |id: &str, name: &str, image: &str| RunningContainer {
+            id: id.to_string(),
+            name: name.to_string(),
+            image: image.to_string(),
+        };
+        assert_eq!(
+            parse_running_containers(
+                EngineKind::Docker,
+                concat!(
+                    r#"{"ID":"abc123","Image":"node:20","Names":"web","State":"running"}"#,
+                    "\n",
+                    r#"{"ID":"def456","Image":"postgres:16","Names":"db,project-db-1"}"#,
+                    "\n",
+                ),
+            )
+            .unwrap(),
+            [
+                container("abc123", "web", "node:20"),
+                container("def456", "db", "postgres:16"),
+            ]
+        );
+        assert_eq!(
+            parse_running_containers(
+                EngineKind::Podman,
+                r#"{"Id":"0123","Image":"docker.io/library/redis:7","Names":["cache"]}"#,
+            )
+            .unwrap(),
+            [container("0123", "cache", "docker.io/library/redis:7")]
+        );
+        assert_eq!(
+            parse_running_containers(EngineKind::Wslc, "0123abcd\r\n").unwrap(),
+            [container("0123abcd", "0123abcd", "")]
+        );
+        assert_eq!(
+            parse_running_containers(EngineKind::Docker, "\n").unwrap(),
+            []
+        );
+    }
+
+    #[test]
+    fn attaches_as_the_user_and_in_the_workspace_of_a_container() {
+        let target = |remote_user: &str, workspace_folder: &str| AttachTarget {
+            remote_user: remote_user.to_string(),
+            workspace_folder: workspace_folder.to_string(),
+        };
+
+        let dev_container = r#"{
+            "Id": "abc123",
+            "Config": {
+                "User": "root",
+                "WorkingDir": "/",
+                "Labels": {
+                    "devcontainer.local_folder": "/home/me/project",
+                    "devcontainer.metadata": "[{\"remoteUser\":\"node\"},{\"remoteUser\":\"vscode\"},{\"id\":\"feature\"}]"
+                }
+            },
+            "Mounts": [
+                { "Type": "volume", "Source": "/var/lib/docker/volumes/cache", "Destination": "/cache" },
+                { "Type": "bind", "Source": "/home/me/project", "Destination": "/workspaces/project" }
+            ]
+        }"#;
+        assert_eq!(
+            parse_attach_target(dev_container).unwrap(),
+            target("vscode", "/workspaces/project")
+        );
+
+        let listed_container = r#"[{
+            "Id": "def456",
+            "Config": { "User": "app:staff", "WorkingDir": "/srv/app", "Labels": null }
+        }]"#;
+        assert_eq!(
+            parse_attach_target(listed_container).unwrap(),
+            target("app", "/srv/app")
+        );
+
+        let bare_container = r#"{ "Id": "0123", "Config": { "User": "", "WorkingDir": "" } }"#;
+        assert_eq!(
+            parse_attach_target(bare_container).unwrap(),
+            target("root", "/")
+        );
+
+        assert!(parse_attach_target("[]").is_err());
     }
 
     #[test]

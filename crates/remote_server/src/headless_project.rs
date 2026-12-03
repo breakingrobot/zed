@@ -4,7 +4,8 @@ use client::ProjectId;
 use collections::HashMap;
 use collections::HashSet;
 use dev_container::{
-    DevContainerBuildMode, DevContainerConfig, DevContainerContext, DevContainerError,
+    ContainerEngine, DevContainerBuildMode, DevContainerConfig, DevContainerContext,
+    DevContainerError, RunningContainer,
 };
 use gpui::TasksIncluded;
 use language::File;
@@ -322,6 +323,8 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_get_processes);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_profiling_data);
         session.add_request_handler(cx.weak_entity(), Self::handle_start_dev_container);
+        session.add_request_handler(cx.weak_entity(), Self::handle_list_running_containers);
+        session.add_request_handler(cx.weak_entity(), Self::handle_get_container_attach_target);
 
         session.add_entity_request_handler(Self::handle_add_worktree);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
@@ -1470,6 +1473,59 @@ impl HeadlessProject {
             remote_workspace_folder,
             extension_ids: connection.extension_ids,
             remote_env: connection.remote_env.into_iter().collect(),
+        })
+    }
+
+    async fn handle_list_running_containers(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ListRunningContainers>,
+        _cx: AsyncApp,
+    ) -> Result<proto::ListRunningContainersResponse> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        let containers = dev_container::running_containers(&engine)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::ListRunningContainersResponse {
+            containers: containers
+                .into_iter()
+                .map(|container| proto::RunningContainer {
+                    id: container.id,
+                    name: container.name,
+                    image: container.image,
+                })
+                .collect(),
+        })
+    }
+
+    async fn handle_get_container_attach_target(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetContainerAttachTarget>,
+        _cx: AsyncApp,
+    ) -> Result<proto::GetContainerAttachTargetResponse> {
+        let request = envelope.payload;
+        let engine = ContainerEngine {
+            use_podman: request.use_podman,
+            engine: request.engine,
+            host: None,
+        };
+        let container = request.container.context("missing container")?;
+        let (connection, workspace_folder) = dev_container::attach_to_container(
+            &engine,
+            &RunningContainer {
+                id: container.id,
+                name: container.name,
+                image: container.image,
+            },
+        )
+        .await
+        .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::GetContainerAttachTargetResponse {
+            remote_user: connection.remote_user,
+            workspace_folder,
         })
     }
 

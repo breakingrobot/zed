@@ -73,6 +73,15 @@ Zed asks the tool which engine it is (through `<engine> -v`), so a Podman instal
 - Images are built without BuildKit. Features are installed from a prepared build context instead of an additional build context, and `cacheFrom` is ignored.
 - `init`, `privileged` and `securityOpt` are ignored when the container is created.
 
+## Attaching to a running container
+
+Run {#action projects::AttachToRunningContainer} from the command palette to open a folder of any running container, whether or not it was created as a dev container.
+From a project opened over SSH or in WSL, Zed lists the containers of that machine; otherwise it lists the containers of your machine.
+
+Zed connects as the user the container runs as and opens its working directory. A container that was created as a dev container is opened as its `remoteUser`, in the folder its project is mounted at.
+
+Zed lists the containers of the engine chosen in [Container engines](#container-engines).
+
 ## Editing the dev container configuration
 
 Zed does not rebuild or reload the container automatically when you modify `.devcontainer/devcontainer.json`. After changing the configuration, open the project itself (not the container) and run one of these commands from the command palette:

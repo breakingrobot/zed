@@ -94,6 +94,34 @@ message StartDevContainerResponse {
   map<string, string> remote_env = 6;
 }
 
+message ListRunningContainers {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+}
+
+message ListRunningContainersResponse {
+  repeated RunningContainer containers = 1;
+}
+
+message RunningContainer {
+  string id = 1;
+  string name = 2;
+  string image = 3;
+}
+
+message GetContainerAttachTarget {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+  RunningContainer container = 4;
+}
+
+message GetContainerAttachTargetResponse {
+  string remote_user = 1;
+  string workspace_folder = 2;
+}
+
 message GetRemoteProfilingData {
   uint64 project_id = 1;
   bool foreground_only = 2;
