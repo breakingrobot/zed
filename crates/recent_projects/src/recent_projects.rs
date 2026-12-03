@@ -52,7 +52,10 @@ use util::{
 use workspace::{
     HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
     SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
-    notifications::DetachAndPromptErr, with_active_or_new_workspace,
+    notifications::{
+        DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
+    },
+    with_active_or_new_workspace,
 };
 use zed_actions::{
     OpenDevContainer, OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
@@ -223,6 +226,7 @@ fn register_container_actions(
     if !is_in_container {
         return;
     }
+    suggest_rebuild_when_configuration_changes(workspace, cx);
     workspace.register_action(|workspace, _: &ReopenFolderLocally, window, cx| {
         reopen_folder_locally(workspace, window, cx).detach_and_prompt_err(
             "Failed to reopen the folder",
@@ -244,6 +248,72 @@ fn register_container_actions(
             );
         },
     );
+}
+
+/// Offers to rebuild the dev container of a window when the configuration it
+/// was created from changes, as the container only follows it once rebuilt.
+fn suggest_rebuild_when_configuration_changes(
+    workspace: &mut Workspace,
+    cx: &mut Context<Workspace>,
+) {
+    struct ConfigurationChanged;
+
+    let project = workspace.project().clone();
+    let origin = project
+        .read(cx)
+        .remote_client()
+        .and_then(|client| client.read(cx).remote_connection())
+        .and_then(|connection| connection.dev_container_origin());
+    let Some(config_path) = origin.and_then(|origin| {
+        Some(format!(
+            "{}/{}",
+            origin.workspace_folder.as_ref()?.trim_end_matches('/'),
+            origin.relative_config_file()?
+        ))
+    }) else {
+        return;
+    };
+    // A project in a container does not tell changes from additions, so
+    // the file is taken to have changed when its modification time has.
+    let config_modified_at = move |project: &Entity<project::Project>, cx: &App| {
+        project.read(cx).worktrees(cx).find_map(|worktree| {
+            let worktree = worktree.read(cx);
+            let worktree_root = worktree.abs_path().to_string_lossy().into_owned();
+            let relative_path = config_path
+                .strip_prefix(worktree_root.trim_end_matches('/'))?
+                .strip_prefix('/')?;
+            let relative_path = util::rel_path::RelPath::from_unix_str(relative_path).ok()?;
+            worktree.entry_for_path(relative_path)?.mtime
+        })
+    };
+    let mut last_modified_at = config_modified_at(&project, cx);
+    cx.subscribe(&project, move |workspace, project, event, cx| {
+        if !matches!(event, project::Event::WorktreeUpdatedEntries(..)) {
+            return;
+        }
+        let Some(modified_at) = config_modified_at(&project, cx) else {
+            return;
+        };
+        let configuration_changed =
+            last_modified_at.is_some_and(|last_modified_at| last_modified_at != modified_at);
+        last_modified_at = Some(modified_at);
+        if !configuration_changed {
+            return;
+        }
+        workspace.show_notification(NotificationId::unique::<ConfigurationChanged>(), cx, |cx| {
+            cx.new(|cx| {
+                MessageNotification::new(
+                    "The dev container configuration changed. Rebuild the container to apply it.",
+                    cx,
+                )
+                .primary_message("Rebuild")
+                .primary_on_click(|window, cx| {
+                    window.dispatch_action(RebuildDevContainer.boxed_clone(), cx);
+                })
+            })
+        });
+    })
+    .detach();
 }
 
 /// Reopens the project a dev container was created from outside of the

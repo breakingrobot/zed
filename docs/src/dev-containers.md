@@ -77,7 +77,7 @@ Zed asks the tool which engine it is (through `<engine> -v`), so a Podman instal
 
 Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.
 
-Zed does not rebuild or reload the container automatically when you modify `.devcontainer/devcontainer.json`. After changing the configuration, run one of these commands from the command palette, in the window of the container or of the project itself:
+A container only follows the changes made to `devcontainer.json` once it is rebuilt. When the configuration changes while the container is open, Zed offers to rebuild it. You can also run one of these commands from the command palette, in the window of the container or of the project itself:
 
 - {#action projects::RebuildDevContainer} removes the project's existing container, builds a new one and opens the project in it.
 - {#action projects::RebuildDevContainerWithoutCache} does the same and builds the image without the engine's layer cache. Use it when a cached layer is stale, for example after a package repository changed.
@@ -143,7 +143,7 @@ Note that extensions load for the Zed session, so these extensions will exist on
 
 > **Note:** This feature is still in development.
 
-- **Configuration changes:** Updates to `devcontainer.json` do not trigger automatic rebuilds or reloads; use the rebuild commands described in [Editing the dev container configuration](#editing-the-dev-container-configuration).
+- **Configuration changes:** Updates to `devcontainer.json` are only applied when the container is rebuilt, which Zed offers to do but does not do by itself. See [Editing the dev container configuration](#editing-the-dev-container-configuration).
 
 ## See also
 
