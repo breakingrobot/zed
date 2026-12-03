@@ -264,7 +264,8 @@ impl PickerDelegate for DevContainerPickerDelegate {
                     .workspace
                     .read_with(cx, |workspace, cx| {
                         let app_state = workspace.app_state().clone();
-                        let context = DevContainerContext::from_workspace(workspace, cx)?;
+                        let context =
+                            DevContainerContext::from_project(workspace.project().read(cx), cx)?;
                         Some((app_state, context))
                     })
                     .ok()
@@ -2211,7 +2212,9 @@ impl RemoteServerProjects {
     fn init_dev_container_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let configs = self
             .workspace
-            .read_with(cx, |workspace, cx| find_devcontainer_configs(workspace, cx))
+            .read_with(cx, |workspace, cx| {
+                find_devcontainer_configs(workspace.project().read(cx), cx)
+            })
             .unwrap_or_default();
 
         if configs.len() > 1 {
@@ -2227,7 +2230,7 @@ impl RemoteServerProjects {
             .workspace
             .read_with(cx, |workspace, cx| {
                 let app_state = workspace.app_state().clone();
-                let context = DevContainerContext::from_workspace(workspace, cx)?;
+                let context = DevContainerContext::from_project(workspace.project().read(cx), cx)?;
                 Some((app_state, context))
             })
             .ok()
