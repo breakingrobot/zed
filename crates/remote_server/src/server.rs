@@ -90,7 +90,8 @@ pub enum Commands {
     },
     Version,
     Tcp {
-        address: std::net::SocketAddr,
+        /// A socket address, or `host:port` with a name the machine resolves.
+        address: String,
         timeout: u64,
         #[arg(last = true)]
         command: Vec<String>,
@@ -128,7 +129,10 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             timeout,
             command,
         } => smol::block_on(tcp::proxy(
-            address,
+            std::net::ToSocketAddrs::to_socket_addrs(address.as_str())
+                .with_context(|| format!("resolving {address}"))?
+                .next()
+                .with_context(|| format!("{address} has no address"))?,
             std::time::Duration::from_millis(timeout),
             &command,
             smol::net::TcpStream::connect,

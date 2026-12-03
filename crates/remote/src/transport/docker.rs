@@ -142,7 +142,7 @@ pub(crate) struct DockerExecConnection {
     path_style: Option<PathStyle>,
     shell: String,
     shutdown_action: ShutdownAction,
-    forward_ports: Vec<u16>,
+    forward_ports: Vec<ForwardTarget>,
     ports_attributes: PortsAttributes,
     dev_container_origin: Option<DevContainerOrigin>,
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
@@ -820,18 +820,24 @@ impl DockerExecConnection {
     /// The local command whose standard input and output are a connection to
     /// `port` in the container.
     fn port_forward_command(&self, port: u16) -> Result<CommandTemplate> {
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        let (_, proxy) = self
-            .tcp_proxy_commands(
-                address,
-                PORT_FORWARD_CONNECT_TIMEOUT.as_millis() as u64,
-                None,
-                &[],
-            )?
-            .context("the remote server cannot proxy TCP connections")?;
+        // The proxy runs in the container, where the other services of its
+        // Docker Compose project are known by their names.
+        let service = self
+            .forward_ports
+            .iter()
+            .find(|target| target.port == port)
+            .and_then(|target| target.host.as_deref());
+        let address = match service {
+            Some(service) => format!("{service}:{port}"),
+            None => SocketAddr::from(([127, 0, 0, 1], port)).to_string(),
+        };
         self.build_command(
-            Some(proxy.program),
-            &proxy.args,
+            Some(self.remote_binary_path()?),
+            &[
+                "tcp".to_string(),
+                address,
+                PORT_FORWARD_CONNECT_TIMEOUT.as_millis().to_string(),
+            ],
             &HashMap::default(),
             None,
             None,
@@ -843,7 +849,7 @@ impl DockerExecConnection {
     /// machine. A port that cannot be listened on is taken to be served
     /// already, as it is when a container engine running here publishes it.
     async fn start_port_forwards(&self) {
-        for port in &self.forward_ports {
+        for ForwardTarget { port, .. } in &self.forward_ports {
             match self.forward_port(*port).await {
                 Ok(()) => log::info!("Forwarding port {port} of the dev container"),
                 Err(error) => {
@@ -1460,34 +1466,50 @@ async fn pipe_through_command(
     upload.and(download)
 }
 
-/// The ports of the container that its metadata asks to make available
-/// locally. Ports of other Docker Compose services, written `service:port`,
-/// are not reachable through the container and are left out.
-fn forwarded_ports(labels: &HashMap<String, String>) -> Vec<u16> {
-    let mut ports = Vec::new();
+/// A port to make available locally: one of the container, or one of another
+/// service of its Docker Compose project, written `service:port`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForwardTarget {
+    host: Option<String>,
+    port: u16,
+}
+
+/// The ports that the metadata of the container asks to make available
+/// locally.
+fn forwarded_ports(labels: &HashMap<String, String>) -> Vec<ForwardTarget> {
+    let mut targets: Vec<ForwardTarget> = Vec::new();
     for entry in metadata_entries(labels) {
         let Some(forward_ports) = entry.get("forwardPorts").and_then(|ports| ports.as_array())
         else {
             continue;
         };
         for forward_port in forward_ports {
-            let port = match forward_port {
-                serde_json::Value::Number(port) => {
-                    port.as_u64().and_then(|port| u16::try_from(port).ok())
-                }
-                serde_json::Value::String(port) => {
-                    port.strip_prefix("localhost:").unwrap_or(port).parse().ok()
-                }
+            let target = match forward_port {
+                serde_json::Value::Number(port) => port
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .map(|port| ForwardTarget { host: None, port }),
+                serde_json::Value::String(target) => match target.rsplit_once(':') {
+                    Some((host, port)) => port.parse().ok().map(|port| ForwardTarget {
+                        host: (host != "localhost").then(|| host.to_string()),
+                        port,
+                    }),
+                    None => target
+                        .parse()
+                        .ok()
+                        .map(|port| ForwardTarget { host: None, port }),
+                },
                 _ => None,
             };
-            if let Some(port) = port
-                && !ports.contains(&port)
+            // Two targets cannot listen on the same local port.
+            if let Some(target) = target
+                && !targets.iter().any(|other| other.port == target.port)
             {
-                ports.push(port);
+                targets.push(target);
             }
         }
     }
-    ports
+    targets
 }
 
 /// The `portsAttributes` and `otherPortsAttributes` a dev container was
@@ -2680,8 +2702,45 @@ exit 0"#,
             .to_string(),
         )]);
 
-        assert_eq!(forwarded_ports(&labels), [3000, 9229, 8080]);
-        assert_eq!(forwarded_ports(&HashMap::default()), Vec::<u16>::new());
+        let container_port = |port| ForwardTarget { host: None, port };
+        assert_eq!(
+            forwarded_ports(&labels),
+            [
+                container_port(3000),
+                container_port(9229),
+                ForwardTarget {
+                    host: Some("db".to_string()),
+                    port: 5432
+                },
+                container_port(8080)
+            ]
+        );
+        assert_eq!(forwarded_ports(&HashMap::default()), []);
+    }
+
+    #[test]
+    fn forwards_the_port_of_another_service_through_the_container() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        connection.forward_ports = vec![
+            ForwardTarget {
+                host: None,
+                port: 3000,
+            },
+            ForwardTarget {
+                host: Some("db".to_string()),
+                port: 5432,
+            },
+        ];
+
+        let proxy_arguments = |port| -> Result<Vec<String>> {
+            let arguments = connection.port_forward_command(port)?.args;
+            Ok(arguments[arguments.len() - 3..].to_vec())
+        };
+        assert_eq!(proxy_arguments(5432)?, ["tcp", "db:5432", "10000"]);
+        assert_eq!(proxy_arguments(3000)?, ["tcp", "127.0.0.1:3000", "10000"]);
+        assert_eq!(proxy_arguments(8080)?, ["tcp", "127.0.0.1:8080", "10000"]);
+        Ok(())
     }
 
     #[test]
@@ -2782,7 +2841,9 @@ exit 0"#,
                 break port;
             }
         };
-        connection.forward_ports = vec![published_port, unpublished_port];
+        connection.forward_ports = [published_port, unpublished_port]
+            .map(|port| ForwardTarget { host: None, port })
+            .to_vec();
 
         smol::block_on(connection.start_port_forwards());
 
