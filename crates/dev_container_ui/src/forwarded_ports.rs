@@ -1,0 +1,315 @@
+use std::sync::Arc;
+
+use gpui::{
+    Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, SharedString, Task, WeakEntity, Window, actions,
+};
+use picker::{Picker, PickerDelegate};
+use remote::{ForwardedPort, RemoteConnection, RemoteConnectionOptions};
+use ui::{ActiveTheme, ButtonCommon};
+use ui::{
+    Button, Clickable, Color, FluentBuilder, Icon, IconButton, IconName, IconSize, IntoElement,
+    KeyBinding, Label, LabelCommon, LabelSize, ListItem, ListItemSpacing, ParentElement, Render,
+    Styled, Toggleable, Tooltip, h_flex, rems_from_px, v_flex,
+};
+use workspace::{ModalView, Workspace, notifications::DetachAndPromptErr};
+
+actions!(
+    projects,
+    [
+        /// Forwards a port of the dev container to this machine, or lists the forwarded ports.
+        ForwardPort
+    ]
+);
+
+pub(crate) fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, cx| {
+        let is_dev_container = matches!(
+            workspace.project().read(cx).remote_connection_options(cx),
+            Some(RemoteConnectionOptions::Docker(_))
+        );
+        if !is_dev_container {
+            return;
+        }
+        workspace.register_action(|workspace, _: &ForwardPort, window, cx| {
+            let Some(connection) = workspace
+                .project()
+                .read(cx)
+                .remote_client()
+                .and_then(|client| client.read(cx).remote_connection())
+            else {
+                return;
+            };
+            workspace.toggle_modal(window, cx, |window, cx| {
+                ForwardedPortsModal::new(connection, window, cx)
+            });
+        });
+    })
+    .detach();
+}
+
+struct ForwardedPortsModal {
+    picker: Entity<Picker<ForwardedPortsDelegate>>,
+}
+
+impl ForwardedPortsModal {
+    fn new(
+        connection: Arc<dyn RemoteConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let delegate = ForwardedPortsDelegate {
+            modal: cx.weak_entity(),
+            entries: port_entries("", &connection.forwarded_ports()),
+            connection,
+            selected_index: 0,
+        };
+        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        Self { picker }
+    }
+}
+
+impl Render for ForwardedPortsModal {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex().w(ui::rems(34_f32)).child(self.picker.clone())
+    }
+}
+
+impl Focusable for ForwardedPortsModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.focus_handle(cx)
+    }
+}
+
+impl EventEmitter<DismissEvent> for ForwardedPortsModal {}
+impl ModalView for ForwardedPortsModal {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortEntry {
+    Forward(u16),
+    Forwarded(ForwardedPort),
+}
+
+/// A query that is a port which is not forwarded yet offers to forward it,
+/// ahead of the forwarded ports the query matches.
+fn port_entries(query: &str, forwarded_ports: &[ForwardedPort]) -> Vec<PortEntry> {
+    let query = query.trim();
+    let new_port = query.parse::<u16>().ok().filter(|port| {
+        *port != 0
+            && !forwarded_ports
+                .iter()
+                .any(|forwarded| forwarded.port == *port)
+    });
+    new_port
+        .map(PortEntry::Forward)
+        .into_iter()
+        .chain(
+            forwarded_ports
+                .iter()
+                .filter(|forwarded| forwarded.port.to_string().contains(query))
+                .copied()
+                .map(PortEntry::Forwarded),
+        )
+        .collect()
+}
+
+struct ForwardedPortsDelegate {
+    modal: WeakEntity<ForwardedPortsModal>,
+    connection: Arc<dyn RemoteConnection>,
+    entries: Vec<PortEntry>,
+    selected_index: usize,
+}
+
+impl ForwardedPortsDelegate {
+    fn forward(&self, port: u16, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let forward = self.connection.forward_port(port);
+        cx.spawn_in(window, async move |picker, cx| {
+            forward.await?;
+            picker.update_in(cx, |picker, window, cx| {
+                picker.set_query("", window, cx);
+                picker.refresh(window, cx);
+            })
+        })
+        .detach_and_prompt_err(
+            &format!("Failed to forward port {port}"),
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
+    }
+
+    fn stop_forwarding(&self, port: u16, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.connection.stop_forwarding_port(port);
+        cx.defer_in(window, |picker, window, cx| picker.refresh(window, cx));
+    }
+}
+
+impl PickerDelegate for ForwardedPortsDelegate {
+    type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "forwarded ports"
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        "Enter a port to forward…".into()
+    }
+
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some("No forwarded ports. Enter a port between 1 and 65535 to forward it.".into())
+    }
+
+    fn match_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        self.entries = port_entries(&query, &self.connection.forwarded_ports());
+        self.selected_index = self
+            .selected_index
+            .min(self.entries.len().saturating_sub(1));
+        cx.notify();
+        Task::ready(())
+    }
+
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        match self.entries.get(self.selected_index).copied() {
+            Some(PortEntry::Forward(port)) => self.forward(port, window, cx),
+            Some(PortEntry::Forwarded(forwarded)) => {
+                if secondary {
+                    if forwarded.relayed {
+                        self.stop_forwarding(forwarded.port, window, cx);
+                    }
+                } else {
+                    cx.open_url(&format!("http://localhost:{}", forwarded.port));
+                    self.dismissed(window, cx);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.modal.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let item = ListItem::new(ix)
+            .inset(true)
+            .spacing(ListItemSpacing::Sparse)
+            .toggle_state(selected);
+        Some(match self.entries.get(ix).copied()? {
+            PortEntry::Forward(port) => item
+                .start_slot(
+                    Icon::new(IconName::Plus)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new(format!("Forward Port {port}"))),
+            PortEntry::Forwarded(forwarded) => item
+                .start_slot(
+                    Icon::new(IconName::Public)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Label::new(format!("localhost:{}", forwarded.port)))
+                        .when(!forwarded.relayed, |this| {
+                            this.child(
+                                Label::new("Published by the container engine")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        }),
+                )
+                .when(forwarded.relayed, |this| {
+                    this.end_slot(
+                        IconButton::new(("stop-forwarding", ix), IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Stop Forwarding"))
+                            .on_click(cx.listener(move |picker, _, window, cx| {
+                                cx.stop_propagation();
+                                picker.delegate.stop_forwarding(forwarded.port, window, cx);
+                            })),
+                    )
+                    .show_end_slot_on_hover()
+                }),
+        })
+    }
+
+    fn render_footer(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        let entry = self.entries.get(self.selected_index).copied()?;
+        let focus_handle = self.modal.upgrade()?.focus_handle(cx);
+        let confirm_label = match entry {
+            PortEntry::Forward(_) => "Forward",
+            PortEntry::Forwarded(_) => "Open in Browser",
+        };
+        let can_stop = matches!(entry, PortEntry::Forwarded(forwarded) if forwarded.relayed);
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .gap_0p5()
+                .justify_end()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .when(can_stop, |this| {
+                    this.child(
+                        Button::new("stop-forwarding-port", "Stop Forwarding")
+                            .key_binding(
+                                KeyBinding::for_action_in(
+                                    &menu::SecondaryConfirm,
+                                    &focus_handle,
+                                    cx,
+                                )
+                                .map(|binding| binding.size(rems_from_px(12_f32))),
+                            )
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("confirm-port", confirm_label)
+                        .key_binding(
+                            KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
+                                .map(|binding| binding.size(rems_from_px(12_f32))),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(menu::Confirm.boxed_clone(), cx)
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}

@@ -30,8 +30,8 @@ use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform, SshConnectionOptions, WslConnectionOptions,
+    ForwardedPort, RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions,
+    RemoteOs, RemotePlatform, SshConnectionOptions, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
@@ -140,7 +140,21 @@ pub(crate) struct DockerExecConnection {
     path_style: Option<PathStyle>,
     shell: String,
     shutdown_action: ShutdownAction,
+    forward_ports: Vec<u16>,
+    port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
+    executor: BackgroundExecutor,
 }
+
+#[derive(Default)]
+struct PortForwards {
+    /// The tasks relaying connections, by port.
+    relayed: BTreeMap<u16, Task<()>>,
+    /// The declared ports that something else serves on this machine.
+    served_locally: std::collections::BTreeSet<u16>,
+}
+
+/// How long a forwarded connection waits for the port to accept it.
+const PORT_FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What happens to the container once the last project using it is closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +197,9 @@ impl DockerExecConnection {
             path_style: None,
             shell: "sh".to_owned(),
             shutdown_action: ShutdownAction::None,
+            forward_ports: Vec::new(),
+            port_forwards: Default::default(),
+            executor: cx.background_executor().clone(),
         };
         let (release_channel, version, commit) = cx.update(|cx| {
             (
@@ -228,6 +245,7 @@ impl DockerExecConnection {
             )
             .await?,
         );
+        this.start_port_forwards().await;
 
         Ok(this)
     }
@@ -728,6 +746,7 @@ impl DockerExecConnection {
             serde_json::from_str(&inspect).context("reading the state of the dev container")?;
         let labels = container.config.labels.unwrap_or_default();
         self.shutdown_action = shutdown_action_from_labels(&labels);
+        self.forward_ports = forwarded_ports(&labels);
 
         let mut post_start_scripts = Vec::new();
         if !container.state.running {
@@ -780,6 +799,43 @@ impl DockerExecConnection {
             }
             Ok(())
         })
+    }
+
+    /// The local command whose standard input and output are a connection to
+    /// `port` in the container.
+    fn port_forward_command(&self, port: u16) -> Result<CommandTemplate> {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let (_, proxy) = self
+            .tcp_proxy_commands(
+                address,
+                PORT_FORWARD_CONNECT_TIMEOUT.as_millis() as u64,
+                None,
+                &[],
+            )?
+            .context("the remote server cannot proxy TCP connections")?;
+        self.build_command(
+            Some(proxy.program),
+            &proxy.args,
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )
+    }
+
+    /// Makes the ports the container asks to forward reachable on this
+    /// machine. A port that cannot be listened on is taken to be served
+    /// already, as it is when a container engine running here publishes it.
+    async fn start_port_forwards(&self) {
+        for port in &self.forward_ports {
+            match self.forward_port(*port).await {
+                Ok(()) => log::info!("Forwarding port {port} of the dev container"),
+                Err(error) => {
+                    log::info!("Not forwarding port {port}: {error:#}");
+                    self.port_forwards.lock().served_locally.insert(*port);
+                }
+            }
+        }
     }
 
     async fn run_docker_command(
@@ -1059,6 +1115,52 @@ impl RemoteConnection for DockerExecConnection {
         .boxed()
     }
 
+    fn forwarded_ports(&self) -> Vec<ForwardedPort> {
+        let port_forwards = self.port_forwards.lock();
+        let mut forwarded_ports: Vec<ForwardedPort> = port_forwards
+            .relayed
+            .keys()
+            .map(|port| (*port, true))
+            .chain(
+                port_forwards
+                    .served_locally
+                    .iter()
+                    .map(|port| (*port, false)),
+            )
+            .map(|(port, relayed)| ForwardedPort { port, relayed })
+            .collect();
+        forwarded_ports.sort_by_key(|forwarded| forwarded.port);
+        forwarded_ports
+    }
+
+    fn forward_port(&self, port: u16) -> futures::future::BoxFuture<'static, Result<()>> {
+        let proxy_command = self.port_forward_command(port);
+        let port_forwards = self.port_forwards.clone();
+        let executor = self.executor.clone();
+        async move {
+            let proxy_command = proxy_command?;
+            anyhow::ensure!(
+                !port_forwards.lock().relayed.contains_key(&port),
+                "port {port} is already forwarded"
+            );
+            let listener = smol::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .with_context(|| format!("listening on local port {port}"))?;
+            let mut port_forwards = port_forwards.lock();
+            port_forwards.served_locally.remove(&port);
+            port_forwards.relayed.insert(
+                port,
+                executor.spawn(forward_connections(listener, proxy_command)),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn stop_forwarding_port(&self, port: u16) {
+        self.port_forwards.lock().relayed.remove(&port);
+    }
+
     fn has_been_killed(&self) -> bool {
         self.host
             .as_ref()
@@ -1277,6 +1379,95 @@ struct ContainerMount {
     source: String,
     #[serde(default)]
     destination: String,
+}
+
+/// Serves every connection made to `listener` with a new process built from
+/// `proxy_command`, whose standard input and output are the two directions of
+/// the connection.
+async fn forward_connections(listener: smol::net::TcpListener, proxy_command: CommandTemplate) {
+    let mut connections = futures::stream::FuturesUnordered::new();
+    loop {
+        futures::select! {
+            connection = listener.accept().fuse() => match connection {
+                Ok((stream, _)) => {
+                    connections.push(pipe_through_command(stream, proxy_command.clone()));
+                }
+                Err(error) => {
+                    log::warn!("Stopped forwarding a port: {error}");
+                    return;
+                }
+            },
+            result = connections.select_next_some() => {
+                if let Err(error) = result {
+                    log::debug!("Forwarded connection ended: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+async fn pipe_through_command(
+    stream: smol::net::TcpStream,
+    proxy_command: CommandTemplate,
+) -> Result<()> {
+    let mut command = util::command::new_command(&proxy_command.program);
+    command
+        .args(&proxy_command.args)
+        .envs(&proxy_command.env)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut process = command.spawn()?;
+    let mut process_input = process.stdin.take().context("proxy has no input")?;
+    let process_output = process.stdout.take().context("proxy has no output")?;
+    let (incoming, mut outgoing) = (stream.clone(), stream.clone());
+
+    let upload = async {
+        futures::io::copy(incoming, &mut process_input).await?;
+        // Tells the proxy that the client is done sending, while it may still
+        // have a reply to deliver.
+        futures::AsyncWriteExt::close(&mut process_input).await?;
+        anyhow::Ok(())
+    };
+    let download = async {
+        futures::io::copy(process_output, &mut outgoing).await?;
+        // The other end hung up: stop waiting for the client to do the same.
+        stream.shutdown(std::net::Shutdown::Both)?;
+        anyhow::Ok(())
+    };
+    let (upload, download) = futures::future::join(upload, download).await;
+    upload.and(download)
+}
+
+/// The ports of the container that its metadata asks to make available
+/// locally. Ports of other Docker Compose services, written `service:port`,
+/// are not reachable through the container and are left out.
+fn forwarded_ports(labels: &HashMap<String, String>) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for entry in metadata_entries(labels) {
+        let Some(forward_ports) = entry.get("forwardPorts").and_then(|ports| ports.as_array())
+        else {
+            continue;
+        };
+        for forward_port in forward_ports {
+            let port = match forward_port {
+                serde_json::Value::Number(port) => {
+                    port.as_u64().and_then(|port| u16::try_from(port).ok())
+                }
+                serde_json::Value::String(port) => {
+                    port.strip_prefix("localhost:").unwrap_or(port).parse().ok()
+                }
+                _ => None,
+            };
+            if let Some(port) = port
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+        }
+    }
+    ports
 }
 
 /// The entries of the dev container metadata a container was created with.
@@ -2256,6 +2447,176 @@ exit 0"#,
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pipes_local_connections_through_the_proxy_command() -> Result<()> {
+        use futures::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(directory.path(), "exec cat")?;
+        let proxy_command = CommandTemplate {
+            program: docker_cli.clone(),
+            args: vec!["exec".to_string(), "tcp".to_string()],
+            env: HashMap::default(),
+        };
+
+        let echoed = smol::block_on(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let forwarding = forward_connections(listener, proxy_command).fuse();
+            let client = async {
+                let mut replies = Vec::new();
+                for message in ["first", "second"] {
+                    let mut stream = smol::net::TcpStream::connect(address).await?;
+                    stream.write_all(message.as_bytes()).await?;
+                    let mut reply = vec![0; message.len()];
+                    stream.read_exact(&mut reply).await?;
+                    replies.push(String::from_utf8(reply)?);
+                }
+                anyhow::Ok(replies)
+            }
+            .fuse();
+            futures::pin_mut!(forwarding, client);
+            futures::select! {
+                _ = forwarding => anyhow::bail!("stopped accepting connections"),
+                replies = client => replies,
+            }
+        })?;
+
+        assert_eq!(echoed, ["first", "second"]);
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(calls, ["exec\ntcp\n", "exec\ntcp\n"]);
+        Ok(())
+    }
+
+    #[test]
+    fn forwards_the_ports_declared_by_the_container_metadata() {
+        let labels = HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            r#"[
+                { "forwardPorts": [3000, "localhost:9229"] },
+                { "id": "feature" },
+                { "forwardPorts": ["db:5432", 3000, "8080", 70000, "not a port"] }
+            ]"#
+            .to_string(),
+        )]);
+
+        assert_eq!(forwarded_ports(&labels), [3000, 9229, 8080]);
+        assert_eq!(forwarded_ports(&HashMap::default()), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn forwards_a_port_with_the_proxy_of_the_remote_server() -> Result<()> {
+        let proxy_command = hosted_connection(false).port_forward_command(3000)?;
+
+        assert_eq!(proxy_command.program, "host-shell");
+        assert_eq!(
+            proxy_command.args,
+            [
+                "--no-tty",
+                "--",
+                "docker",
+                "exec",
+                "-u",
+                "user",
+                "-i",
+                "container_id",
+                "/tmp/zed/remote-server",
+                "tcp",
+                "127.0.0.1:3000",
+                "10000"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forwards_and_stops_forwarding_ports_on_demand() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        let free_port = |taken: &[u16]| -> Result<u16> {
+            loop {
+                let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                    .local_addr()?
+                    .port();
+                if !taken.contains(&port) {
+                    return Ok(port);
+                }
+            }
+        };
+        let first_port = free_port(&[])?;
+        let second_port = free_port(&[first_port])?;
+
+        smol::block_on(connection.forward_port(second_port))?;
+        smol::block_on(connection.forward_port(first_port))?;
+        let mut expected_ports = vec![first_port, second_port];
+        expected_ports.sort();
+        let relayed_ports = |connection: &DockerExecConnection| -> Vec<u16> {
+            connection
+                .forwarded_ports()
+                .into_iter()
+                .filter(|forwarded| forwarded.relayed)
+                .map(|forwarded| forwarded.port)
+                .collect()
+        };
+        assert_eq!(relayed_ports(&connection), expected_ports);
+
+        let error = smol::block_on(connection.forward_port(first_port))
+            .expect_err("the port is already forwarded");
+        assert!(
+            format!("{error:#}").contains(&first_port.to_string()),
+            "{error:#}"
+        );
+
+        connection.stop_forwarding_port(second_port);
+        // Lets the cancelled task release its listener.
+        dispatcher.run_until_parked();
+        assert_eq!(relayed_ports(&connection), [first_port]);
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", second_port)).is_ok(),
+            "the local port is free again"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relays_the_declared_ports_that_are_not_served_locally() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        // Stands for a port the container engine already publishes here.
+        let published = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let published_port = published.local_addr()?.port();
+        let unpublished_port = loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port();
+            if port != published_port {
+                break port;
+            }
+        };
+        connection.forward_ports = vec![published_port, unpublished_port];
+
+        smol::block_on(connection.start_port_forwards());
+
+        let mut expected_ports = vec![
+            ForwardedPort {
+                port: published_port,
+                relayed: false,
+            },
+            ForwardedPort {
+                port: unpublished_port,
+                relayed: true,
+            },
+        ];
+        expected_ports.sort_by_key(|forwarded| forwarded.port);
+        assert_eq!(connection.forwarded_ports(), expected_ports);
+        Ok(())
+    }
+
     #[test]
     fn is_killed_together_with_its_host() {
         assert!(!connection(&[]).has_been_killed());
@@ -2286,6 +2647,9 @@ exit 0"#,
             path_style: None,
             shell: "/bin/sh".to_string(),
             shutdown_action: ShutdownAction::None,
+            forward_ports: Vec::new(),
+            port_forwards: Default::default(),
+            executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }
     }
 

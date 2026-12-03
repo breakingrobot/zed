@@ -4955,6 +4955,7 @@ dependencies = [
  "log",
  "menu",
  "picker",
+ "remote",
  "serde",
  "ui",
  "util",
