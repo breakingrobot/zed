@@ -48,6 +48,10 @@ pub(crate) struct DevContainerFeatureJson {
     pub(crate) post_create_command: Option<Value>,
     pub(crate) post_start_command: Option<Value>,
     pub(crate) post_attach_command: Option<Value>,
+    /// The Features this one needs, with the options to install them with
+    /// when nothing else asks for them.
+    #[serde(default)]
+    pub(crate) depends_on: HashMap<String, FeatureOptions>,
     /// The Features this one is installed after, when they are installed too.
     #[serde(default)]
     pub(crate) installs_after: Vec<String>,

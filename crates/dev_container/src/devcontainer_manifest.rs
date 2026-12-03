@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Debug,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -443,6 +443,105 @@ impl DevContainerManifest {
         }
     }
 
+    /// Puts the content of a Feature in `feature_dir` and reads what the
+    /// Feature declares about itself.
+    async fn fetch_feature(
+        &self,
+        feature_ref: &str,
+        feature_dir: &PathBuf,
+    ) -> Result<DevContainerFeatureJson, DevContainerError> {
+        self.fs.create_dir(&feature_dir).await.map_err(|e| {
+            log::error!(
+                "Failed to create feature directory for {}: {e}",
+                feature_ref
+            );
+            DevContainerError::FilesystemError
+        })?;
+
+        if is_local_feature_ref(feature_ref) {
+            self.copy_local_feature(feature_ref, &feature_dir).await?;
+        } else {
+            let oci_ref = parse_oci_feature_ref(feature_ref).ok_or_else(|| {
+                log::error!(
+                    "Feature '{}' is not a supported OCI feature reference",
+                    feature_ref
+                );
+                DevContainerError::DevContainerParseFailed
+            })?;
+            let TokenResponse { token } =
+                get_oci_token(&oci_ref.registry, &oci_ref.path, &self.http_client)
+                    .await
+                    .map_err(|e| {
+                        log::error!("Failed to get OCI token for feature '{}': {e}", feature_ref);
+                        DevContainerError::ResourceFetchFailed
+                    })?;
+            let manifest = get_oci_manifest(
+                &oci_ref.registry,
+                &oci_ref.path,
+                &token,
+                &self.http_client,
+                &oci_ref.version,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                log::error!(
+                    "Failed to fetch OCI manifest for feature '{}': {e}",
+                    feature_ref
+                );
+                DevContainerError::ResourceFetchFailed
+            })?;
+            let digest = &manifest
+                .layers
+                .first()
+                .ok_or_else(|| {
+                    log::error!(
+                        "OCI manifest for feature '{}' contains no layers",
+                        feature_ref
+                    );
+                    DevContainerError::ResourceFetchFailed
+                })?
+                .digest;
+            download_oci_tarball(
+                &token,
+                &oci_ref.registry,
+                &oci_ref.path,
+                digest,
+                "application/vnd.devcontainers.layer.v1+tar",
+                &feature_dir,
+                &self.http_client,
+                &self.fs,
+                None,
+            )
+            .await?;
+        }
+
+        let feature_json_path = &feature_dir.join("devcontainer-feature.json");
+        if !self.fs.is_file(feature_json_path).await {
+            let message = format!(
+                "No devcontainer-feature.json found in {:?}, no defaults to apply",
+                feature_json_path
+            );
+            log::error!("{message}");
+            return Err(DevContainerError::ResourceFetchFailed);
+        }
+
+        let contents = self.fs.load(&feature_json_path).await.map_err(|e| {
+            log::error!("error reading devcontainer-feature.json: {:?}", e);
+            DevContainerError::FilesystemError
+        })?;
+
+        let contents_parsed = self.parse_nonremote_vars_for_content(&contents)?;
+
+        let feature_json: DevContainerFeatureJson = serde_json_lenient::from_value(contents_parsed)
+            .map_err(|e| {
+                log::error!("Failed to parse devcontainer-feature.json: {e}");
+                DevContainerError::ResourceFetchFailed
+            })?;
+
+        Ok(feature_json)
+    }
+
     async fn copy_local_feature(
         &self,
         feature_ref: &str,
@@ -581,105 +680,41 @@ impl DevContainerManifest {
             .collect();
         enabled_features.sort_by_key(|(feature_ref, _)| feature_ref.as_str());
 
-        let mut fetched_features = Vec::new();
-        for (index, (feature_ref, options)) in enabled_features.into_iter().enumerate() {
-            let feature_id = extract_feature_id(feature_ref);
-            let feature_dir = build_info
-                .features_content_dir
-                .join(format!("{feature_id}_fetched_{index}"));
+        let mut pending_features: VecDeque<(String, FeatureOptions)> = enabled_features
+            .into_iter()
+            .map(|(feature_ref, options)| (feature_ref.clone(), options.clone()))
+            .collect();
+        let mut fetched_features: Vec<
+            Option<(String, FeatureOptions, PathBuf, DevContainerFeatureJson)>,
+        > = Vec::new();
+        while let Some((feature_ref, options)) = pending_features.pop_front() {
+            let feature_dir = build_info.features_content_dir.join(format!(
+                "{}_fetched_{}",
+                extract_feature_id(&feature_ref),
+                fetched_features.len()
+            ));
+            let feature_json = self.fetch_feature(&feature_ref, &feature_dir).await?;
 
-            self.fs.create_dir(&feature_dir).await.map_err(|e| {
-                log::error!(
-                    "Failed to create feature directory for {}: {e}",
-                    feature_ref
-                );
-                DevContainerError::FilesystemError
-            })?;
-
-            if is_local_feature_ref(feature_ref) {
-                self.copy_local_feature(feature_ref, &feature_dir).await?;
-            } else {
-                let oci_ref = parse_oci_feature_ref(feature_ref).ok_or_else(|| {
-                    log::error!(
-                        "Feature '{}' is not a supported OCI feature reference",
-                        feature_ref
-                    );
-                    DevContainerError::DevContainerParseFailed
-                })?;
-                let TokenResponse { token } =
-                    get_oci_token(&oci_ref.registry, &oci_ref.path, &self.http_client)
-                        .await
-                        .map_err(|e| {
-                            log::error!(
-                                "Failed to get OCI token for feature '{}': {e}",
-                                feature_ref
-                            );
-                            DevContainerError::ResourceFetchFailed
-                        })?;
-                let manifest = get_oci_manifest(
-                    &oci_ref.registry,
-                    &oci_ref.path,
-                    &token,
-                    &self.http_client,
-                    &oci_ref.version,
-                    None,
-                )
-                .await
-                .map_err(|e| {
-                    log::error!(
-                        "Failed to fetch OCI manifest for feature '{}': {e}",
-                        feature_ref
-                    );
-                    DevContainerError::ResourceFetchFailed
-                })?;
-                let digest = &manifest
-                    .layers
-                    .first()
-                    .ok_or_else(|| {
-                        log::error!(
-                            "OCI manifest for feature '{}' contains no layers",
-                            feature_ref
-                        );
-                        DevContainerError::ResourceFetchFailed
-                    })?
-                    .digest;
-                download_oci_tarball(
-                    &token,
-                    &oci_ref.registry,
-                    &oci_ref.path,
-                    digest,
-                    "application/vnd.devcontainers.layer.v1+tar",
-                    &feature_dir,
-                    &self.http_client,
-                    &self.fs,
-                    None,
-                )
-                .await?;
+            // A Feature brings along the Features it depends on, unless the
+            // configuration or another Feature already did.
+            for (dependency_ref, dependency_options) in &feature_json.depends_on {
+                let is_dependency = |known_ref: &str| {
+                    feature_ref_without_version(known_ref)
+                        == feature_ref_without_version(dependency_ref)
+                };
+                let is_known = is_dependency(&feature_ref)
+                    || pending_features
+                        .iter()
+                        .any(|(pending_ref, _)| is_dependency(pending_ref))
+                    || fetched_features
+                        .iter()
+                        .flatten()
+                        .any(|(fetched_ref, _, _, _)| is_dependency(fetched_ref));
+                if !is_known {
+                    pending_features
+                        .push_back((dependency_ref.clone(), dependency_options.clone()));
+                }
             }
-
-            let feature_json_path = &feature_dir.join("devcontainer-feature.json");
-            if !self.fs.is_file(feature_json_path).await {
-                let message = format!(
-                    "No devcontainer-feature.json found in {:?}, no defaults to apply",
-                    feature_json_path
-                );
-                log::error!("{message}");
-                return Err(DevContainerError::ResourceFetchFailed);
-            }
-
-            let contents = self.fs.load(&feature_json_path).await.map_err(|e| {
-                log::error!("error reading devcontainer-feature.json: {:?}", e);
-                DevContainerError::FilesystemError
-            })?;
-
-            let contents_parsed = self.parse_nonremote_vars_for_content(&contents)?;
-
-            let feature_json: DevContainerFeatureJson =
-                serde_json_lenient::from_value(contents_parsed).map_err(|e| {
-                    log::error!("Failed to parse devcontainer-feature.json: {e}");
-                    DevContainerError::ResourceFetchFailed
-                })?;
-
             fetched_features.push(Some((feature_ref, options, feature_dir, feature_json)));
         }
 
@@ -688,7 +723,13 @@ impl DevContainerManifest {
                 .iter()
                 .flatten()
                 .map(|(feature_ref, _, _, feature_json)| {
-                    (feature_ref.as_str(), feature_json.installs_after.as_slice())
+                    let installed_first = feature_json
+                        .depends_on
+                        .keys()
+                        .chain(&feature_json.installs_after)
+                        .cloned()
+                        .collect();
+                    (feature_ref.as_str(), installed_first)
                 })
                 .collect::<Vec<_>>(),
             dev_container
@@ -704,7 +745,7 @@ impl DevContainerManifest {
             else {
                 continue;
             };
-            let feature_id = extract_feature_id(feature_ref);
+            let feature_id = extract_feature_id(&feature_ref);
             let consecutive_id = format!("{}_{}", feature_id, index);
             let feature_dir = build_info.features_content_dir.join(&consecutive_id);
             self.fs
@@ -725,10 +766,10 @@ impl DevContainerManifest {
             log::debug!("Prepared feature content for '{}'", feature_ref);
 
             let env_content = feature_manifest
-                .write_feature_env(&self.fs, options)
+                .write_feature_env(&self.fs, &options)
                 .await?;
 
-            let wrapper_content = generate_install_wrapper(feature_ref, feature_id, &env_content)?;
+            let wrapper_content = generate_install_wrapper(&feature_ref, feature_id, &env_content)?;
 
             self.fs
                 .write(
@@ -3245,7 +3286,10 @@ fn get_ent_passwd_shell_command(user: &str) -> String {
 /// the lexicographic order of their references.
 ///
 /// See: https://containers.dev/implementors/features/#installation-order
-fn feature_install_order(features: &[(&str, &[String])], override_order: &[String]) -> Vec<usize> {
+fn feature_install_order(
+    features: &[(&str, Vec<String>)],
+    override_order: &[String],
+) -> Vec<usize> {
     let priority = |feature_ref: &str| {
         override_order
             .iter()
@@ -7512,6 +7556,88 @@ chmod +x ./install.sh
             })
             .collect();
         assert_eq!(installed, ["beta", "gamma", "alpha"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_the_features_that_features_depend_on(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-dependencies-test",
+                "image": "test_image:latest",
+                "features": { "./app": {}, "./base": { "flavor": "configured" } }
+            }"#,
+        )
+        .await
+        .unwrap();
+        let feature = |id: &str, depends_on: serde_json::Value| {
+            serde_json::json!({
+                "devcontainer-feature.json": serde_json::json!({
+                    "id": id,
+                    "version": "1.0.0",
+                    "options": { "flavor": { "type": "string", "default": "plain" } },
+                    "dependsOn": depends_on,
+                    "onCreateCommand": format!("echo {id}"),
+                })
+                .to_string(),
+                "install.sh": "#!/bin/sh\nset -e",
+            })
+        };
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({
+                    "app": feature("app", serde_json::json!({
+                        "./runtime": { "flavor": "required" },
+                        "./base": {},
+                    })),
+                    "base": feature("base", serde_json::json!({})),
+                    "runtime": feature("runtime", serde_json::json!({ "./toolchain": {} })),
+                    "toolchain": feature("toolchain", serde_json::json!({})),
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let installed: Vec<String> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exec| {
+                let script = exec._inner_command.get_args().last()?.to_string_lossy();
+                Some(script.strip_prefix("echo ")?.to_string())
+            })
+            .collect();
+        assert_eq!(installed, ["base", "toolchain", "runtime", "app"]);
+
+        let mut options = Vec::new();
+        for path in test_dependencies.fs.files() {
+            if path.ends_with("devcontainer-features.env") {
+                let feature = path.parent().unwrap().file_name().unwrap();
+                options.push((
+                    feature.to_string_lossy().into_owned(),
+                    test_dependencies.fs.load(&path).await.unwrap(),
+                ));
+            }
+        }
+        options.sort();
+        assert_eq!(
+            options,
+            [
+                ("app_3".to_string(), "FLAVOR=plain\n".to_string()),
+                ("base_0".to_string(), "FLAVOR=configured\n".to_string()),
+                ("runtime_2".to_string(), "FLAVOR=required\n".to_string()),
+                ("toolchain_1".to_string(), "FLAVOR=plain\n".to_string()),
+            ]
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
