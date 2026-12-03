@@ -25,7 +25,7 @@ use util::{
 
 use futures::channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
 use futures::future::{self, Either};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt as _, StreamExt, TryStreamExt};
 use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
@@ -1026,21 +1026,37 @@ impl RemoteConnection for DockerExecConnection {
         Ok(())
     }
 
-    async fn close(&self) -> Result<()> {
-        match &self.shutdown_action {
-            ShutdownAction::None => {}
-            ShutdownAction::StopContainer => {
-                self.run_docker_command("stop", &[&self.connection_options.container_id])
-                    .await
-                    .context("stopping the dev container")?;
-            }
-            ShutdownAction::StopCompose { project } => {
-                self.run_docker_command("compose", &["-p", project, "stop"])
-                    .await
-                    .context("stopping the services of the dev container")?;
-            }
+    fn close(&self) -> futures::future::BoxFuture<'static, Result<()>> {
+        let (arguments, failure) = match &self.shutdown_action {
+            ShutdownAction::None => return future::ready(Ok(())).boxed(),
+            ShutdownAction::StopContainer => (
+                vec![
+                    "stop".to_string(),
+                    self.connection_options.container_id.clone(),
+                ],
+                "stopping the dev container",
+            ),
+            ShutdownAction::StopCompose { project } => (
+                vec![
+                    "compose".to_string(),
+                    "-p".to_string(),
+                    project.clone(),
+                    "stop".to_string(),
+                ],
+                "stopping the services of the dev container",
+            ),
+        };
+        let command = new_docker_command(self.docker_cli(), self.host.as_ref(), arguments);
+        async move {
+            let output = command?.output().await.context(failure)?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{failure}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
         }
-        Ok(())
+        .boxed()
     }
 
     fn has_been_killed(&self) -> bool {

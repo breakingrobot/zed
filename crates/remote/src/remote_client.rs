@@ -1565,8 +1565,8 @@ pub trait RemoteConnection: Send + Sync {
     ) -> Task<Result<()>>;
     async fn kill(&self) -> Result<()>;
     /// Called once the last project using this connection is closed.
-    async fn close(&self) -> Result<()> {
-        Ok(())
+    fn close(&self) -> BoxFuture<'static, Result<()>> {
+        futures::future::ready(Ok(())).boxed()
     }
     fn has_been_killed(&self) -> bool;
     fn shares_network_interface(&self) -> bool {
