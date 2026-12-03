@@ -16,7 +16,8 @@ use walkdir::WalkDir;
 use worktree::Snapshot;
 
 use crate::{
-    DevContainerContext, DevContainerFeature, DevContainerHost, DevContainerTemplate,
+    DevContainerBuildMode, DevContainerContext, DevContainerFeature, DevContainerHost,
+    DevContainerTemplate,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository, get_latest_oci_manifest, get_oci_token, ghcr_registry,
@@ -340,6 +341,8 @@ async fn start_dev_container_on_host(
             use_podman: context.use_podman,
             use_buildkit: context.use_buildkit,
             engine: context.engine.clone(),
+            rebuild: context.build_mode != DevContainerBuildMode::Reuse,
+            rebuild_without_cache: context.build_mode == DevContainerBuildMode::RebuildWithoutCache,
         })
         .await
         .map_err(|error| {

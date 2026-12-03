@@ -38,7 +38,7 @@ pub use remote_servers::RemoteServerProjects;
 use settings::{DefaultOpenBehavior, Settings, WorktreeId};
 use workspace::{OpenPathPromptMode, ProjectGroupKey};
 
-use dev_container::{DevContainerContext, find_devcontainer_configs};
+use dev_container::{DevContainerBuildMode, DevContainerContext, find_devcontainer_configs};
 use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing,
     ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
@@ -52,7 +52,9 @@ use workspace::{
     SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
     notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
-use zed_actions::{OpenDevContainer, OpenRecent, OpenRemote};
+use zed_actions::{
+    OpenDevContainer, OpenRecent, OpenRemote, RebuildDevContainer, RebuildDevContainerWithoutCache,
+};
 
 actions!(
     recent_projects,
@@ -203,6 +205,48 @@ pub(crate) fn default_open_in_new_window(cx: &App) -> bool {
         workspace::WorkspaceSettings::get_global(cx).default_open_behavior,
         DefaultOpenBehavior::NewWindow
     )
+}
+
+fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
+    with_active_or_new_workspace(cx, move |workspace, window, cx| {
+        if !dev_container::supports_dev_containers(workspace.project().read(cx), cx) {
+            cx.spawn_in(window, async move |_, cx| {
+                cx.prompt(
+                    gpui::PromptLevel::Critical,
+                    "Cannot open a Dev Container from this project",
+                    None,
+                    &["OK"],
+                )
+                .await
+                .ok();
+            })
+            .detach();
+            return;
+        }
+
+        let fs = workspace.project().read(cx).fs().clone();
+        let configs = find_devcontainer_configs(workspace.project().read(cx), cx);
+        let app_state = workspace.app_state().clone();
+        let dev_container_context =
+            DevContainerContext::from_project(workspace.project().read(cx), cx).map(
+                |mut context| {
+                    context.build_mode = build_mode;
+                    context
+                },
+            );
+        let handle = cx.entity().downgrade();
+        workspace.toggle_modal(window, cx, |window, cx| {
+            RemoteServerProjects::new_dev_container(
+                fs,
+                configs,
+                app_state,
+                dev_container_context,
+                window,
+                handle,
+                cx,
+            )
+        });
+    });
 }
 
 pub fn init(cx: &mut App) {
@@ -428,40 +472,13 @@ pub fn init(cx: &mut App) {
     cx.observe_new(DisconnectedOverlay::register).detach();
 
     cx.on_action(|_: &OpenDevContainer, cx| {
-        with_active_or_new_workspace(cx, move |workspace, window, cx| {
-            if !dev_container::supports_dev_containers(workspace.project().read(cx), cx) {
-                cx.spawn_in(window, async move |_, cx| {
-                    cx.prompt(
-                        gpui::PromptLevel::Critical,
-                        "Cannot open a Dev Container from this project",
-                        None,
-                        &["OK"],
-                    )
-                    .await
-                    .ok();
-                })
-                .detach();
-                return;
-            }
-
-            let fs = workspace.project().read(cx).fs().clone();
-            let configs = find_devcontainer_configs(workspace.project().read(cx), cx);
-            let app_state = workspace.app_state().clone();
-            let dev_container_context =
-                DevContainerContext::from_project(workspace.project().read(cx), cx);
-            let handle = cx.entity().downgrade();
-            workspace.toggle_modal(window, cx, |window, cx| {
-                RemoteServerProjects::new_dev_container(
-                    fs,
-                    configs,
-                    app_state,
-                    dev_container_context,
-                    window,
-                    handle,
-                    cx,
-                )
-            });
-        });
+        open_dev_container_modal(DevContainerBuildMode::Reuse, cx)
+    });
+    cx.on_action(|_: &RebuildDevContainer, cx| {
+        open_dev_container_modal(DevContainerBuildMode::Rebuild, cx)
+    });
+    cx.on_action(|_: &RebuildDevContainerWithoutCache, cx| {
+        open_dev_container_modal(DevContainerBuildMode::RebuildWithoutCache, cx)
     });
 
     // Subscribe to worktree additions to suggest opening the project in a dev container

@@ -8,7 +8,7 @@ use crate::{
 mod filter;
 
 use dev_container::{
-    DevContainerConfig, DevContainerContext, find_devcontainer_configs,
+    DevContainerBuildMode, DevContainerConfig, DevContainerContext, find_devcontainer_configs,
     start_dev_container_with_config,
 };
 use editor::Editor;
@@ -64,6 +64,7 @@ pub struct RemoteServerProjects {
     ssh_config_servers: BTreeSet<SharedString>,
     create_new_window: bool,
     dev_container_picker: Option<Entity<Picker<DevContainerPickerDelegate>>>,
+    dev_container_build_mode: DevContainerBuildMode,
     _subscriptions: Vec<Subscription>,
     allow_dismissal: bool,
 }
@@ -260,7 +261,7 @@ impl PickerDelegate for DevContainerPickerDelegate {
             .update(cx, move |modal, cx| {
                 if secondary {
                     modal.edit_in_dev_container_json(selected_config.clone(), window, cx);
-                } else if let Some((app_state, context)) = modal
+                } else if let Some((app_state, mut context)) = modal
                     .workspace
                     .read_with(cx, |workspace, cx| {
                         let app_state = workspace.app_state().clone();
@@ -271,6 +272,7 @@ impl PickerDelegate for DevContainerPickerDelegate {
                     .ok()
                     .flatten()
                 {
+                    context.build_mode = modal.dev_container_build_mode;
                     modal.open_dev_container(selected_config, app_state, context, window, cx);
                     modal.view_in_progress_dev_container(window, cx);
                 } else {
@@ -1454,6 +1456,10 @@ impl RemoteServerProjects {
             cx,
         );
 
+        if let Some(context) = &dev_container_context {
+            this.dev_container_build_mode = context.build_mode;
+        }
+
         if configs.len() > 1 {
             let delegate = DevContainerPickerDelegate::new(configs, cx.weak_entity());
             this.dev_container_picker =
@@ -1552,6 +1558,7 @@ impl RemoteServerProjects {
             ssh_config_servers: BTreeSet::new(),
             create_new_window,
             dev_container_picker: None,
+            dev_container_build_mode: DevContainerBuildMode::default(),
             _subscriptions: vec![settings_subscription, dismiss_subscription],
             allow_dismissal: true,
         }

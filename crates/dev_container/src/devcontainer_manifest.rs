@@ -13,7 +13,7 @@ use http_client::HttpClient;
 use util::{ResultExt, command::Command, paths::normalize_path};
 
 use crate::{
-    DevContainerConfig, DevContainerContext,
+    DevContainerBuildMode, DevContainerConfig, DevContainerContext,
     command_json::{CommandRunner, DefaultCommandRunner},
     devcontainer_api::{DevContainerError, DevContainerUp},
     devcontainer_json::{
@@ -61,6 +61,7 @@ struct DevContainerManifest {
     root_image: Option<DockerInspect>,
     features_build_info: Option<FeaturesBuildInfo>,
     features: Vec<FeatureManifest>,
+    build_mode: DevContainerBuildMode,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
 impl DevContainerManifest {
@@ -104,6 +105,7 @@ impl DevContainerManifest {
             local_environment: environment,
             config_directory: devcontainer_directory.to_path_buf(),
             file_name: file_name.to_string(),
+            build_mode: context.build_mode,
             root_image: None,
             features_build_info: None,
             features: Vec::new(),
@@ -1195,6 +1197,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     &docker_compose_resources.files,
                     &project_name,
                     compose_services.as_ref(),
+                    self.build_mode == DevContainerBuildMode::RebuildWithoutCache,
                 )
                 .await?;
             (
@@ -1294,6 +1297,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                         &docker_compose_resources.files,
                         &project_name,
                         compose_services.as_ref(),
+                        self.build_mode == DevContainerBuildMode::RebuildWithoutCache,
                     )
                     .await?;
 
@@ -1932,6 +1936,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             command.arg("build");
         }
 
+        if self.build_mode == DevContainerBuildMode::RebuildWithoutCache {
+            command.arg("--no-cache");
+        }
+
         // Build args matching the CLI reference implementation's `getFeaturesBuildOptions`
         if let Some(build_image) = &features_build_info.build_image {
             command.args([
@@ -2325,6 +2333,27 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             .as_ref()
             .map(|c| c.zed.extensions.clone())
             .unwrap_or_default()
+    }
+
+    /// Connects to the project's dev container, creating it when needed.
+    async fn up(&mut self) -> Result<DevContainerUp, DevContainerError> {
+        log::debug!("Checking for existing container");
+        if self.build_mode != DevContainerBuildMode::Reuse {
+            if let Some(existing_container) = self.check_for_existing_container().await? {
+                log::debug!("Removing existing container before rebuilding");
+                self.docker_client
+                    .remove_container(&existing_container.id)
+                    .await?;
+            }
+            return self.build_and_run().await;
+        }
+        if let Some(devcontainer) = self.check_for_existing_devcontainer().await? {
+            Ok(devcontainer)
+        } else {
+            log::debug!("Existing container not found. Building");
+
+            self.build_and_run().await
+        }
     }
 
     async fn build_and_run(&mut self) -> Result<DevContainerUp, DevContainerError> {
@@ -2762,17 +2791,7 @@ pub(crate) async fn spawn_dev_container(
         .dev_container()
         .validate_environment_names()?;
 
-    log::debug!("Checking for existing container");
-    if let Some(devcontainer) = devcontainer_manifest
-        .check_for_existing_devcontainer()
-        .await?
-    {
-        Ok(devcontainer)
-    } else {
-        log::debug!("Existing container not found. Building");
-
-        devcontainer_manifest.build_and_run().await
-    }
+    devcontainer_manifest.up().await
 }
 
 #[derive(Debug)]
@@ -3506,7 +3525,7 @@ mod test {
     #[cfg(not(target_os = "windows"))]
     use crate::devcontainer_json::LifecycleScript;
     use crate::{
-        DevContainerConfig, DevContainerContext,
+        DevContainerBuildMode, DevContainerConfig, DevContainerContext,
         command_json::CommandRunner,
         devcontainer_api::{DevContainerError, DevContainerUp},
         devcontainer_json::MountDefinition,
@@ -3630,6 +3649,7 @@ mod test {
             project_directory: SanitizedPath::cast_arc(project_path),
             use_podman: false,
             engine: None,
+            build_mode: Default::default(),
             use_buildkit: None,
             fs: fs.clone(),
             http_client: http_client.clone(),
@@ -5087,6 +5107,93 @@ chmod +x ./install.sh
     }
 
     #[gpui::test]
+    async fn test_rebuild_replaces_the_existing_container(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fake_docker = Arc::new(FakeDocker::new());
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            fake_docker.clone(),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{ "name": "cli-rebuild-test", "image": "test_image:latest" }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.build_mode = DevContainerBuildMode::Rebuild;
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        devcontainer_manifest.up().await.unwrap();
+
+        assert_eq!(
+            *fake_docker.removed_container_ids.lock().unwrap(),
+            ["found_docker_ps"]
+        );
+        let engine_commands = test_dependencies
+            .command_runner
+            .commands_by_program("docker");
+        assert!(
+            engine_commands.iter().any(|command| command
+                .args
+                .first()
+                .is_some_and(|argument| argument == "run")),
+            "a new container should have been started"
+        );
+    }
+
+    /// Rebuilds a Dockerfile-based dev container and returns the arguments of
+    /// the image build that the engine received.
+    #[cfg(not(target_os = "windows"))]
+    async fn rebuild_image_build_arguments(
+        cx: &mut TestAppContext,
+        build_mode: DevContainerBuildMode,
+    ) -> Vec<String> {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "name": "cli-rebuild-test", "build": { "dockerfile": "Dockerfile" } }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                "FROM mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm".to_string(),
+            )
+            .await
+            .unwrap();
+        devcontainer_manifest.build_mode = build_mode;
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        devcontainer_manifest.up().await.unwrap();
+
+        test_dependencies
+            .command_runner
+            .commands_by_program("docker")
+            .into_iter()
+            .find(|command| command.args.iter().any(|argument| argument == "build"))
+            .expect("the engine should have been asked to build an image")
+            .args
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_rebuild_without_cache_bypasses_the_layer_cache(cx: &mut TestAppContext) {
+        let arguments =
+            rebuild_image_build_arguments(cx, DevContainerBuildMode::RebuildWithoutCache).await;
+        assert!(arguments.contains(&"--no-cache".to_string()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_rebuild_keeps_the_layer_cache(cx: &mut TestAppContext) {
+        let arguments = rebuild_image_build_arguments(cx, DevContainerBuildMode::Rebuild).await;
+        assert!(!arguments.contains(&"--no-cache".to_string()));
+    }
+
+    #[gpui::test]
     async fn test_podman_respects_user_namespace_mappings_from_run_args(cx: &mut TestAppContext) {
         let arguments = engine_run_arguments(
             cx,
@@ -5618,6 +5725,87 @@ ENV DOCKER_BUILDKIT=1
                 .volumes
                 .contains_key("dind-var-lib-docker-42dad4b4ca7b8ced")
         )
+    }
+
+    #[gpui::test]
+    async fn test_rebuild_without_cache_bypasses_the_compose_build_cache(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        env_logger::try_init().ok();
+        let given_devcontainer_contents = r#"
+            {
+              "features": {
+                "ghcr.io/devcontainers/features/aws-cli:1": {},
+                "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+              },
+              "name": "Rust and PostgreSQL",
+              "dockerComposeFile": "docker-compose.yml",
+              "service": "app",
+              "runServices": ["db"],
+              "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}"
+            }
+            "#;
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, given_devcontainer_contents)
+                .await
+                .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/docker-compose.yml"),
+                r#"
+volumes:
+    postgres-data:
+
+services:
+    app:
+        build:
+            context: .
+            dockerfile: Dockerfile
+        volumes:
+            - ../..:/workspaces:cached
+        command: sleep infinity
+        network_mode: service:db
+
+    db:
+        image: postgres:14.1
+        restart: unless-stopped
+        volumes:
+            - postgres-data:/var/lib/postgresql/data
+                    "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                r#"
+FROM mcr.microsoft.com/devcontainers/rust:2-1-bookworm
+RUN apt-get update
+                "#
+                .trim()
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        devcontainer_manifest.build_mode = DevContainerBuildMode::RebuildWithoutCache;
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        devcontainer_manifest.up().await.unwrap();
+
+        assert_eq!(
+            *test_dependencies
+                .docker
+                .compose_builds_without_cache
+                .lock()
+                .unwrap(),
+            [true]
+        );
     }
 
     #[gpui::test]
@@ -7739,6 +7927,8 @@ RUN echo $RUBY_VERSION2
         /// Records the `services` argument passed to each `docker_compose_build`
         /// call so tests can assert which services were built.
         compose_build_services: Mutex<Vec<Option<Vec<String>>>>,
+        removed_container_ids: Mutex<Vec<String>>,
+        compose_builds_without_cache: Mutex<Vec<bool>>,
     }
 
     impl FakeDocker {
@@ -7750,6 +7940,8 @@ RUN echo $RUBY_VERSION2
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
+                removed_container_ids: Mutex::new(Vec::new()),
+                compose_builds_without_cache: Mutex::new(Vec::new()),
             }
         }
 
@@ -8084,7 +8276,12 @@ RUN echo $RUBY_VERSION2
             _config_files: &Vec<PathBuf>,
             _project_name: &str,
             _services: Option<&Vec<String>>,
+            no_cache: bool,
         ) -> Result<(), DevContainerError> {
+            self.compose_builds_without_cache
+                .lock()
+                .expect("should be available")
+                .push(no_cache);
             self.compose_build_services
                 .lock()
                 .expect("should be available")
@@ -8114,6 +8311,13 @@ RUN echo $RUBY_VERSION2
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
             Err(DevContainerError::DockerNotAvailable)
+        }
+        async fn remove_container(&self, id: &str) -> Result<(), DevContainerError> {
+            self.removed_container_ids
+                .lock()
+                .expect("should be available")
+                .push(id.to_string());
+            Ok(())
         }
         async fn find_process_by_filters(
             &self,

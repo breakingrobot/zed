@@ -66,6 +66,7 @@ pub struct DevContainerContext {
     pub use_podman: bool,
     /// The name or path of the container engine CLI, when the user chose one.
     pub engine: Option<String>,
+    pub build_mode: DevContainerBuildMode,
     pub use_buildkit: Option<bool>,
     pub fs: Arc<dyn Fs>,
     pub http_client: Arc<dyn HttpClient>,
@@ -89,6 +90,18 @@ pub fn supports_dev_containers(project: &Project, cx: &App) -> bool {
 
 /// The remote machine a project is opened on, together with the client used
 /// to ask its remote server to start dev containers.
+/// What to do with a dev container that already exists for a project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DevContainerBuildMode {
+    /// Connect to the existing container, building one only if there is none.
+    #[default]
+    Reuse,
+    /// Replace the existing container with a newly built one.
+    Rebuild,
+    /// Like `Rebuild`, and build the image without the engine's layer cache.
+    RebuildWithoutCache,
+}
+
 #[derive(Clone)]
 pub struct DevContainerHost {
     pub options: DockerHost,
@@ -122,6 +135,7 @@ impl DevContainerContext {
             project_directory,
             use_podman,
             engine,
+            build_mode: DevContainerBuildMode::default(),
             use_buildkit,
             fs,
             http_client,
@@ -430,6 +444,7 @@ mod tests {
             project_directory: Arc::from(Path::new("/project")),
             use_podman: false,
             engine: None,
+            build_mode: Default::default(),
             use_buildkit: None,
             fs: FakeFs::new(cx.executor()),
             http_client: FakeHttpClient::with_404_response(),

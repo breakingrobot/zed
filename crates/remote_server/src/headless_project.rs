@@ -3,7 +3,9 @@ use anyhow::{Context as _, Result, anyhow};
 use client::ProjectId;
 use collections::HashMap;
 use collections::HashSet;
-use dev_container::{DevContainerConfig, DevContainerContext, DevContainerError};
+use dev_container::{
+    DevContainerBuildMode, DevContainerConfig, DevContainerContext, DevContainerError,
+};
 use gpui::TasksIncluded;
 use language::File;
 use lsp::LanguageServerId;
@@ -1430,6 +1432,13 @@ impl HeadlessProject {
             project_directory: Arc::from(Path::new(&request.project_directory)),
             use_podman: request.use_podman,
             engine: request.engine,
+            build_mode: if request.rebuild_without_cache {
+                DevContainerBuildMode::RebuildWithoutCache
+            } else if request.rebuild {
+                DevContainerBuildMode::Rebuild
+            } else {
+                DevContainerBuildMode::Reuse
+            },
             use_buildkit: request.use_buildkit,
             fs: this.fs.clone(),
             http_client: this.http_client.clone(),
