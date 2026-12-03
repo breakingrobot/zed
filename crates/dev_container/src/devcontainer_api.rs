@@ -7,12 +7,11 @@ use std::{
 
 use futures::TryFutureExt;
 use gpui::{AsyncWindowContext, Entity};
-use project::Worktree;
+use project::{Project, Worktree};
 use serde::Deserialize;
 use settings::{DevContainerConnection, infer_json_indent_size, replace_value_in_json_text};
 use util::rel_path::RelPath;
 use walkdir::WalkDir;
-use workspace::Workspace;
 use worktree::Snapshot;
 
 use crate::{
@@ -63,8 +62,8 @@ pub(crate) struct DevContainerUp {
 }
 
 #[derive(Debug)]
-pub(crate) struct DevContainerApply {
-    pub(crate) project_files: Vec<Arc<RelPath>>,
+pub struct DevContainerApply {
+    pub project_files: Vec<Arc<RelPath>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +129,16 @@ impl Display for DevContainerError {
     }
 }
 
+/// Whether the project already has a readable default dev container configuration.
+pub async fn has_default_devcontainer_configuration(
+    cx: &DevContainerContext,
+    environment: HashMap<String, String>,
+) -> bool {
+    read_default_devcontainer_configuration(cx, environment)
+        .await
+        .is_ok()
+}
+
 pub(crate) async fn read_default_devcontainer_configuration(
     cx: &DevContainerContext,
     environment: HashMap<String, String>,
@@ -147,9 +156,7 @@ pub(crate) async fn read_default_devcontainer_configuration(
 /// Finds all available devcontainer configurations in the project.
 ///
 /// See [`find_configs_in_snapshot`] for the locations that are scanned.
-pub fn find_devcontainer_configs(workspace: &Workspace, cx: &gpui::App) -> Vec<DevContainerConfig> {
-    let project = workspace.project().read(cx);
-
+pub fn find_devcontainer_configs(project: &Project, cx: &gpui::App) -> Vec<DevContainerConfig> {
     let worktree = project
         .visible_worktrees(cx)
         .find_map(|tree| tree.read(cx).root_entry()?.is_dir().then_some(tree));
@@ -323,7 +330,7 @@ async fn check_for_docker(use_podman: bool) -> Result<(), DevContainerError> {
     }
 }
 
-pub(crate) async fn apply_devcontainer_template(
+pub async fn apply_devcontainer_template(
     worktree: Entity<Worktree>,
     template: &DevContainerTemplate,
     template_options: &HashMap<String, String>,
