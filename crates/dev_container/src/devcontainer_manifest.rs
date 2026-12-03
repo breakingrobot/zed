@@ -8697,7 +8697,9 @@ chmod +x ./install.sh
         let position_of = |script: &str| {
             executed
                 .iter()
-                .position(|(_, arguments)| arguments.iter().any(|argument| argument.contains(script)))
+                .position(|(_, arguments)| {
+                    arguments.iter().any(|argument| argument.contains(script))
+                })
                 .unwrap()
         };
         assert!(position_of("echo post-create") < dotfiles_position);
