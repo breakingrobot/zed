@@ -113,6 +113,12 @@ Ports forwarded this way last until you close the project.
 The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
 The other properties of `portsAttributes` are ignored.
 
+### SSH keys
+
+The SSH agent of your machine is available in the container, so `git` and `ssh` there can use your keys without the keys being copied into it. Zed sets `SSH_AUTH_SOCK` for the terminals, the tasks and the git operations of the project, and relays what is asked of the agent to the one of the machine Zed runs on: the agent that `SSH_AUTH_SOCK` names, or the OpenSSH Authentication Agent service on Windows.
+
+The agent is not forwarded when the machine has none, or when the dev container sets `SSH_AUTH_SOCK` itself in `remoteEnv`.
+
 ### Leaving the container
 
 Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container.

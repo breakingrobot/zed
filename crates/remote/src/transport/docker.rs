@@ -36,6 +36,7 @@ use crate::{
     WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
+    ssh_agent::{self, LocalAgent},
     transport::parse_platform,
 };
 
@@ -146,7 +147,16 @@ pub(crate) struct DockerExecConnection {
     ports_attributes: PortsAttributes,
     dev_container_origin: Option<DevContainerOrigin>,
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
+    local_ssh_agent: Option<LocalAgent>,
+    ssh_agent_forwarding: parking_lot::Mutex<Option<SshAgentForwarding>>,
     executor: BackgroundExecutor,
+}
+
+/// The SSH agent of this machine, made available in the container.
+struct SshAgentForwarding {
+    /// The socket of the agent in the container.
+    socket: String,
+    _relay: Task<()>,
 }
 
 #[derive(Default)]
@@ -205,6 +215,8 @@ impl DockerExecConnection {
             ports_attributes: PortsAttributes::default(),
             dev_container_origin: None,
             port_forwards: Default::default(),
+            local_ssh_agent: LocalAgent::find(),
+            ssh_agent_forwarding: Default::default(),
             executor: cx.background_executor().clone(),
         };
         let (release_channel, version, commit) = cx.update(|cx| {
@@ -839,6 +851,74 @@ impl DockerExecConnection {
         )
     }
 
+    /// Starts relaying the requests that programs of the container make to
+    /// an SSH agent to the agent of this machine, and returns the socket they
+    /// find it at. The identifier keeps the socket the same when reconnecting,
+    /// as the remote server keeps running with the environment it started with.
+    fn forward_ssh_agent(&self, unique_identifier: &str) -> Result<Option<String>> {
+        let Some(agent) = self.local_ssh_agent.clone() else {
+            return Ok(None);
+        };
+        if self
+            .connection_options
+            .remote_env
+            .contains_key("SSH_AUTH_SOCK")
+            || self.path_style() == PathStyle::Windows
+        {
+            return Ok(None);
+        }
+        let name: String = unique_identifier
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let socket = format!("/tmp/zed-ssh-agent-{name}.sock");
+        let mut command = new_docker_command(
+            self.docker_cli(),
+            self.host.as_ref(),
+            vec![
+                "exec".to_string(),
+                "-u".to_string(),
+                self.connection_options.remote_user.clone(),
+                "-i".to_string(),
+                self.connection_options.container_id.clone(),
+                self.remote_binary_path()?,
+                "ssh-agent".to_string(),
+                socket.clone(),
+            ],
+        )?;
+        command
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = command.spawn().context("starting the SSH agent relay")?;
+        let requests = process.stdout.take().context("relay has no output")?;
+        let responses = process.stdin.take().context("relay has no input")?;
+        let relay = self.executor.spawn(async move {
+            // Dropping the process with the task ends it in the container too.
+            let _process = process;
+            let relayed = ssh_agent::relay(requests, responses, |request| {
+                let agent = agent.clone();
+                smol::unblock(move || agent.exchange(&request))
+            })
+            .await;
+            if let Err(error) = relayed {
+                log::warn!("Stopped forwarding the SSH agent: {error:#}");
+            }
+        });
+        *self.ssh_agent_forwarding.lock() = Some(SshAgentForwarding {
+            socket: socket.clone(),
+            _relay: relay,
+        });
+        Ok(Some(socket))
+    }
+
     /// Makes the ports the container asks to forward reachable on this
     /// machine. A port that cannot be listened on is taken to be served
     /// already, as it is when a container engine running here publishes it.
@@ -1015,6 +1095,14 @@ impl RemoteConnection for DockerExecConnection {
         let mut docker_args = vec!["exec".to_string()];
 
         push_environment(&mut docker_args, &self.connection_options.remote_env);
+        match self.forward_ssh_agent(&unique_identifier) {
+            Ok(Some(socket)) => {
+                docker_args.push("-e".to_string());
+                docker_args.push(format!("SSH_AUTH_SOCK={socket}"));
+            }
+            Ok(None) => {}
+            Err(error) => log::warn!("Not forwarding the SSH agent: {error:#}"),
+        }
         for env_var in ["RUST_LOG", "RUST_BACKTRACE", "ZED_GENERATE_MINIDUMPS"] {
             if let Some(value) = std::env::var(env_var).ok() {
                 docker_args.push("-e".to_string());
@@ -1269,6 +1357,10 @@ impl RemoteConnection for DockerExecConnection {
         }
 
         push_environment(&mut docker_args, &self.connection_options.remote_env);
+        if let Some(forwarding) = self.ssh_agent_forwarding.lock().as_ref() {
+            docker_args.push("-e".to_string());
+            docker_args.push(format!("SSH_AUTH_SOCK={}", forwarding.socket));
+        }
         push_environment(&mut docker_args, env);
 
         match interactive {
@@ -2767,6 +2859,94 @@ exit 0"#,
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn forwards_the_local_ssh_agent_into_the_container() -> Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        let directory = tempfile::tempdir()?;
+        // Stands for the agent of this machine.
+        let local_agent_socket = directory.path().join("agent.sock");
+        let local_agent = std::os::unix::net::UnixListener::bind(&local_agent_socket)?;
+        std::thread::spawn(move || {
+            while let Ok((mut connection, _)) = local_agent.accept() {
+                let mut request = [0; 7];
+                if connection.read_exact(&mut request).is_ok() {
+                    connection.write_all(b"\0\0\0\x06signed").ok();
+                }
+            }
+        });
+        // Stands for the process in the container: a program there asks the
+        // agent something, and the answer comes back on its standard input.
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            "printf '\\000\\000\\000\\003key'\ndd bs=1 count=10 2>/dev/null > \"$0.reply\"\nsleep 60",
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.local_ssh_agent = Some(LocalAgent::Socket(local_agent_socket));
+
+        let socket = connection.forward_ssh_agent("workspace 7/a")?;
+
+        assert_eq!(
+            socket.as_deref(),
+            Some("/tmp/zed-ssh-agent-workspace-7-a.sock")
+        );
+        let reply_path = format!("{docker_cli}.reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read(&reply_path).unwrap_or_default().len() < 10 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the agent answers the container"
+            );
+            dispatcher.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert_eq!(std::fs::read(&reply_path)?, b"\0\0\0\x06signed");
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            calls.contains(
+                &"exec -u user -i container_id /tmp/zed/remote-server ssh-agent /tmp/zed-ssh-agent-workspace-7-a.sock "
+                    .to_string()
+            ),
+            "{calls:?}"
+        );
+
+        let terminal = connection.build_command(
+            None,
+            &[],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::Yes,
+        )?;
+        let environment: Vec<&String> = terminal
+            .args
+            .iter()
+            .filter(|argument| argument.starts_with("SSH_AUTH_SOCK="))
+            .collect();
+        assert_eq!(
+            environment,
+            ["SSH_AUTH_SOCK=/tmp/zed-ssh-agent-workspace-7-a.sock"]
+        );
+
+        // An agent that the configuration sets up itself is left alone.
+        connection
+            .connection_options
+            .remote_env
+            .insert("SSH_AUTH_SOCK".to_string(), "/ssh-agent".to_string());
+        assert_eq!(connection.forward_ssh_agent("workspace 7/a")?, None);
+        connection.connection_options.remote_env.clear();
+        connection.local_ssh_agent = None;
+        assert_eq!(connection.forward_ssh_agent("workspace 7/a")?, None);
+        Ok(())
+    }
+
     #[test]
     fn relays_the_declared_ports_that_are_not_served_locally() -> Result<()> {
         let mut connection = connection(&[]);
@@ -2889,6 +3069,8 @@ exit 0"#,
             ports_attributes: PortsAttributes::default(),
             dev_container_origin: None,
             port_forwards: Default::default(),
+            local_ssh_agent: None,
+            ssh_agent_forwarding: Default::default(),
             executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }
     }
