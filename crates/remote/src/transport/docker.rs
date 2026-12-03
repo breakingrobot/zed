@@ -149,7 +149,64 @@ pub(crate) struct DockerExecConnection {
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
     local_ssh_agent: Option<LocalAgent>,
     ssh_agent_forwarding: parking_lot::Mutex<Option<SshAgentForwarding>>,
+    /// The git program of this machine, when it is asked for credentials.
+    local_git: Option<String>,
+    git_credential_forwarding: parking_lot::Mutex<Option<GitCredentialForwarding>>,
     executor: BackgroundExecutor,
+}
+
+/// The name of a connection, made safe for the name of a socket.
+fn socket_name(unique_identifier: &str) -> String {
+    unique_identifier
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Answers a request of the git credential helper of the container, which is
+/// the operation on a line followed by what git gave the helper, with the
+/// credentials that the git of this machine knows.
+async fn answer_git_credential_request(git: String, request: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let request = String::from_utf8_lossy(&request);
+    let (operation, description) = request.split_once('\n').unwrap_or((&request, ""));
+    let operation = match operation {
+        "get" => "fill",
+        "store" => "approve",
+        "erase" => "reject",
+        _ => return Ok(Vec::new()),
+    };
+    let mut command = util::command::new_command(&git);
+    command
+        .args(["credential", operation])
+        // Nobody can answer a prompt of this git: the one of the container
+        // asks the user itself when this one has no credentials.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut process = command.spawn()?;
+    if let Some(mut input) = process.stdin.take() {
+        futures::AsyncWriteExt::write_all(&mut input, description.as_bytes()).await?;
+    }
+    let output = process.output().await?;
+    Ok(if output.status.success() {
+        output.stdout
+    } else {
+        Vec::new()
+    })
+}
+
+/// The git credentials of this machine, made available in the container.
+struct GitCredentialForwarding {
+    /// What configures git in the container to ask for them.
+    environment: Vec<(String, String)>,
+    _relay: Task<()>,
 }
 
 /// The SSH agent of this machine, made available in the container.
@@ -217,6 +274,8 @@ impl DockerExecConnection {
             port_forwards: Default::default(),
             local_ssh_agent: LocalAgent::find(),
             ssh_agent_forwarding: Default::default(),
+            local_git: Some("git".to_string()),
+            git_credential_forwarding: Default::default(),
             executor: cx.background_executor().clone(),
         };
         let (release_channel, version, commit) = cx.update(|cx| {
@@ -867,17 +926,84 @@ impl DockerExecConnection {
         {
             return Ok(None);
         }
-        let name: String = unique_identifier
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() {
-                    character
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        let socket = format!("/tmp/zed-ssh-agent-{name}.sock");
+        let socket = format!("/tmp/zed-ssh-agent-{}.sock", socket_name(unique_identifier));
+        let relay = self.start_relay("ssh-agent", &socket, move |request| {
+            let agent = agent.clone();
+            smol::unblock(move || agent.exchange(&request))
+        })?;
+        *self.ssh_agent_forwarding.lock() = Some(SshAgentForwarding {
+            socket: socket.clone(),
+            _relay: relay,
+        });
+        Ok(Some(socket))
+    }
+
+    /// Has git in the container ask the git of this machine for credentials,
+    /// and returns the environment that configures it to.
+    fn forward_git_credentials(&self, unique_identifier: &str) -> Result<Vec<(String, String)>> {
+        let Some(git) = self.local_git.clone() else {
+            return Ok(Vec::new());
+        };
+        if self
+            .connection_options
+            .remote_env
+            .contains_key("GIT_CONFIG_COUNT")
+            || self.path_style() == PathStyle::Windows
+        {
+            return Ok(Vec::new());
+        }
+        let socket = format!(
+            "/tmp/zed-git-credential-{}.sock",
+            socket_name(unique_identifier)
+        );
+        let quote = |argument: String| {
+            ShellKind::Posix
+                .try_quote(&argument)
+                .map(|quoted| quoted.into_owned())
+                .with_context(|| format!("quoting {argument:?} for a git credential helper"))
+        };
+        let helper = format!(
+            "{} git-credential {}",
+            quote(self.remote_binary_path()?)?,
+            quote(socket.clone())?
+        );
+        let relay = self.start_relay("git-credential-relay", &socket, move |request| {
+            answer_git_credential_request(git.clone(), request)
+        })?;
+        // The empty value drops the helpers of the configuration files, such
+        // as the one of the copied `~/.gitconfig`, which the container lacks.
+        let environment = vec![
+            ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            (
+                "GIT_CONFIG_KEY_0".to_string(),
+                "credential.helper".to_string(),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
+            (
+                "GIT_CONFIG_KEY_1".to_string(),
+                "credential.helper".to_string(),
+            ),
+            ("GIT_CONFIG_VALUE_1".to_string(), format!("!{helper}")),
+        ];
+        *self.git_credential_forwarding.lock() = Some(GitCredentialForwarding {
+            environment: environment.clone(),
+            _relay: relay,
+        });
+        Ok(environment)
+    }
+
+    /// Runs a subcommand of the remote server in the container that listens
+    /// on `socket` and writes the requests it receives there to its output,
+    /// and answers each of them with `exchange`.
+    fn start_relay<Exchange>(
+        &self,
+        subcommand: &str,
+        socket: &str,
+        exchange: impl Fn(Vec<u8>) -> Exchange + Send + 'static,
+    ) -> Result<Task<()>>
+    where
+        Exchange: Future<Output = std::io::Result<Vec<u8>>> + Send,
+    {
         let mut command = new_docker_command(
             self.docker_cli(),
             self.host.as_ref(),
@@ -888,8 +1014,8 @@ impl DockerExecConnection {
                 "-i".to_string(),
                 self.connection_options.container_id.clone(),
                 self.remote_binary_path()?,
-                "ssh-agent".to_string(),
-                socket.clone(),
+                subcommand.to_string(),
+                socket.to_string(),
             ],
         )?;
         command
@@ -897,26 +1023,19 @@ impl DockerExecConnection {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut process = command.spawn().context("starting the SSH agent relay")?;
+        let mut process = command
+            .spawn()
+            .with_context(|| format!("starting the {subcommand} of the remote server"))?;
         let requests = process.stdout.take().context("relay has no output")?;
         let responses = process.stdin.take().context("relay has no input")?;
-        let relay = self.executor.spawn(async move {
+        let subcommand = subcommand.to_string();
+        Ok(self.executor.spawn(async move {
             // Dropping the process with the task ends it in the container too.
             let _process = process;
-            let relayed = ssh_agent::relay(requests, responses, |request| {
-                let agent = agent.clone();
-                smol::unblock(move || agent.exchange(&request))
-            })
-            .await;
-            if let Err(error) = relayed {
-                log::warn!("Stopped forwarding the SSH agent: {error:#}");
+            if let Err(error) = ssh_agent::relay(requests, responses, exchange).await {
+                log::warn!("The {subcommand} of the remote server stopped: {error:#}");
             }
-        });
-        *self.ssh_agent_forwarding.lock() = Some(SshAgentForwarding {
-            socket: socket.clone(),
-            _relay: relay,
-        });
-        Ok(Some(socket))
+        }))
     }
 
     /// Makes the ports the container asks to forward reachable on this
@@ -1102,6 +1221,15 @@ impl RemoteConnection for DockerExecConnection {
             }
             Ok(None) => {}
             Err(error) => log::warn!("Not forwarding the SSH agent: {error:#}"),
+        }
+        match self.forward_git_credentials(&unique_identifier) {
+            Ok(environment) => {
+                for (name, value) in environment {
+                    docker_args.push("-e".to_string());
+                    docker_args.push(format!("{name}={value}"));
+                }
+            }
+            Err(error) => log::warn!("Not forwarding the git credentials: {error:#}"),
         }
         for env_var in ["RUST_LOG", "RUST_BACKTRACE", "ZED_GENERATE_MINIDUMPS"] {
             if let Some(value) = std::env::var(env_var).ok() {
@@ -1360,6 +1488,12 @@ impl RemoteConnection for DockerExecConnection {
         if let Some(forwarding) = self.ssh_agent_forwarding.lock().as_ref() {
             docker_args.push("-e".to_string());
             docker_args.push(format!("SSH_AUTH_SOCK={}", forwarding.socket));
+        }
+        if let Some(forwarding) = self.git_credential_forwarding.lock().as_ref() {
+            for (name, value) in &forwarding.environment {
+                docker_args.push("-e".to_string());
+                docker_args.push(format!("{name}={value}"));
+            }
         }
         push_environment(&mut docker_args, env);
 
@@ -2947,6 +3081,103 @@ exit 0"#,
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn forwards_git_credential_requests_to_the_local_git() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Stands for the git of this machine, which knows the credentials.
+        let git = directory.path().join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\nprintf '%s ' \"$@\" > \"$0.arguments\"\ncat > \"$0.input\"\nprintf 'protocol=https\\nhost=example.com\\nusername=me\\npassword=secret\\n'",
+        )?;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))?;
+        // Stands for the process in the container: git there asks for the
+        // credentials of a host, and the answer comes back on its standard input.
+        let docker_cli = fake_docker_cli(
+            &directory.path().join("engine"),
+            "printf '\\000\\000\\000\\044get\\nprotocol=https\\nhost=example.com\\n'\ndd bs=1 count=64 2>/dev/null > \"$0.reply\"\nsleep 60",
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.local_git = Some(git.display().to_string());
+
+        let environment = connection.forward_git_credentials("workspace 7/a")?;
+
+        let expected_environment = [
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_CONFIG_KEY_1", "credential.helper"),
+            (
+                "GIT_CONFIG_VALUE_1",
+                "!/tmp/zed/remote-server git-credential /tmp/zed-git-credential-workspace-7-a.sock",
+            ),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(environment, expected_environment);
+        let reply_path = format!("{docker_cli}.reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read(&reply_path).unwrap_or_default().len() < 64 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the local git answers the container"
+            );
+            dispatcher.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            std::fs::read(&reply_path)?,
+            b"\0\0\0\x3cprotocol=https\nhost=example.com\nusername=me\npassword=secret\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.arguments", git.display()))?,
+            "credential fill "
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.input", git.display()))?,
+            "protocol=https\nhost=example.com\n"
+        );
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            calls.contains(
+                &"exec -u user -i container_id /tmp/zed/remote-server git-credential-relay /tmp/zed-git-credential-workspace-7-a.sock "
+                    .to_string()
+            ),
+            "{calls:?}"
+        );
+
+        let terminal = connection.build_command(
+            None,
+            &[],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::Yes,
+        )?;
+        for (name, value) in &expected_environment {
+            assert!(
+                terminal.args.contains(&format!("{name}={value}")),
+                "{name} in {:?}",
+                terminal.args
+            );
+        }
+
+        // A dev container that configures git through its environment keeps
+        // its configuration.
+        connection
+            .connection_options
+            .remote_env
+            .insert("GIT_CONFIG_COUNT".to_string(), "0".to_string());
+        assert_eq!(connection.forward_git_credentials("workspace 7/a")?, []);
+        Ok(())
+    }
+
     #[test]
     fn relays_the_declared_ports_that_are_not_served_locally() -> Result<()> {
         let mut connection = connection(&[]);
@@ -3071,6 +3302,8 @@ exit 0"#,
             port_forwards: Default::default(),
             local_ssh_agent: None,
             ssh_agent_forwarding: Default::default(),
+            local_git: None,
+            git_credential_forwarding: Default::default(),
             executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }
     }

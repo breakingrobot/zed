@@ -3,6 +3,8 @@
 //! A process in the container listens on a socket and writes each request it
 //! receives there to its standard output. This side reads the requests, has
 //! the local agent answer them, and writes the answers back.
+//!
+//! Requests for git credentials travel the same way, in the same framing.
 
 use std::{future::Future, io, path::PathBuf};
 
@@ -142,7 +144,7 @@ where
         let reply = match exchange(request).await {
             Ok(reply) => reply,
             Err(error) => {
-                log::warn!("The SSH agent did not answer: {error}");
+                log::warn!("Failed to answer a relayed request: {error}");
                 vec![SSH_AGENT_FAILURE]
             }
         };
@@ -151,6 +153,16 @@ where
             .context("writing an SSH agent reply")?;
     }
     Ok(())
+}
+
+/// Has whatever serves `socket` answer one request.
+#[cfg(unix)]
+pub async fn request(socket: &std::path::Path, request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut connection = smol::net::unix::UnixStream::connect(socket).await?;
+    write_message(&mut connection, request).await?;
+    read_message(&mut connection)
+        .await?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
 }
 
 /// Serves the programs that connect to `listener` like an SSH agent does:

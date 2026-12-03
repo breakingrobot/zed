@@ -103,10 +103,41 @@ pub enum Commands {
     SshAgent {
         socket: std::path::PathBuf,
     },
+    /// Serves the requests of `git-credential` on a socket, relaying them
+    /// over stdio to the git of the machine Zed runs on.
+    #[cfg(unix)]
+    GitCredentialRelay {
+        socket: std::path::PathBuf,
+    },
+    /// A git credential helper that asks the machine Zed runs on.
+    #[cfg(unix)]
+    GitCredential {
+        socket: std::path::PathBuf,
+        operation: String,
+    },
+}
+
+/// Asks the git of the machine Zed runs on to do what git asks of this
+/// credential helper, and prints its answer.
+#[cfg(unix)]
+fn git_credential(socket: &std::path::Path, operation: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::{Read as _, Write as _};
+
+    let mut request = format!("{operation}\n").into_bytes();
+    std::io::stdin()
+        .read_to_end(&mut request)
+        .context("reading what git asks")?;
+    let reply = smol::block_on(remote::ssh_agent::request(socket, &request))
+        .context("asking the machine Zed runs on")?;
+    std::io::stdout()
+        .write_all(&reply)
+        .context("answering git")?;
+    Ok(())
 }
 
 #[cfg(unix)]
-fn serve_ssh_agent(socket: &std::path::Path) -> anyhow::Result<()> {
+fn serve_relay(socket: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -115,12 +146,12 @@ fn serve_ssh_agent(socket: &std::path::Path) -> anyhow::Result<()> {
     match std::fs::remove_file(socket) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("removing the previous SSH agent socket"),
+        Err(error) => return Err(error).context("removing the previous socket"),
     }
     let listener = smol::net::unix::UnixListener::bind(socket)
         .with_context(|| format!("listening on {socket:?}"))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
-        .context("restricting the SSH agent socket to its user")?;
+        .context("restricting the socket to its user")?;
     smol::block_on(remote::ssh_agent::serve(
         listener,
         smol::Unblock::new(std::io::stdout()),
@@ -154,7 +185,11 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         #[cfg(unix)]
         Commands::Exec => execute_command(),
         #[cfg(unix)]
-        Commands::SshAgent { socket } => serve_ssh_agent(&socket),
+        Commands::SshAgent { socket } | Commands::GitCredentialRelay { socket } => {
+            serve_relay(&socket)
+        }
+        #[cfg(unix)]
+        Commands::GitCredential { socket, operation } => git_credential(&socket, &operation),
         Commands::Tcp {
             address,
             timeout,
