@@ -1955,10 +1955,10 @@ mod tests {
         // for writing, and the kernel refuses to run it until that copy of the
         // file descriptor is gone.
         loop {
-            let probe = std::process::Command::new(&docker_cli)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
+            let probe = smol::process::Command::new(&docker_cli)
+                .stdin(smol::process::Stdio::null())
+                .stdout(smol::process::Stdio::null())
+                .stderr(smol::process::Stdio::null())
                 .spawn();
             match probe {
                 Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -1968,7 +1968,7 @@ mod tests {
                 Ok(mut probe) => {
                     // Only starting it matters: its behaviour may never return.
                     probe.kill()?;
-                    probe.wait()?;
+                    smol::block_on(probe.status())?;
                     break;
                 }
             }
