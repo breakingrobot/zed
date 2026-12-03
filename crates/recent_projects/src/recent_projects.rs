@@ -429,11 +429,11 @@ pub fn init(cx: &mut App) {
 
     cx.on_action(|_: &OpenDevContainer, cx| {
         with_active_or_new_workspace(cx, move |workspace, window, cx| {
-            if !workspace.project().read(cx).is_local() {
+            if !dev_container::supports_dev_containers(workspace.project().read(cx), cx) {
                 cx.spawn_in(window, async move |_, cx| {
                     cx.prompt(
                         gpui::PromptLevel::Critical,
-                        "Cannot open Dev Container from remote project",
+                        "Cannot open a Dev Container from this project",
                         None,
                         &["OK"],
                     )
@@ -445,9 +445,10 @@ pub fn init(cx: &mut App) {
             }
 
             let fs = workspace.project().read(cx).fs().clone();
-            let configs = find_devcontainer_configs(workspace, cx);
+            let configs = find_devcontainer_configs(workspace.project().read(cx), cx);
             let app_state = workspace.app_state().clone();
-            let dev_container_context = DevContainerContext::from_workspace(workspace, cx);
+            let dev_container_context =
+                DevContainerContext::from_project(workspace.project().read(cx), cx);
             let handle = cx.entity().downgrade();
             workspace.toggle_modal(window, cx, |window, cx| {
                 RemoteServerProjects::new_dev_container(
@@ -2771,7 +2772,7 @@ mod tests {
 
         // Open a file path (not a directory) so that the worktree root is a
         // file. This means `active_project_directory` returns `None`, which
-        // causes `DevContainerContext::from_workspace` to return `None`,
+        // causes `DevContainerContext::from_project` to return `None`,
         // preventing `open_dev_container` from spawning real I/O (docker
         // commands, shell environment loading) that is incompatible with the
         // test scheduler. The modal is still created and the re-entrancy

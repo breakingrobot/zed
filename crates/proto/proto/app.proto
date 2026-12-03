@@ -73,6 +73,24 @@ message AskPassResponse {
   string response = 1;
 }
 
+message StartDevContainer {
+  uint64 project_id = 1;
+  string project_directory = 2;
+  string config_name = 3;
+  string config_path = 4;
+  bool use_podman = 5;
+  optional bool use_buildkit = 6;
+}
+
+message StartDevContainerResponse {
+  string name = 1;
+  string container_id = 2;
+  string remote_user = 3;
+  string remote_workspace_folder = 4;
+  repeated string extension_ids = 5;
+  map<string, string> remote_env = 6;
+}
+
 message GetRemoteProfilingData {
   uint64 project_id = 1;
   bool foreground_only = 2;

@@ -3601,6 +3601,7 @@ mod test {
             fs: fs.clone(),
             http_client: http_client.clone(),
             environment: project_environment.downgrade(),
+            host: None,
         };
 
         let test_dependencies = TestDependencies {

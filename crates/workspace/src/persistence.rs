@@ -1134,6 +1134,9 @@ impl Domain for WorkspaceDb {
             DROP TABLE trusted_worktrees;
             ALTER TABLE trusted_worktrees_2 RENAME TO trusted_worktrees;
         ),
+        sql!(
+            ALTER TABLE remote_connections ADD COLUMN container_host TEXT;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1777,6 +1780,7 @@ impl WorkspaceDb {
         let mut container_id = None;
         let mut use_podman = None;
         let mut remote_env = None;
+        let mut container_host = None;
 
         match options {
             RemoteConnectionOptions::Ssh(options) => {
@@ -1797,6 +1801,13 @@ impl WorkspaceDb {
                 name = Some(options.name.as_str());
                 use_podman = Some(options.use_podman);
                 remote_env = serde_json::to_string(&options.remote_env).ok();
+                container_host = match &options.host {
+                    Some(host) => Some(
+                        serde_json::to_string(&host.without_secrets())
+                            .context("serializing dev container host")?,
+                    ),
+                    None => None,
+                };
             }
             #[cfg(any(test, feature = "test-support"))]
             RemoteConnectionOptions::Mock(options) => {
@@ -1817,6 +1828,7 @@ impl WorkspaceDb {
             container_id,
             use_podman,
             remote_env.as_deref(),
+            container_host.as_deref(),
         )
     }
 
@@ -1831,6 +1843,7 @@ impl WorkspaceDb {
         container_id: Option<&str>,
         use_podman: Option<bool>,
         remote_env: Option<&str>,
+        container_host: Option<&str>,
     ) -> Result<RemoteConnectionId> {
         if let Some(id) = this.select_row_bound(sql!(
             SELECT id
@@ -1842,7 +1855,8 @@ impl WorkspaceDb {
                 user IS ? AND
                 distro IS ? AND
                 name IS ? AND
-                container_id IS ?
+                container_id IS ? AND
+                container_host IS ?
             LIMIT 1
         ))?((
             kind.serialize(),
@@ -1852,6 +1866,7 @@ impl WorkspaceDb {
             distro,
             name,
             container_id,
+            container_host,
         ))? {
             Ok(RemoteConnectionId(id))
         } else {
@@ -1865,8 +1880,9 @@ impl WorkspaceDb {
                     name,
                     container_id,
                     use_podman,
-                    remote_env
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                    remote_env,
+                    container_host
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                 RETURNING id
             ))?((
                 kind.serialize(),
@@ -1878,6 +1894,7 @@ impl WorkspaceDb {
                 container_id,
                 use_podman,
                 remote_env,
+                container_host,
             ))?
             .context("failed to insert remote project")?;
             Ok(RemoteConnectionId(id))
@@ -1995,13 +2012,24 @@ impl WorkspaceDb {
     fn remote_connections(&self) -> Result<HashMap<RemoteConnectionId, RemoteConnectionOptions>> {
         Ok(self.select(sql!(
             SELECT
-                id, kind, host, port, user, distro, container_id, name, use_podman, remote_env
+                id, kind, host, port, user, distro, container_id, name, use_podman, remote_env,
+                container_host
             FROM
                 remote_connections
         ))?()?
         .into_iter()
         .filter_map(
-            |(id, kind, host, port, user, distro, container_id, name, use_podman, remote_env)| {
+            |(
+                id,
+                kind,
+                host,
+                port,
+                user,
+                distro,
+                container_id,
+                name,
+                (use_podman, remote_env, container_host),
+            )| {
                 Some((
                     RemoteConnectionId(id),
                     Self::remote_connection_from_row(
@@ -2014,6 +2042,7 @@ impl WorkspaceDb {
                         name,
                         use_podman,
                         remote_env,
+                        container_host,
                     )?,
                 ))
             },
@@ -2025,13 +2054,25 @@ impl WorkspaceDb {
         &self,
         id: RemoteConnectionId,
     ) -> Result<RemoteConnectionOptions> {
-        let (kind, host, port, user, distro, container_id, name, use_podman, remote_env) =
-            self.select_row_bound(sql!(
-                SELECT kind, host, port, user, distro, container_id, name, use_podman, remote_env
-                FROM remote_connections
-                WHERE id = ?
-            ))?(id.0)?
-            .context("no such remote connection")?;
+        let (
+            kind,
+            host,
+            port,
+            user,
+            distro,
+            container_id,
+            name,
+            use_podman,
+            remote_env,
+            container_host,
+        ) = self.select_row_bound(sql!(
+            SELECT
+                kind, host, port, user, distro, container_id, name, use_podman, remote_env,
+                container_host
+            FROM remote_connections
+            WHERE id = ?
+        ))?(id.0)?
+        .context("no such remote connection")?;
         Self::remote_connection_from_row(
             kind,
             host,
@@ -2042,6 +2083,7 @@ impl WorkspaceDb {
             name,
             use_podman,
             remote_env,
+            container_host,
         )
         .context("invalid remote_connection row")
     }
@@ -2056,6 +2098,7 @@ impl WorkspaceDb {
         name: Option<String>,
         use_podman: Option<bool>,
         remote_env: Option<String>,
+        container_host: Option<String>,
     ) -> Option<RemoteConnectionOptions> {
         match RemoteConnectionKind::deserialize(&kind)? {
             RemoteConnectionKind::Wsl => Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
@@ -2071,6 +2114,10 @@ impl WorkspaceDb {
             RemoteConnectionKind::Docker => {
                 let remote_env: BTreeMap<String, String> =
                     serde_json::from_str(&remote_env?).ok()?;
+                let host = match container_host {
+                    Some(container_host) => Some(serde_json::from_str(&container_host).ok()?),
+                    None => None,
+                };
                 Some(RemoteConnectionOptions::Docker(DockerConnectionOptions {
                     container_id: container_id?,
                     name: name?,
@@ -2078,6 +2125,7 @@ impl WorkspaceDb {
                     upload_binary_over_docker_exec: false,
                     use_podman: use_podman?,
                     remote_env,
+                    host,
                 }))
             }
         }
@@ -5185,6 +5233,61 @@ mod tests {
             .unwrap();
 
         assert_eq!(connection_id, same_connection_id);
+    }
+
+    #[gpui::test]
+    async fn test_docker_connection_remembers_its_host() {
+        let db = WorkspaceDb::open_test_db("test_docker_connection_remembers_its_host").await;
+
+        let container = |host: Option<remote::DockerHost>| {
+            RemoteConnectionOptions::Docker(DockerConnectionOptions {
+                name: "project".to_string(),
+                container_id: "0123456789ab".to_string(),
+                remote_user: "vscode".to_string(),
+                host,
+                ..Default::default()
+            })
+        };
+        let wsl_host = remote::DockerHost::Wsl(WslConnectionOptions {
+            distro_name: "Ubuntu".to_string(),
+            user: None,
+        });
+        let ssh_host = remote::DockerHost::Ssh(SshConnectionOptions {
+            host: "example.com".into(),
+            password: Some("secret".to_string()),
+            ..Default::default()
+        });
+
+        let local_id = db
+            .get_or_create_remote_connection(container(None))
+            .await
+            .unwrap();
+        let wsl_id = db
+            .get_or_create_remote_connection(container(Some(wsl_host.clone())))
+            .await
+            .unwrap();
+        let ssh_id = db
+            .get_or_create_remote_connection(container(Some(ssh_host.clone())))
+            .await
+            .unwrap();
+        assert_ne!(local_id, wsl_id);
+        assert_ne!(wsl_id, ssh_id);
+        assert_eq!(
+            wsl_id,
+            db.get_or_create_remote_connection(container(Some(wsl_host.clone())))
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(db.remote_connection(local_id).unwrap(), container(None));
+        assert_eq!(
+            db.remote_connection(wsl_id).unwrap(),
+            container(Some(wsl_host))
+        );
+        assert_eq!(
+            db.remote_connection(ssh_id).unwrap(),
+            container(Some(ssh_host.without_secrets()))
+        );
     }
 
     #[gpui::test]

@@ -1358,9 +1358,29 @@ impl ConnectionPool {
                                 .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
                         }
                         RemoteConnectionOptions::Docker(opts) => {
-                            DockerExecConnection::new(opts, delegate, cx)
-                                .await
-                                .map(|connection| Arc::new(connection) as Arc<dyn RemoteConnection>)
+                            let host = match &opts.host {
+                                Some(host) => {
+                                    let host_options = host.connection_options();
+                                    let host_connection = cx
+                                        .update_global(|pool: &mut Self, cx| {
+                                            pool.connect(host_options, None, delegate.clone(), cx)
+                                        })
+                                        .await
+                                        .map_err(|error| {
+                                            anyhow!("failed to connect to the dev container host: {error:#}")
+                                        });
+                                    host_connection.map(Some)
+                                }
+                                None => Ok(None),
+                            };
+                            match host {
+                                Ok(host) => DockerExecConnection::new(opts, host, delegate, cx)
+                                    .await
+                                    .map(|connection| {
+                                        Arc::new(connection) as Arc<dyn RemoteConnection>
+                                    }),
+                                Err(error) => Err(error),
+                            }
                         }
                         #[cfg(any(test, feature = "test-support"))]
                         RemoteConnectionOptions::Mock(opts) => match cx.update(|cx| {
