@@ -443,6 +443,40 @@ impl DevContainerManifest {
         }
     }
 
+    /// The digest of the manifest that the lockfile next to the configuration
+    /// pins a Feature to, so that everyone gets the same version of it.
+    ///
+    /// See: https://github.com/devcontainers/spec/blob/main/docs/specs/devcontainer-lockfile.md
+    async fn locked_feature_digest(&self, feature_ref: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Lockfile {
+            #[serde(default)]
+            features: HashMap<String, LockedFeature>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct LockedFeature {
+            resolved: String,
+        }
+
+        let lockfile_name = if self.file_name.starts_with('.') {
+            ".devcontainer-lock.json"
+        } else {
+            "devcontainer-lock.json"
+        };
+        let lockfile_path = self.config_directory.join(lockfile_name);
+        if !self.fs.is_file(&lockfile_path).await {
+            return None;
+        }
+        let contents = self.fs.load(&lockfile_path).await.log_err()?;
+        let mut lockfile: Lockfile = serde_json_lenient::from_str(&contents)
+            .map_err(|error| log::warn!("Ignoring {lockfile_path:?}: {error}"))
+            .ok()?;
+        let locked_feature = lockfile.features.remove(feature_ref)?;
+        let (_, digest) = locked_feature.resolved.rsplit_once('@')?;
+        Some(digest.to_string())
+    }
+
     /// Puts the content of a Feature in `feature_dir` and reads what the
     /// Feature declares about itself.
     async fn fetch_feature(
@@ -475,12 +509,13 @@ impl DevContainerManifest {
                         log::error!("Failed to get OCI token for feature '{}': {e}", feature_ref);
                         DevContainerError::ResourceFetchFailed
                     })?;
+            let locked_digest = self.locked_feature_digest(feature_ref).await;
             let manifest = get_oci_manifest(
                 &oci_ref.registry,
                 &oci_ref.path,
                 &token,
                 &self.http_client,
-                &oci_ref.version,
+                locked_digest.as_ref().unwrap_or(&oci_ref.version),
                 None,
             )
             .await
@@ -7748,6 +7783,53 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_fetches_the_feature_versions_the_lockfile_pins(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        // The registry of the test does not know the `latest` tag, so the
+        // Feature can only come from the manifest the lockfile pins.
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-lockfile-test",
+                "image": "test_image:latest",
+                "features": { "ghcr.io/devcontainers/features/aws-cli:latest": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({
+                    "devcontainer-lock.json": r#"{
+                        "features": {
+                            "ghcr.io/devcontainers/features/aws-cli:latest": {
+                                "version": "1.1.3",
+                                "resolved": "ghcr.io/devcontainers/features/aws-cli@sha256:10c4ed5f5e2a1b0e3d7c9a8b6f4e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e",
+                                "integrity": "sha256:10c4ed5f5e2a1b0e3d7c9a8b6f4e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e"
+                            }
+                        }
+                    }"#,
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let installed_features: Vec<String> = test_dependencies
+            .fs
+            .files()
+            .iter()
+            .filter(|path| path.ends_with("devcontainer-features-install.sh"))
+            .filter_map(|path| Some(path.parent()?.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(installed_features, ["aws-cli_0"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_spawns_devcontainer_with_local_feature(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         env_logger::try_init().ok();
@@ -10807,7 +10889,11 @@ RUN echo $RUBY_VERSION2
                     .body(AsyncBody::from(response))
                     .unwrap());
             }
-            if parts.uri.path() == "/v2/devcontainers/features/aws-cli/manifests/1" {
+            // The second path stands for the manifest a lockfile pins.
+            if parts.uri.path() == "/v2/devcontainers/features/aws-cli/manifests/1"
+                || parts.uri.path()
+                    == "/v2/devcontainers/features/aws-cli/manifests/sha256:10c4ed5f5e2a1b0e3d7c9a8b6f4e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e"
+            {
                 let response = r#"
                     {
                         "schemaVersion": 2,
