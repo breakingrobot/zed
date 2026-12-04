@@ -278,9 +278,13 @@ impl PickerDelegate for AttachToContainerDelegate {
                 post_attach_commands,
             } = cx
                 .background_spawn(async move {
-                    let (connection, workspace_folder) =
-                        attach_to_container(&engine, &container).await?;
-                    attached_container(fs.as_ref(), &container, connection, workspace_folder).await
+                    let target = attach_to_container(&engine, &container).await?;
+                    let local_environment = std::env::vars_os()
+                        .filter_map(|(name, value)| {
+                            Some((name.into_string().ok()?, value.into_string().ok()?))
+                        })
+                        .collect();
+                    attached_container(fs.as_ref(), &container, target, &local_environment).await
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;

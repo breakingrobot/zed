@@ -16,8 +16,8 @@ use walkdir::WalkDir;
 use worktree::Snapshot;
 
 use crate::{
-    ContainerEngine, DevContainerBuildMode, DevContainerContext, DevContainerFeature,
-    DevContainerHost, DevContainerTemplate,
+    ContainerAttachTarget, ContainerEngine, DevContainerBuildMode, DevContainerContext,
+    DevContainerFeature, DevContainerHost, DevContainerTemplate,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository,
@@ -418,8 +418,8 @@ pub async fn running_containers(
 pub async fn attach_to_container(
     engine: &ContainerEngine,
     container: &RunningContainer,
-) -> Result<(DevContainerConnection, String), DevContainerError> {
-    let (remote_user, workspace_folder) = if let Some(host) = &engine.host {
+) -> Result<ContainerAttachTarget, DevContainerError> {
+    let (remote_user, workspace_folder, container_environment) = if let Some(host) = &engine.host {
         let response = host
             .client
             .request(proto::GetContainerAttachTarget {
@@ -434,13 +434,21 @@ pub async fn attach_to_container(
             })
             .await
             .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
-        (response.remote_user, response.workspace_folder)
+        (
+            response.remote_user,
+            response.workspace_folder,
+            response.container_environment.into_iter().collect(),
+        )
     } else {
         let target = Docker::new(&engine.cli(), SKIP_BUILDKIT_PROBE)
             .await
             .attach_target(&container.id)
             .await?;
-        (target.remote_user, target.workspace_folder)
+        (
+            target.remote_user,
+            target.workspace_folder,
+            target.container_environment,
+        )
     };
     let connection = DevContainerConnection {
         name: container.name.clone(),
@@ -451,7 +459,11 @@ pub async fn attach_to_container(
         extension_ids: Vec::new(),
         remote_env: Default::default(),
     };
-    Ok((connection, workspace_folder))
+    Ok(ContainerAttachTarget {
+        connection,
+        workspace_folder,
+        container_environment,
+    })
 }
 
 async fn check_for_docker(engine_cli: &str) -> Result<(), DevContainerError> {

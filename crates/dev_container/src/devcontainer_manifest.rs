@@ -53,7 +53,7 @@ pub(crate) struct DockerComposeResources {
     config: DockerComposeConfig,
 }
 
-struct DevContainerManifest {
+pub(crate) struct DevContainerManifest {
     http_client: Arc<dyn HttpClient>,
     fs: Arc<dyn Fs>,
     docker_client: Arc<dyn DockerClient>,
@@ -364,7 +364,7 @@ impl DevContainerManifest {
             .unwrap_or_default()
     }
 
-    fn replace_environment_variables(
+    pub(crate) fn replace_environment_variables(
         mut orig: &str,
         environment_source: &str,
         environment: &HashMap<String, String>,

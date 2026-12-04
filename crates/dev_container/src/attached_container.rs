@@ -8,6 +8,7 @@ use crate::{
     RunningContainer,
     devcontainer_api::DevContainerError,
     devcontainer_json::{ForwardPort, LifecycleScript, ZedCustomizationsWrapper},
+    devcontainer_manifest::DevContainerManifest,
 };
 
 /// What Zed applies when it attaches to a container that was not created as
@@ -54,6 +55,16 @@ pub fn attached_container_configuration_path(
         .join(format!("{file_name}.json"))
 }
 
+/// How to connect to a running container, and the folder to open in it,
+/// before its configuration is applied.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ContainerAttachTarget {
+    pub connection: DevContainerConnection,
+    pub workspace_folder: String,
+    /// The environment the container was created with.
+    pub container_environment: HashMap<String, String>,
+}
+
 /// A container to attach to, once its configuration is applied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AttachedContainer {
@@ -69,10 +80,15 @@ pub struct AttachedContainer {
 pub async fn attached_container(
     fs: &dyn Fs,
     container: &RunningContainer,
-    mut connection: DevContainerConnection,
-    mut workspace_folder: String,
+    target: ContainerAttachTarget,
+    local_environment: &HashMap<String, String>,
 ) -> Result<AttachedContainer, DevContainerError> {
-    let mut configuration = None;
+    let ContainerAttachTarget {
+        mut connection,
+        mut workspace_folder,
+        container_environment,
+    } = target;
+    let mut configuration: Option<AttachedContainerConfiguration> = None;
     for kind in [
         AttachedContainerConfigurationKind::Container,
         AttachedContainerConfigurationKind::Image,
@@ -87,16 +103,16 @@ pub async fn attached_container(
                 path.display()
             ))
         })?;
-        configuration = Some(
-            serde_json_lenient::from_str::<AttachedContainerConfiguration>(&contents).map_err(
-                |error| {
-                    DevContainerError::DevContainerValidationFailed(format!(
-                        "Invalid configuration in {}: {error}",
-                        path.display()
-                    ))
-                },
-            )?,
-        );
+        let invalid = |error: serde_json_lenient::Error| {
+            DevContainerError::DevContainerValidationFailed(format!(
+                "Invalid configuration in {}: {error}",
+                path.display()
+            ))
+        };
+        let mut value = serde_json_lenient::from_str::<serde_json_lenient::Value>(&contents)
+            .map_err(invalid)?;
+        substitute_environment_variables(&mut value, local_environment, &container_environment);
+        configuration = Some(serde_json_lenient::from_value(value).map_err(invalid)?);
         break;
     }
     let configuration = configuration.unwrap_or_default();
@@ -134,17 +150,45 @@ pub async fn attached_container(
     })
 }
 
+fn substitute_environment_variables(
+    value: &mut serde_json_lenient::Value,
+    local_environment: &HashMap<String, String>,
+    container_environment: &HashMap<String, String>,
+) {
+    let mut to_visit = vec![value];
+    while let Some(value) = to_visit.pop() {
+        use serde_json_lenient::Value;
+        match value {
+            Value::String(string) => {
+                *string = DevContainerManifest::replace_environment_variables(
+                    string,
+                    "localEnv",
+                    local_environment,
+                );
+                *string = DevContainerManifest::replace_environment_variables(
+                    string,
+                    "containerEnv",
+                    container_environment,
+                );
+            }
+            Value::Array(array) => to_visit.extend(array.iter_mut()),
+            Value::Object(object) => to_visit.extend(object.values_mut()),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{collections::HashMap, path::Path};
 
     use fs::{FakeFs, Fs as _};
     use gpui::TestAppContext;
     use settings::DevContainerConnection;
 
     use crate::{
-        AttachedContainer, AttachedContainerConfigurationKind, RunningContainer,
-        attached_container, attached_container_configuration_path,
+        AttachedContainer, AttachedContainerConfigurationKind, ContainerAttachTarget,
+        RunningContainer, attached_container, attached_container_configuration_path,
     };
 
     fn container() -> RunningContainer {
@@ -161,6 +205,17 @@ mod tests {
             remote_user: "root".to_string(),
             container_id: "4f2a".to_string(),
             ..DevContainerConnection::default()
+        }
+    }
+
+    fn attach_target() -> ContainerAttachTarget {
+        ContainerAttachTarget {
+            connection: attached_connection(),
+            workspace_folder: "/".to_string(),
+            container_environment: HashMap::from_iter([
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("HOME".to_string(), "/home/app".to_string()),
+            ]),
         }
     }
 
@@ -196,8 +251,8 @@ mod tests {
         let attached = attached_container(
             fs.as_ref(),
             &container(),
-            attached_connection(),
-            "/".to_string(),
+            attach_target(),
+            &HashMap::default(),
         )
         .await
         .unwrap();
@@ -245,8 +300,8 @@ mod tests {
         let attached = attached_container(
             fs.as_ref(),
             &container(),
-            attached_connection(),
-            "/".to_string(),
+            attach_target(),
+            &HashMap::default(),
         )
         .await
         .unwrap();
@@ -255,6 +310,51 @@ mod tests {
         assert_eq!(
             attached.connection.remote_user, "root",
             "the configuration of the image is not merged in"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_configuration_can_use_the_environment_of_this_machine_and_of_the_container(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        let path = attached_container_configuration_path(
+            &container(),
+            AttachedContainerConfigurationKind::Image,
+        );
+        fs.create_dir(path.parent().unwrap()).await.unwrap();
+        fs.insert_file(
+            &path,
+            r#"{
+                "workspaceFolder": "${containerEnv:HOME}/src",
+                "remoteEnv": {
+                    "PATH": "${containerEnv:PATH}:/tools",
+                    "API_TOKEN": "${localEnv:API_TOKEN}",
+                    "REGION": "${localEnv:REGION:eu-west-1}"
+                }
+            }"#
+            .into(),
+        )
+        .await;
+
+        let attached = attached_container(
+            fs.as_ref(),
+            &container(),
+            attach_target(),
+            &HashMap::from_iter([("API_TOKEN".to_string(), "s3cr3t".to_string())]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(attached.workspace_folder, "/home/app/src");
+        assert_eq!(
+            attached.connection.remote_env,
+            [
+                ("PATH".to_string(), "/usr/bin:/bin:/tools".to_string()),
+                ("API_TOKEN".to_string(), "s3cr3t".to_string()),
+                ("REGION".to_string(), "eu-west-1".to_string()),
+            ]
+            .into()
         );
     }
 
@@ -272,8 +372,8 @@ mod tests {
         let error = attached_container(
             fs.as_ref(),
             &container(),
-            attached_connection(),
-            "/".to_string(),
+            attach_target(),
+            &HashMap::default(),
         )
         .await
         .unwrap_err();
