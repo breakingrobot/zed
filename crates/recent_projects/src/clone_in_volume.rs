@@ -10,8 +10,8 @@ use dev_container::{
 };
 use editor::Editor;
 use gpui::{
-    Action as _, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, PromptLevel, Render, SharedString, Task, WeakEntity, Window,
+    Action as _, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, PromptLevel, Render, SharedString, Task, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
 use remote::RemoteClient;
@@ -19,8 +19,8 @@ use remote_connection::dismiss_connection_modal;
 use ui::{
     ActiveTheme as _, Button, ButtonCommon as _, Clickable as _, Color, Disableable as _,
     FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, IntoElement,
-    Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ParentElement as _, Styled as _,
-    StyledExt as _, Toggleable as _, Tooltip, div, h_flex, rems, v_flex,
+    KeyBinding, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ParentElement as _,
+    Styled as _, StyledExt as _, Toggleable as _, Tooltip, div, h_flex, rems, rems_from_px, v_flex,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -371,8 +371,12 @@ impl VolumePickerModal {
             matches: volumes.iter().cloned().map(VolumeMatch::Existing).collect(),
             volumes,
             selected_index: 0,
+            focus_handle: None,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        picker.update(cx, |picker, cx| {
+            picker.delegate.focus_handle = Some(picker.focus_handle(cx));
+        });
         Self { picker }
     }
 }
@@ -423,6 +427,9 @@ struct VolumePickerDelegate {
     volumes: Vec<String>,
     matches: Vec<VolumeMatch>,
     selected_index: usize,
+    /// The focus handle of the picker, which the footer cannot read from the
+    /// picker while it renders.
+    focus_handle: Option<FocusHandle>,
 }
 
 impl VolumePickerDelegate {
@@ -522,6 +529,62 @@ impl PickerDelegate for VolumePickerDelegate {
 
     fn match_count(&self) -> usize {
         self.matches.len()
+    }
+
+    fn render_footer(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let focus_handle = self.focus_handle.clone()?;
+        let (confirm_label, secondary_label) = match (&self.purpose, self.opens_in_new_window) {
+            (VolumePurpose::CloneRepository(_), _) => ("Clone into Volume", None),
+            (VolumePurpose::Explore, true) => {
+                ("Explore in New Window", Some("Explore in This Window"))
+            }
+            (VolumePurpose::Explore, false) => {
+                ("Explore in This Window", Some("Explore in New Window"))
+            }
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .gap_0p5()
+                .justify_end()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .when_some(secondary_label, |footer, secondary_label| {
+                    footer.child(
+                        Button::new("confirm-secondary", secondary_label)
+                            .key_binding(
+                                KeyBinding::for_action_in(
+                                    &menu::SecondaryConfirm,
+                                    &focus_handle,
+                                    cx,
+                                )
+                                .map(|binding| binding.size(rems_from_px(12_f32))),
+                            )
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("confirm", confirm_label)
+                        .key_binding(
+                            KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
+                                .map(|binding| binding.size(rems_from_px(12_f32))),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(menu::Confirm.boxed_clone(), cx)
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn selected_index(&self) -> usize {
