@@ -438,7 +438,7 @@ impl VolumePickerDelegate {
             let answer = cx.prompt(
                 PromptLevel::Warning,
                 &format!("Remove the volume {volume}?"),
-                Some("The files it holds are deleted."),
+                Some("All the files in the volume will be permanently deleted."),
                 &["Remove", "Cancel"],
             );
             let confirmed = answer.await == Ok(0);
@@ -512,7 +512,7 @@ impl PickerDelegate for VolumePickerDelegate {
                 "No volumes. Enter the name of a new one.".into()
             }
             VolumePurpose::CloneRepository(_) => {
-                "A volume name starts with a letter or a digit, followed by letters, digits, _, . or -."
+                "Volume names start with a letter or a digit, and can contain letters, digits, _, . and -."
                     .into()
             }
             VolumePurpose::Explore if self.volumes.is_empty() => "No volumes".into(),
@@ -642,7 +642,7 @@ impl PickerDelegate for VolumePickerDelegate {
         let busy = self.pending_removal.is_some();
         let (icon, label) = match self.matches.get(ix)? {
             VolumeMatch::Existing(volume) => (IconName::Box, volume.clone()),
-            VolumeMatch::New(volume) => (IconName::Plus, format!("Create Volume \"{volume}\"")),
+            VolumeMatch::New(volume) => (IconName::Plus, format!("Create Volume: \"{volume}\"")),
         };
         Some(
             ListItem::new(ix)
@@ -718,7 +718,7 @@ fn invalid_folder_name(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("Enter the name of the folder.")
     } else if name == "." || name == ".." || name.contains(['/', '\\']) {
-        Some("A folder name cannot contain / or \\, nor be . or ..")
+        Some("Folder names can't contain / or \\, and can't be . or ..")
     } else {
         None
     }
@@ -736,7 +736,7 @@ impl Render for FolderNameModal {
             Some(error) => (error.clone(), Color::Error),
             None => (
                 format!(
-                    "The folder of /workspaces in \"{}\" to clone into.",
+                    "Folder to clone into, under /workspaces in the volume \"{}\".",
                     self.volume
                 )
                 .into(),

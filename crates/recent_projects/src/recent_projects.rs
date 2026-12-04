@@ -649,8 +649,8 @@ pub(crate) fn show_dev_container_modal(
         cx.spawn_in(window, async move |_, cx| {
             cx.prompt(
                 gpui::PromptLevel::Critical,
-                "Cannot open a Dev Container from this project",
-                None,
+                "Dev containers aren't available for this project",
+                Some("Open a local folder, or a folder on an SSH host or in a WSL distribution."),
                 &["OK"],
             )
             .await
@@ -1107,7 +1107,7 @@ fn show_dev_container_log(cx: &mut App) {
         let fs = workspace.app_state().fs.clone();
         cx.spawn_in(window, async move |workspace, cx| {
             if !fs.is_file(&path).await {
-                anyhow::bail!("No dev container was created on this machine yet.");
+                anyhow::bail!("No dev container has been created on this machine yet.");
             }
             workspace
                 .update_in(cx, |workspace, window, cx| {

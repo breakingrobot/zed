@@ -181,7 +181,7 @@ impl DevContainerListDelegate {
                 let answer = cx.prompt(
                     PromptLevel::Warning,
                     &format!("Remove the running dev container {}?", container.name),
-                    Some("The container is stopped and removed with the changes made in it."),
+                    Some("The container will be stopped and removed. Changes made inside it will be lost."),
                     &["Remove", "Cancel"],
                 );
                 let confirmed = answer.await == Ok(0);
@@ -336,7 +336,7 @@ impl PickerDelegate for DevContainerListDelegate {
                 None => {
                     if !app_state.fs.is_dir(&folder).await {
                         anyhow::bail!(
-                            "The folder {} that the container was created for no longer exists.",
+                            "The folder this container was created for no longer exists: {}",
                             folder.display()
                         );
                     }

@@ -1976,7 +1976,7 @@ impl RemoteServerProjects {
         self.allow_dismissal = true;
         self.mode = Mode::CreateRemoteDevContainer(CreateRemoteDevContainer::new(
             DevContainerCreationProgress::Error(
-                "Open a folder to open it in a dev container.".to_string(),
+                "Open a folder first, then open it in a dev container.".to_string(),
             ),
             cx,
         ));
@@ -2762,7 +2762,7 @@ impl RemoteServerProjects {
                                 "devcontainer-edit-configuration",
                                 &state.edit_configuration_entry,
                                 IconName::Pencil,
-                                "Edit Configuration",
+                                "Open devcontainer.json",
                                 |this, window, cx| {
                                     let config = this.last_dev_container_config.clone();
                                     this.edit_in_dev_container_json(config, window, cx);
@@ -2838,7 +2838,17 @@ impl RemoteServerProjects {
                                         h_flex()
                                             .opacity(0.6)
                                             .gap_1()
-                                            .child(Label::new("Creating Dev Container"))
+                                            .child(Label::new(
+                                                match self.dev_container_build_mode {
+                                                    DevContainerBuildMode::Reuse => {
+                                                        "Starting Dev Container"
+                                                    }
+                                                    DevContainerBuildMode::Rebuild
+                                                    | DevContainerBuildMode::RebuildWithoutCache => {
+                                                        "Rebuilding Dev Container"
+                                                    }
+                                                },
+                                            ))
                                             .child(LoadingLabel::new("")),
                                     ),
                             )
@@ -3469,12 +3479,22 @@ fn dev_container_creation_notification_id() -> NotificationId {
     NotificationId::unique::<DevContainerCreationNotification>()
 }
 
-fn show_dev_container_creation_notification(workspace: &WeakEntity<Workspace>, cx: &mut App) {
+fn show_dev_container_creation_notification(
+    workspace: &WeakEntity<Workspace>,
+    build_mode: DevContainerBuildMode,
+    cx: &mut App,
+) {
+    let message = match build_mode {
+        DevContainerBuildMode::Reuse => "Starting the dev container…",
+        DevContainerBuildMode::Rebuild | DevContainerBuildMode::RebuildWithoutCache => {
+            "Rebuilding the dev container…"
+        }
+    };
     workspace
         .update(cx, |workspace, cx| {
             workspace.show_notification(dev_container_creation_notification_id(), cx, |cx| {
                 cx.new(|cx| {
-                    MessageNotification::new("Creating the dev container…", cx)
+                    MessageNotification::new(message, cx)
                         .primary_message("Show Log")
                         .primary_icon(IconName::File)
                         .primary_on_click(|window, cx| {
@@ -3504,7 +3524,11 @@ impl ModalView for RemoteServerProjects {
             // The creation goes on without the modal, which would otherwise
             // hide its log for as long as it runs.
             self.creates_dev_container_in_background = true;
-            show_dev_container_creation_notification(&self.workspace, cx);
+            show_dev_container_creation_notification(
+                &self.workspace,
+                self.dev_container_build_mode,
+                cx,
+            );
             return DismissDecision::Dismiss(true);
         }
         DismissDecision::Dismiss(self.allow_dismissal)
