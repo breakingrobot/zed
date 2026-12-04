@@ -395,7 +395,7 @@ impl Docker {
                 "Inspecting the container to attach to failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            return Err(engine_failure(self.docker_cli.clone(), &output.stderr));
         }
         parse_attach_target(&String::from_utf8_lossy(&output.stdout))
     }
@@ -414,7 +414,7 @@ impl Docker {
                 "Listing the running containers failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            return Err(engine_failure(self.docker_cli.clone(), &output.stderr));
         }
         parse_running_containers(self.kind, &String::from_utf8_lossy(&output.stdout))
     }
@@ -433,7 +433,7 @@ impl Docker {
                 "Listing the volumes failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            return Err(engine_failure(self.docker_cli.clone(), &output.stderr));
         }
         Ok(parse_volume_names(&String::from_utf8_lossy(&output.stdout)))
     }
@@ -572,7 +572,7 @@ impl Docker {
                 "Running {command:?} for {description} failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+            return Err(engine_failure(self.docker_cli.clone(), &output.stderr));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -600,6 +600,18 @@ impl Docker {
         }
         command.arg("config");
         command
+    }
+}
+
+/// What the engine printed when it refused a command says more than the name
+/// of its program, which is all there is to report when it printed nothing.
+fn engine_failure(program: String, stderr: &[u8]) -> DevContainerError {
+    let message = String::from_utf8_lossy(stderr);
+    let message = message.trim();
+    if message.is_empty() {
+        DevContainerError::CommandFailed(program)
+    } else {
+        DevContainerError::EngineFailed(message.to_string())
     }
 }
 
@@ -938,8 +950,9 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             log::error!("Non-success status from docker start: {stderr}");
-            return Err(DevContainerError::CommandFailed(
+            return Err(engine_failure(
                 command.get_program().display().to_string(),
+                &output.stderr,
             ));
         }
 
@@ -959,8 +972,9 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             log::error!("Non-success status from container removal: {stderr}");
-            return Err(DevContainerError::CommandFailed(
+            return Err(engine_failure(
                 command.get_program().display().to_string(),
+                &output.stderr,
             ));
         }
 
@@ -979,8 +993,9 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             log::error!("Non-success status from docker ps: {stderr}");
-            return Err(DevContainerError::CommandFailed(
+            return Err(engine_failure(
                 command.get_program().display().to_string(),
+                &output.stderr,
             ));
         }
         let raw = String::from_utf8_lossy(&output.stdout);
@@ -2823,5 +2838,32 @@ mod test {
 
         let inspect: DockerInspect = serde_json_lenient::from_str(given_config).unwrap();
         assert!(inspect.config.labels.metadata.is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn test_a_command_the_engine_refuses_fails_with_what_the_engine_said() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let cli = directory.path().join("docker");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\n\
+             if [ \"$1\" = -v ]; then echo 'Docker version 29.0.0'; exit 0; fi\n\
+             echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = smol::block_on(async {
+            let docker = Docker::new(&cli.to_string_lossy(), Some(true)).await;
+            docker.running_containers().await.unwrap_err()
+        });
+
+        assert_eq!(
+            error.to_string(),
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock."
+        );
     }
 }
