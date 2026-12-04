@@ -221,6 +221,12 @@ To sign commits with GPG in the container, install GnuPG in it, for example with
 
 On Windows, this works with [Gpg4win](https://www.gpg4win.org), whose `gpg` and `gpgconf` must be on the `PATH`.
 
+### Graphical applications
+
+On Linux with a Wayland session, Zed mounts the Wayland socket of the machine that runs the container engine into the container and sets `WAYLAND_DISPLAY` there, so that the graphical applications you start in the container show up on your desktop. This also applies to a WSL distribution that has WSLg. A dev container that sets `WAYLAND_DISPLAY` itself in `containerEnv` is left alone. Set `dev_container_mount_wayland_socket` to `false` in your settings to keep the socket out of the containers.
+
+The socket is mounted when the container is created, so an existing container gets it the next time it is rebuilt.
+
 ### Leaving the container
 
 Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container. The project in the container is closed, so the container stops as its `shutdownAction` asks.

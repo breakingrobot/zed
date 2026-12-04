@@ -91,6 +91,8 @@ message StartDevContainer {
   optional bool copy_git_config = 13;
   // Unset to ask the engine.
   optional bool gpu_available = 14;
+  // Unset by the versions that never mounted it.
+  optional bool mount_wayland_socket = 15;
 }
 
 message DevContainerDotfiles {
