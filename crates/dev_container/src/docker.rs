@@ -461,6 +461,35 @@ impl Docker {
         })
     }
 
+    fn create_docker_remove_volume(&self, volume: &str) -> Command {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["volume", "rm", volume]);
+        command
+    }
+
+    /// Removes the volume, along with the container it was explored in,
+    /// which would otherwise keep it in use.
+    pub(crate) async fn remove_volume(&self, volume: &str) -> Result<(), DevContainerError> {
+        let explored_in = self
+            .find_process_by_filters(vec![format!("label={EXPLORED_VOLUME_LABEL}={volume}")])
+            .await?;
+        if let Some(container) = explored_in {
+            self.remove_container(&container.id).await?;
+        }
+        let mut command = self.create_docker_remove_volume(volume);
+        let output = command.output().await.map_err(|error| {
+            log::error!("Error running command {command:?}: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        })?;
+        if !output.status.success() {
+            // The engine says which containers still use the volume.
+            return Err(DevContainerError::DevContainerValidationFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn create_docker_list_all_containers(&self) -> Command {
         let mut command = Command::new(&self.docker_cli);
         command.args(["ps", "-a", "-q"]);
@@ -1869,6 +1898,23 @@ mod test {
         assert_eq!(
             parse_running_containers(EngineKind::Docker, "\n").unwrap(),
             []
+        );
+    }
+
+    #[test]
+    fn removes_a_volume_and_the_container_it_was_explored_in() {
+        let docker = Docker {
+            kind: EngineKind::Docker,
+            standalone_compose: None,
+            docker_cli: "docker".to_string(),
+            has_buildx: false,
+        };
+        assert_eq!(
+            docker
+                .create_docker_remove_volume("my-volume")
+                .get_args()
+                .collect::<Vec<&OsStr>>(),
+            ["volume", "rm", "my-volume"]
         );
     }
 
