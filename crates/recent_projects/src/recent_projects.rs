@@ -63,7 +63,7 @@ use zed_actions::{
     AttachToRunningContainer, CloneRepositoryInContainerVolume,
     CloneRepositoryInNamedContainerVolume, OpenAttachedContainerConfiguration, OpenDevContainer,
     OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
-    RebuildDevContainerWithoutCache, ReopenFolderLocally,
+    RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
 };
 
 actions!(
@@ -777,6 +777,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &CloneRepositoryInNamedContainerVolume, cx| {
         clone_in_volume::open_clone_in_volume_modal(clone_in_volume::TargetVolume::Named, cx)
     });
+    cx.on_action(|_: &ShowDevContainerLog, cx| show_dev_container_log(cx));
     cx.on_action(|_: &OpenAttachedContainerConfiguration, cx| {
         attach_to_container::open_attach_to_container_modal(
             attach_to_container::Purpose::Configure,
@@ -826,6 +827,41 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+fn show_dev_container_log(cx: &mut App) {
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        let path = dev_container::creation_log_path();
+        let fs = workspace.app_state().fs.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            if !fs.is_file(&path).await {
+                anyhow::bail!("No dev container was created on this machine yet.");
+            }
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.with_local_workspace(window, cx, move |workspace, window, cx| {
+                        workspace.open_abs_path(
+                            path,
+                            OpenOptions {
+                                visible: Some(OpenVisible::None),
+                                ..OpenOptions::default()
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })?
+                .await?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to open the dev container log",
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
+    });
 }
 
 #[cfg(target_os = "windows")]
