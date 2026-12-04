@@ -737,6 +737,13 @@ pub struct OpenDevContainer;
 #[serde(deny_unknown_fields)]
 pub struct AttachToRunningContainer;
 
+/// Opens the configuration that Zed applies when attaching to the containers
+/// of an image, or to one container, such as the folder to open.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAttachedContainerConfiguration;
+
 /// Reopens the project of this dev container outside of the container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

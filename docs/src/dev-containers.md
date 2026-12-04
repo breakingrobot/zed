@@ -84,6 +84,28 @@ Zed connects as the user the container runs as and opens its working directory. 
 
 Zed lists the containers of the engine chosen in [Container engines](#container-engines).
 
+### Configuring attached containers
+
+Run {#action projects::OpenAttachedContainerConfiguration} from the command palette and select a running container to configure how Zed attaches to the containers of its image, or with {#kb menu::SecondaryConfirm}, to the containers of its name. Zed creates the file in the `dev_containers` directory of its configuration directory when it does not exist yet, and applies it each time it attaches to such a container. The configuration of a container's name replaces the one of its image.
+
+The file is written like `devcontainer.json`, comments included, and supports these properties:
+
+- `workspaceFolder`: the folder to open.
+- `remoteUser`: the user to connect as.
+- `remoteEnv`: the environment of the terminals, tasks and language servers.
+- `forwardPorts`: the ports to forward, as in [Forwarded ports](#forwarded-ports).
+- `postAttachCommand`: a command to run in the container once Zed is attached, as in [Lifecycle commands](#lifecycle-commands).
+- `customizations.zed.extensions`: the extensions to install, as in [Extensions](#extensions).
+
+```json
+{
+  "workspaceFolder": "/srv/api",
+  "remoteUser": "app",
+  "forwardPorts": [8080],
+  "postAttachCommand": "make watch"
+}
+```
+
 ## Editing the dev container configuration
 
 Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.

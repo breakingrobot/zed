@@ -4930,6 +4930,7 @@ dependencies = [
  "http_client",
  "indoc",
  "log",
+ "paths",
  "project",
  "regex",
  "remote",

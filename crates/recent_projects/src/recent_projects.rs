@@ -59,8 +59,9 @@ use workspace::{
     with_active_or_new_workspace,
 };
 use zed_actions::{
-    AttachToRunningContainer, OpenDevContainer, OpenDevContainerConfiguration, OpenRecent,
-    OpenRemote, RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally,
+    AttachToRunningContainer, OpenAttachedContainerConfiguration, OpenDevContainer,
+    OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
+    RebuildDevContainerWithoutCache, ReopenFolderLocally,
 };
 
 actions!(
@@ -763,7 +764,16 @@ pub fn init(cx: &mut App) {
         open_dev_container_modal(DevContainerBuildMode::Reuse, cx)
     });
     cx.on_action(|_: &AttachToRunningContainer, cx| {
-        attach_to_container::open_attach_to_container_modal(cx)
+        attach_to_container::open_attach_to_container_modal(
+            attach_to_container::Purpose::Attach,
+            cx,
+        )
+    });
+    cx.on_action(|_: &OpenAttachedContainerConfiguration, cx| {
+        attach_to_container::open_attach_to_container_modal(
+            attach_to_container::Purpose::Configure,
+            cx,
+        )
     });
     cx.on_action(|_: &RebuildDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Rebuild, cx)

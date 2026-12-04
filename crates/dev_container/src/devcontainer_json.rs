@@ -542,6 +542,20 @@ impl LifecycleScript {
     fn from_args(args: Vec<String>) -> Self {
         Self::from_map(HashMap::from([("default".to_string(), args)]))
     }
+    /// The program and arguments of each command of the script, by name.
+    pub(crate) fn argument_lists(&self) -> Vec<Vec<String>> {
+        let mut scripts: Vec<_> = self.scripts.iter().collect();
+        scripts.sort_by_key(|(name, _)| name.as_str());
+        scripts
+            .into_iter()
+            .filter_map(|(_, script)| {
+                let mut arguments = vec![script.command.clone()?];
+                arguments.extend(script.args.iter().cloned());
+                Some(arguments)
+            })
+            .collect()
+    }
+
     pub fn script_commands(&self) -> HashMap<String, Command> {
         self.scripts
             .iter()

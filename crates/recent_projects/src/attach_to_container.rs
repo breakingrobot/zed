@@ -1,15 +1,20 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use dev_container::{
-    ContainerEngine, DevContainerHost, RunningContainer, attach_to_container, running_containers,
+    AttachedContainer, AttachedContainerConfigurationKind, ContainerEngine, DevContainerHost,
+    RunningContainer, attach_to_container, attached_container,
+    attached_container_configuration_path, running_containers,
 };
+use extension_host::ExtensionStore;
 use gpui::{
     Action as _, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, PromptLevel, SharedString, Task, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
-use remote::{DockerConnectionOptions, RemoteClient, RemoteConnectionOptions};
-use remote_connection::{connect_with_modal, dismiss_connection_modal};
+use remote::{
+    DockerConnectionOptions, Interactive, RemoteClient, RemoteConnection, RemoteConnectionOptions,
+};
+use remote_connection::{connect_in_background, connect_with_modal, dismiss_connection_modal};
 use ui::{
     ActiveTheme as _, Button, Clickable as _, Color, FluentBuilder as _, Icon, IconName,
     IntoElement, KeyBinding, Label, LabelCommon, ListItem, ListItemSpacing, ParentElement, Render,
@@ -17,14 +22,22 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    ModalView, MultiWorkspace, OpenMode, OpenOptions, notifications::DetachAndPromptErr,
-    with_active_or_new_workspace,
+    ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, Workspace,
+    notifications::DetachAndPromptErr, with_active_or_new_workspace,
 };
 
 use crate::{default_open_in_new_window, open_remote_project};
 
-pub(crate) fn open_attach_to_container_modal(cx: &mut App) {
-    with_active_or_new_workspace(cx, |workspace, window, cx| {
+/// What the picker of running containers is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Attach,
+    /// Opening the configuration applied when attaching to a container.
+    Configure,
+}
+
+pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
+    with_active_or_new_workspace(cx, move |workspace, window, cx| {
         let project = workspace.project().read(cx);
         let engine = ContainerEngine::from_project(project, cx);
         // The window of a container whose engine runs on another machine has
@@ -92,7 +105,14 @@ pub(crate) fn open_attach_to_container_modal(cx: &mut App) {
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        AttachToContainerModal::new(engine, host_client, containers, window, cx)
+                        AttachToContainerModal::new(
+                            purpose,
+                            engine,
+                            host_client,
+                            containers,
+                            window,
+                            cx,
+                        )
                     });
                 })
                 .log_err();
@@ -107,6 +127,7 @@ struct AttachToContainerModal {
 
 impl AttachToContainerModal {
     fn new(
+        purpose: Purpose,
         engine: ContainerEngine,
         host_client: Option<Entity<RemoteClient>>,
         containers: Vec<RunningContainer>,
@@ -114,6 +135,7 @@ impl AttachToContainerModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let delegate = AttachToContainerDelegate {
+            purpose,
             modal: cx.weak_entity(),
             engine,
             _host_client: host_client,
@@ -143,6 +165,7 @@ impl EventEmitter<DismissEvent> for AttachToContainerModal {}
 impl ModalView for AttachToContainerModal {}
 
 struct AttachToContainerDelegate {
+    purpose: Purpose,
     modal: WeakEntity<AttachToContainerModal>,
     engine: ContainerEngine,
     /// Keeps the connection to the machine of the engine open while the
@@ -164,7 +187,10 @@ impl PickerDelegate for AttachToContainerDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select a running container to attach to…".into()
+        match self.purpose {
+            Purpose::Attach => "Select a running container to attach to…".into(),
+            Purpose::Configure => "Select a running container to configure attaching to…".into(),
+        }
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
@@ -220,6 +246,16 @@ impl PickerDelegate for AttachToContainerDelegate {
         let Some(container) = self.matches.get(self.selected_index).cloned() else {
             return;
         };
+        if self.purpose == Purpose::Configure {
+            let kind = if secondary {
+                AttachedContainerConfigurationKind::Container
+            } else {
+                AttachedContainerConfigurationKind::Image
+            };
+            open_attached_container_configuration(container, kind, window, cx);
+            self.dismissed(window, cx);
+            return;
+        }
         let engine = self.engine.clone();
         let host = engine.host.as_ref().map(|host| host.options.clone());
         let app_state = workspace::AppState::global(cx);
@@ -234,27 +270,59 @@ impl PickerDelegate for AttachToContainerDelegate {
         };
         let failure_message = format!("Failed to attach to {}", container.name);
         cx.spawn_in(window, async move |_, cx| {
-            let (connection, workspace_folder) = cx
-                .background_spawn(async move { attach_to_container(&engine, &container).await })
+            let fs = app_state.fs.clone();
+            let AttachedContainer {
+                connection,
+                workspace_folder,
+                forward_ports,
+                post_attach_commands,
+            } = cx
+                .background_spawn(async move {
+                    let (connection, workspace_folder) =
+                        attach_to_container(&engine, &container).await?;
+                    attached_container(fs.as_ref(), &container, connection, workspace_folder).await
+                })
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
+            let connection_options = RemoteConnectionOptions::Docker(DockerConnectionOptions {
+                name: connection.name,
+                remote_user: connection.remote_user,
+                container_id: connection.container_id,
+                upload_binary_over_docker_exec: false,
+                use_podman: connection.use_podman,
+                engine: connection.engine,
+                remote_env: connection.remote_env,
+                host,
+            });
             open_remote_project(
-                RemoteConnectionOptions::Docker(DockerConnectionOptions {
-                    name: connection.name,
-                    remote_user: connection.remote_user,
-                    container_id: connection.container_id,
-                    upload_binary_over_docker_exec: false,
-                    use_podman: connection.use_podman,
-                    engine: connection.engine,
-                    remote_env: connection.remote_env,
-                    host,
-                }),
-                vec![PathBuf::from(workspace_folder)],
+                connection_options.clone(),
+                vec![PathBuf::from(&workspace_folder)],
                 app_state,
                 open_options,
                 cx,
             )
             .await?;
+
+            cx.update(|_, cx| {
+                ExtensionStore::global(cx).update(cx, |store, cx| {
+                    for extension in &connection.extension_ids {
+                        store.install_latest_extension(Arc::from(extension.as_str()), cx);
+                    }
+                })
+            })?;
+            if !forward_ports.is_empty() || !post_attach_commands.is_empty() {
+                // The project just opened, so this is its connection.
+                let remote_connection = connect_in_background(connection_options, cx).await?;
+                for port in forward_ports {
+                    remote_connection.forward_port(port).await.log_err();
+                }
+                cx.background_spawn(run_post_attach_commands(
+                    remote_connection,
+                    post_attach_commands,
+                    workspace_folder,
+                ))
+                .detach();
+            }
             anyhow::Ok(())
         })
         .detach_and_prompt_err(&failure_message, window, cx, |error, _, _| {
@@ -276,10 +344,12 @@ impl PickerDelegate for AttachToContainerDelegate {
             return None;
         }
         let focus_handle = self.modal.upgrade()?.focus_handle(cx);
-        let (confirm_label, secondary_label) = if self.opens_in_new_window {
-            ("Attach in New Window", "Attach in This Window")
-        } else {
-            ("Attach in This Window", "Attach in New Window")
+        let (confirm_label, secondary_label) = match self.purpose {
+            Purpose::Configure => ("Configure Image", "Configure Container"),
+            Purpose::Attach if self.opens_in_new_window => {
+                ("Attach in New Window", "Attach in This Window")
+            }
+            Purpose::Attach => ("Attach in This Window", "Attach in New Window"),
         };
         Some(
             h_flex()
@@ -335,4 +405,129 @@ impl PickerDelegate for AttachToContainerDelegate {
                 ),
         )
     }
+}
+
+/// Runs the `postAttachCommand` of the configuration of an attached
+/// container, whose named commands run in parallel.
+async fn run_post_attach_commands(
+    connection: Arc<dyn RemoteConnection>,
+    commands: Vec<Vec<String>>,
+    workspace_folder: String,
+) {
+    let runs = commands.into_iter().map(|command| {
+        let connection = connection.clone();
+        let workspace_folder = workspace_folder.clone();
+        async move {
+            let Some((program, arguments)) = command.split_first() else {
+                return;
+            };
+            let template = match connection.build_command(
+                Some(program.clone()),
+                arguments,
+                &HashMap::default(),
+                Some(workspace_folder),
+                None,
+                Interactive::No,
+            ) {
+                Ok(template) => template,
+                Err(error) => {
+                    log::error!("Failed to run the postAttachCommand {command:?}: {error:#}");
+                    return;
+                }
+            };
+            let output = util::command::new_command(&template.program)
+                .args(&template.args)
+                .envs(&template.env)
+                .output()
+                .await;
+            match output {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => log::error!(
+                    "The postAttachCommand {command:?} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(error) => {
+                    log::error!("Failed to run the postAttachCommand {command:?}: {error}")
+                }
+            }
+        }
+    });
+    futures::future::join_all(runs).await;
+}
+
+const DEFAULT_ATTACHED_CONTAINER_CONFIGURATION: &str = r#"// Applied when Zed attaches to {target}.
+// See https://zed.dev/docs/dev-containers#attaching-to-a-running-container
+{
+  // The folder to open.
+  // "workspaceFolder": "/workspace",
+  // The user to connect as.
+  // "remoteUser": "root",
+  // "remoteEnv": {},
+  // "forwardPorts": [],
+  // "postAttachCommand": "",
+  // "customizations": { "zed": { "extensions": [] } }
+}
+"#;
+
+fn open_attached_container_configuration(
+    container: RunningContainer,
+    kind: AttachedContainerConfigurationKind,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let path = attached_container_configuration_path(&container, kind);
+    let target = match kind {
+        AttachedContainerConfigurationKind::Image => {
+            format!("the containers of the image `{}`", container.image)
+        }
+        AttachedContainerConfigurationKind::Container => {
+            format!("the container `{}`", container.name)
+        }
+    };
+    let fs = workspace::AppState::global(cx).fs.clone();
+    let Some(workspace) = window
+        .root::<MultiWorkspace>()
+        .flatten()
+        .map(|multi_workspace| multi_workspace.read(cx).workspace().clone())
+    else {
+        return;
+    };
+    window
+        .spawn(cx, async move |cx| {
+            if !fs.is_file(&path).await {
+                if let Some(directory) = path.parent() {
+                    fs.create_dir(directory).await?;
+                }
+                fs.write(
+                    &path,
+                    DEFAULT_ATTACHED_CONTAINER_CONFIGURATION
+                        .replace("{target}", &target)
+                        .as_bytes(),
+                )
+                .await?;
+            }
+            workspace
+                .update_in(cx, |workspace: &mut Workspace, window, cx| {
+                    workspace.with_local_workspace(window, cx, move |workspace, window, cx| {
+                        workspace.open_abs_path(
+                            path,
+                            OpenOptions {
+                                visible: Some(OpenVisible::None),
+                                ..OpenOptions::default()
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                })?
+                .await?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to open the attached container configuration",
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
 }
