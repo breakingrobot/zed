@@ -72,7 +72,7 @@ impl CreationLog {
         }
     }
 
-    pub(crate) fn write(&self, bytes: &[u8]) {
+    pub fn write(&self, bytes: &[u8]) {
         if let Ok(mut state) = self.state.lock()
             && let Some(state) = state.as_mut()
         {
@@ -118,6 +118,8 @@ pub(crate) async fn run_logged_command(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // A creation that is cancelled must not leave its build running.
+        .kill_on_drop(true)
         .spawn()?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         stdin.write_all(input).await?;
@@ -296,6 +298,47 @@ mod tests {
     #[derive(Debug, Deserialize, PartialEq)]
     struct TestItem {
         id: String,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_abandoning_a_command_stops_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let started = directory.path().join("started");
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "echo $$ > \"$0\"; exec sleep 600",
+            &started.to_string_lossy(),
+        ]);
+
+        let process_id = smol::block_on(async {
+            let creation_log = CreationLog::default();
+            let run = run_logged_command(&creation_log, &mut command, "sleep", None);
+            futures::pin_mut!(run);
+            loop {
+                assert!(futures::poll!(&mut run).is_pending());
+                let process_id = std::fs::read_to_string(&started).unwrap_or_default();
+                if process_id.ends_with('\n') {
+                    break process_id.trim().to_string();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        // A killed process stays as a zombie until it is reaped.
+        let is_running = || {
+            std::fs::read_to_string(format!("/proc/{process_id}/stat"))
+                .is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while is_running() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the command still runs after it was abandoned"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
