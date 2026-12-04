@@ -127,8 +127,13 @@ impl ForwardedPortsModal {
             entries: port_entries("", &connection.forwarded_ports()),
             connection,
             selected_index: 0,
+            focus_handle: None,
         };
-        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        let picker = cx.new(|cx| {
+            let mut picker = Picker::uniform_list(delegate, window, cx);
+            picker.delegate.focus_handle = Some(picker.focus_handle(cx));
+            picker
+        });
         Self { picker }
     }
 }
@@ -187,6 +192,9 @@ struct ForwardedPortsDelegate {
     connection: Arc<dyn RemoteConnection>,
     entries: Vec<PortEntry>,
     selected_index: usize,
+    /// The focus handle of the picker, which the footer cannot read from the
+    /// picker while it renders.
+    focus_handle: Option<FocusHandle>,
 }
 
 impl ForwardedPortsDelegate {
@@ -346,7 +354,7 @@ impl PickerDelegate for ForwardedPortsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
         let entry = self.entries.get(self.selected_index)?;
-        let focus_handle = self.modal.upgrade()?.focus_handle(cx);
+        let focus_handle = self.focus_handle.clone()?;
         let confirm_label = match entry {
             PortEntry::Forward(_) => "Forward",
             PortEntry::Forwarded(_) => "Open in Browser",
