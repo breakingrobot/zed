@@ -1,5 +1,5 @@
 use db::kvp::KeyValueStore;
-use dev_container::find_configs_in_snapshot;
+use dev_container::{find_configs_in_snapshot, find_repository_configurations};
 use gpui::{App, SharedString, Window};
 use project::{Project, WorktreeId};
 use std::path::Path;
@@ -10,7 +10,7 @@ use util::ResultExt;
 use util::rel_path::RelPath;
 use workspace::Workspace;
 
-use crate::RemoteServerProjects;
+use crate::{RemoteServerProjects, remote_servers::repository_remote_urls};
 use workspace::notifications::NotificationId;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use worktree::UpdatedEntriesSet;
@@ -138,9 +138,93 @@ fn suggest_for_worktree(
         return;
     }
 
+    let message = format!(
+        "{} contains a Dev Container configuration file. Would you like to re-open it in a container?",
+        worktree.root_name_str()
+    );
+    show_suggestion(worktree_id, message.into(), project, window, cx);
+}
+
+/// Suggests opening the project in the dev container of a configuration kept
+/// for its repository outside of it, once the remotes of the repository are
+/// known. `checked_remote_urls` holds the remotes that were already looked
+/// up, as the repository is updated often.
+pub fn suggest_for_repository_configuration(
+    workspace: &mut Workspace,
+    checked_remote_urls: &mut Vec<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project_entity = workspace.project().clone();
+    let project = project_entity.read(cx);
+    if !project.is_local() || !dev_container::supports_dev_containers(project, cx) {
+        return;
+    }
+    let Some(worktree_id) = project
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).id())
+    else {
+        return;
+    };
+    let configuration_paths = dev_container::repository_configuration_paths(cx);
+    let remote_urls = repository_remote_urls(project, cx);
+    // The repository is updated often, so its remotes are compared first.
+    if configuration_paths.is_empty()
+        || remote_urls.is_empty()
+        || remote_urls == *checked_remote_urls
+    {
+        return;
+    }
+    let has_own_configuration = project
+        .worktrees(cx)
+        .any(|worktree| !find_configs_in_snapshot(worktree.read(cx)).is_empty());
+    if has_own_configuration {
+        return;
+    }
+    *checked_remote_urls = remote_urls.clone();
+    let fs = project.fs().clone();
+    cx.spawn_in(window, async move |workspace, cx| {
+        let configs = cx
+            .background_spawn(async move {
+                find_repository_configurations(fs.as_ref(), &configuration_paths, &remote_urls)
+                    .await
+            })
+            .await;
+        if configs.is_empty() {
+            return;
+        }
+        workspace
+            .update_in(cx, |_, window, cx| {
+                let Some(worktree) = project_entity.read(cx).worktree_for_id(worktree_id, cx)
+                else {
+                    return;
+                };
+                let message = format!(
+                    "A Dev Container configuration is kept for the repository of {}. Would you like to re-open it in a container?",
+                    worktree.read(cx).root_name_str()
+                );
+                show_suggestion(worktree_id, message.into(), &project_entity, window, cx);
+            })
+            .log_err();
+    })
+    .detach();
+}
+
+fn show_suggestion(
+    worktree_id: WorktreeId,
+    message: SharedString,
+    project: &gpui::Entity<Project>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(worktree) = project.read(cx).worktree_for_id(worktree_id, cx) else {
+        return;
+    };
+    let worktree = worktree.read(cx);
+
     let abs_path = worktree.abs_path();
     let project_path = abs_path.to_string_lossy().to_string();
-    let worktree_name = worktree.root_name_str().to_string();
     let dismiss_path = dismiss_path_for_worktree(project, abs_path.as_ref(), cx);
     let key_for_dismiss = project_devcontainer_key(&dismiss_path);
 
@@ -165,10 +249,7 @@ fn suggest_for_worktree(
 
         workspace.show_notification(notification_id, cx, |cx| {
             cx.new(move |cx| {
-                let message: SharedString = format!(
-                    "{worktree_name} contains a Dev Container configuration file. Would you like to re-open it in a container?"
-                )
-                .into();
+                let message = message.clone();
                 let tooltip_text: SharedString = project_path.clone().into();
                 MessageNotification::new_from_builder(cx, move |_window, _cx| {
                     div()
@@ -193,9 +274,7 @@ fn suggest_for_worktree(
                         let key = key_for_dismiss.clone();
                         let kvp = KeyValueStore::global(cx);
                         cx.background_spawn(async move {
-                            kvp.write_kvp(key, "dismissed".to_string())
-                                .await
-                                .log_err();
+                            kvp.write_kvp(key, "dismissed".to_string()).await.log_err();
                         })
                         .detach();
                     }

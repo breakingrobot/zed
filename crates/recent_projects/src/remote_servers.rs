@@ -109,21 +109,33 @@ pub(crate) fn dev_container_configs(
         return Task::ready(configs);
     }
     let configuration_paths = repository_configuration_paths(cx);
-    let project_directory = project
+    let remote_urls = repository_remote_urls(project, cx);
+    if configuration_paths.is_empty() || remote_urls.is_empty() {
+        return Task::ready(configs);
+    }
+    let fs = project.fs().clone();
+    cx.background_spawn(async move {
+        find_repository_configurations(fs.as_ref(), &configuration_paths, &remote_urls).await
+    })
+}
+
+/// The URLs of the remotes of the repository that holds the first folder of
+/// the project, which name the dev container configurations kept for it
+/// outside of the repository.
+pub(crate) fn repository_remote_urls(project: &Project, cx: &App) -> Vec<String> {
+    let Some(project_directory) = project
         .visible_worktrees(cx)
         .next()
-        .map(|worktree| worktree.read(cx).abs_path());
-    let (Some(project_directory), false) = (project_directory, configuration_paths.is_empty())
+        .map(|worktree| worktree.read(cx).abs_path())
     else {
-        return Task::ready(configs);
+        return Vec::new();
     };
-    let repository = project
+    project
         .repositories(cx)
         .values()
         .map(|repository| repository.read(cx))
         .filter(|repository| project_directory.starts_with(&repository.work_directory_abs_path))
-        .max_by_key(|repository| repository.work_directory_abs_path.components().count());
-    let remote_urls = repository
+        .max_by_key(|repository| repository.work_directory_abs_path.components().count())
         .into_iter()
         .flat_map(|repository| {
             [
@@ -132,11 +144,7 @@ pub(crate) fn dev_container_configs(
             ]
         })
         .flatten()
-        .collect::<Vec<_>>();
-    let fs = project.fs().clone();
-    cx.background_spawn(async move {
-        find_repository_configurations(fs.as_ref(), &configuration_paths, &remote_urls).await
-    })
+        .collect()
 }
 
 /// Creating a dev container runs commands of the project on this machine,

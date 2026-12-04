@@ -47,7 +47,7 @@ To use a dev container with a repository that has no configuration of its own, s
 
 Place the configuration in the subfolder named after the URL of the repository's `origin` or `upstream` git remote. For `https://github.com/devcontainers/templates` or `git@github.com:devcontainers/templates.git`, that is `~/dev-container-configs/github.com/devcontainers/templates/.devcontainer/devcontainer.json`, or `.devcontainer.json` in the same folder. The folders the configuration was looked up in are listed in the Zed log (`zed: open log`).
 
-Opening the repository in a dev container, as described in [Manual open](#manual-open), then creates the container from that configuration, and {#action projects::OpenDevContainerConfiguration} opens it. Zed does not suggest opening such a repository in a dev container by itself. A configuration in the repository itself is used rather than this one. This applies to the projects on your machine, not to those on an SSH host or in a WSL distribution.
+Opening the repository in a dev container, as described in [Manual open](#manual-open), then creates the container from that configuration, and {#action projects::OpenDevContainerConfiguration} opens it. Zed suggests opening such a repository in a dev container, as it does for a repository with its own configuration. A configuration in the repository itself is used rather than this one. This applies to the projects on your machine, not to those on an SSH host or in a WSL distribution.
 
 ### Trust
 
