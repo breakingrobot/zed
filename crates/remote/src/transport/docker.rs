@@ -144,6 +144,9 @@ pub(crate) struct DockerExecConnection {
     shell: String,
     shutdown_action: ShutdownAction,
     forward_ports: Vec<ForwardTarget>,
+    /// The ports of the container its engine serves on the same port of this
+    /// machine.
+    published_ports: BTreeSet<u16>,
     ports_attributes: PortsAttributes,
     dev_container_origin: Option<DevContainerOrigin>,
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
@@ -380,8 +383,8 @@ struct SshAgentForwarding {
 
 #[derive(Default)]
 struct PortForwards {
-    /// The tasks relaying connections, by port.
-    relayed: BTreeMap<u16, Task<()>>,
+    /// The ports relaying connections, by port of the container.
+    relayed: BTreeMap<u16, RelayedPort>,
     /// The declared ports that something else serves on this machine.
     served_locally: BTreeSet<u16>,
     /// The ports that were forwarded because a program listens on them.
@@ -391,6 +394,11 @@ struct PortForwards {
     /// Kept until it is asked for, so that the ports detected before then
     /// are not lost.
     detected_ports_receiver: Option<UnboundedReceiver<DetectedPort>>,
+}
+
+struct RelayedPort {
+    local_port: u16,
+    _relay: Task<()>,
 }
 
 impl PortForwards {
@@ -450,6 +458,7 @@ impl DockerExecConnection {
             shell: "sh".to_owned(),
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
+            published_ports: BTreeSet::new(),
             ports_attributes: PortsAttributes::default(),
             dev_container_origin: None,
             port_forwards: Default::default(),
@@ -1009,10 +1018,16 @@ impl DockerExecConnection {
             .context("inspecting the dev container")?;
         let container: ContainerInspect =
             serde_json::from_str(&inspect).context("reading the state of the dev container")?;
-        let labels = container.config.labels.unwrap_or_default();
+        let labels = container.config.labels.clone().unwrap_or_default();
         self.shutdown_action = shutdown_action_from_labels(&labels);
         self.forward_ports = forwarded_ports(&labels);
         self.ports_attributes = PortsAttributes::from_labels(&labels);
+        // The ports published on a remote machine are not served here, but
+        // WSL makes the ones of its distributions reachable on this machine.
+        self.published_ports = match &self.connection_options.host {
+            None | Some(DockerHost::Wsl(_)) => container.ports_published_as_themselves(),
+            Some(DockerHost::Ssh(_)) => BTreeSet::new(),
+        };
 
         let workspace_folder = labels.get("devcontainer.local_folder").and_then(|folder| {
             let mounts = container.mounts.as_deref().unwrap_or_default();
@@ -1363,14 +1378,25 @@ impl DockerExecConnection {
                         PORT_FORWARD_CONNECT_TIMEOUT.as_millis().to_string(),
                     ]) {
                         Ok(proxy_command) => {
-                            relay_port(port, proxy_command, &port_forwards, &executor).await
+                            relay_port(
+                                port,
+                                !ports_attributes.requires_local_port(port),
+                                proxy_command,
+                                &port_forwards,
+                                &executor,
+                            )
+                            .await
                         }
                         Err(error) => Err(error),
                     };
                     match forwarded {
-                        Ok(()) => {
-                            log::info!("Forwarding port {port} of the dev container");
-                            if let Some(detected_port) = ports_attributes.describe_detected(port) {
+                        Ok(local_port) => {
+                            log::info!(
+                                "Forwarding port {port} of the dev container to local port {local_port}"
+                            );
+                            if let Some(detected_port) =
+                                ports_attributes.describe_detected(port, local_port)
+                            {
                                 // Nobody may be listening, which is fine.
                                 detected_ports.unbounded_send(detected_port).ok();
                             }
@@ -1402,13 +1428,36 @@ impl DockerExecConnection {
     }
 
     async fn start_port_forwards(&self) {
-        for ForwardTarget { port, .. } in &self.forward_ports {
-            match self.forward_port(*port).await {
-                Ok(()) => log::info!("Forwarding port {port} of the dev container"),
-                Err(error) => {
-                    log::info!("Not forwarding port {port}: {error:#}");
+        for ForwardTarget { host, port } in &self.forward_ports {
+            // The local port of a port the engine publishes, here or for
+            // another service of the Docker Compose project, is taken by the
+            // engine itself; any other program leaves the port to another
+            // local port.
+            let may_be_served_locally = host.is_some() || self.published_ports.contains(port);
+            let may_use_another_local_port =
+                !may_be_served_locally && !self.ports_attributes.requires_local_port(*port);
+            let forwarded = match self.port_forward_command(*port) {
+                Ok(proxy_command) => {
+                    relay_port(
+                        *port,
+                        may_use_another_local_port,
+                        proxy_command,
+                        &self.port_forwards,
+                        &self.executor,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match forwarded {
+                Ok(local_port) => log::info!(
+                    "Forwarding port {port} of the dev container to local port {local_port}"
+                ),
+                Err(error) if may_be_served_locally => {
+                    log::info!("Not forwarding port {port}, which is served locally: {error:#}");
                     self.port_forwards.lock().served_locally.insert(*port);
                 }
+                Err(error) => log::warn!("Not forwarding port {port}: {error:#}"),
             }
         }
     }
@@ -1753,25 +1802,38 @@ impl RemoteConnection for DockerExecConnection {
         let port_forwards = self.port_forwards.lock();
         let mut forwarded_ports: Vec<ForwardedPort> = port_forwards
             .relayed
-            .keys()
-            .map(|port| (*port, true))
+            .iter()
+            .map(|(port, relayed)| (*port, relayed.local_port, true))
             .chain(
                 port_forwards
                     .served_locally
                     .iter()
-                    .map(|port| (*port, false)),
+                    .map(|port| (*port, *port, false)),
             )
-            .map(|(port, relayed)| self.ports_attributes.describe(port, relayed))
+            .map(|(port, local_port, relayed)| {
+                self.ports_attributes.describe(port, local_port, relayed)
+            })
             .collect();
         forwarded_ports.sort_by_key(|forwarded| forwarded.port);
         forwarded_ports
     }
 
-    fn forward_port(&self, port: u16) -> futures::future::BoxFuture<'static, Result<()>> {
+    fn forward_port(&self, port: u16) -> futures::future::BoxFuture<'static, Result<u16>> {
         let proxy_command = self.port_forward_command(port);
+        let may_use_another_local_port = !self.ports_attributes.requires_local_port(port);
         let port_forwards = self.port_forwards.clone();
         let executor = self.executor.clone();
-        async move { relay_port(port, proxy_command?, &port_forwards, &executor).await }.boxed()
+        async move {
+            relay_port(
+                port,
+                may_use_another_local_port,
+                proxy_command?,
+                &port_forwards,
+                &executor,
+            )
+            .await
+        }
+        .boxed()
     }
 
     fn stop_forwarding_port(&self, port: u16) {
@@ -2009,6 +2071,46 @@ struct ContainerInspect {
     state: ContainerState,
     config: ContainerConfig,
     mounts: Option<Vec<ContainerMount>>,
+    network_settings: Option<ContainerNetworkSettings>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerNetworkSettings {
+    /// The host ports each port of the container is published on, by port
+    /// and protocol, such as `3000/tcp`.
+    ports: Option<HashMap<String, Option<Vec<PortBinding>>>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PortBinding {
+    host_port: String,
+}
+
+impl ContainerInspect {
+    /// The ports of the container that are published on the same port of
+    /// the machine that runs it.
+    fn ports_published_as_themselves(&self) -> BTreeSet<u16> {
+        let Some(ports) = self
+            .network_settings
+            .as_ref()
+            .and_then(|network_settings| network_settings.ports.as_ref())
+        else {
+            return BTreeSet::new();
+        };
+        ports
+            .iter()
+            .filter_map(|(port, bindings)| {
+                let port: u16 = port.split('/').next()?.parse().ok()?;
+                bindings
+                    .iter()
+                    .flatten()
+                    .any(|binding| binding.host_port == port.to_string())
+                    .then_some(port)
+            })
+            .collect()
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -2058,28 +2160,40 @@ impl RemoteServerCommands {
     }
 }
 
-/// Listens on `port` of this machine and relays its connections through
-/// `proxy_command`.
+/// Listens on `port` of this machine, or on another port when another
+/// program listens there and `may_use_another_local_port`, and relays its
+/// connections through `proxy_command`. Returns the port listened on.
 async fn relay_port(
     port: u16,
+    may_use_another_local_port: bool,
     proxy_command: CommandTemplate,
     port_forwards: &Arc<parking_lot::Mutex<PortForwards>>,
     executor: &BackgroundExecutor,
-) -> Result<()> {
+) -> Result<u16> {
     anyhow::ensure!(
         !port_forwards.lock().relayed.contains_key(&port),
         "port {port} is already forwarded"
     );
-    let listener = smol::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("listening on local port {port}"))?;
+    let listener = match smol::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Err(error)
+            if may_use_another_local_port && error.kind() == std::io::ErrorKind::AddrInUse =>
+        {
+            smol::net::TcpListener::bind(("127.0.0.1", 0)).await
+        }
+        listener => listener,
+    }
+    .with_context(|| format!("listening on local port {port}"))?;
+    let local_port = listener.local_addr()?.port();
     let mut port_forwards = port_forwards.lock();
     port_forwards.served_locally.remove(&port);
     port_forwards.relayed.insert(
         port,
-        executor.spawn(forward_connections(listener, proxy_command)),
+        RelayedPort {
+            local_port,
+            _relay: executor.spawn(forward_connections(listener, proxy_command)),
+        },
     );
-    Ok(())
+    Ok(local_port)
 }
 
 async fn forward_connections(listener: smol::net::TcpListener, proxy_command: CommandTemplate) {
@@ -2197,6 +2311,7 @@ struct PortAttributes {
     label: Option<String>,
     protocol: PortProtocol,
     on_detected: OnDetected,
+    requires_local_port: bool,
 }
 
 /// The `onAutoForward` of a port: what happens once a program listens on it.
@@ -2254,22 +2369,29 @@ impl PortsAttributes {
 
     /// What to tell the user about a port that was forwarded because a
     /// program listens on it, unless `onAutoForward` asks for silence.
-    fn describe_detected(&self, port: u16) -> Option<DetectedPort> {
+    /// Whether `requireLocalPort` keeps the port from being forwarded from
+    /// another port of this machine.
+    fn requires_local_port(&self, port: u16) -> bool {
+        self.attributes(port).requires_local_port
+    }
+
+    fn describe_detected(&self, port: u16, local_port: u16) -> Option<DetectedPort> {
         let open_in_browser = match self.attributes(port).on_detected {
             OnDetected::Notify => false,
             OnDetected::OpenBrowser => true,
             OnDetected::Silent | OnDetected::Ignore => return None,
         };
         Some(DetectedPort {
-            port: self.describe(port, true),
+            port: self.describe(port, local_port, true),
             open_in_browser,
         })
     }
 
-    fn describe(&self, port: u16, relayed: bool) -> ForwardedPort {
+    fn describe(&self, port: u16, local_port: u16, relayed: bool) -> ForwardedPort {
         let attributes = self.attributes(port);
         ForwardedPort {
             port,
+            local_port,
             relayed,
             label: attributes.label.clone(),
             protocol: attributes.protocol,
@@ -2292,6 +2414,10 @@ impl PortAttributes {
                 Some("ignore") => OnDetected::Ignore,
                 _ => OnDetected::Notify,
             },
+            requires_local_port: attributes
+                .get("requireLocalPort")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -3542,7 +3668,7 @@ exit 0"#,
                     .local_addr()?
                     .port();
                 match smol::block_on(connection.forward_port(port)) {
-                    Ok(()) => return Ok(port),
+                    Ok(_) => return Ok(port),
                     Err(error) if attempts == 20 => return Err(error),
                     Err(_) => attempts += 1,
                 }
@@ -4127,6 +4253,7 @@ esac"#,
                 DetectedPort {
                     port: ForwardedPort {
                         port: announced,
+                        local_port: announced,
                         relayed: true,
                         label: Some("Application".to_string()),
                         protocol: PortProtocol::Http,
@@ -4136,6 +4263,7 @@ esac"#,
                 DetectedPort {
                     port: ForwardedPort {
                         port: opened,
+                        local_port: opened,
                         relayed: true,
                         label: None,
                         protocol: PortProtocol::Https,
@@ -4148,42 +4276,119 @@ esac"#,
     }
 
     #[test]
-    fn relays_the_declared_ports_that_are_not_served_locally() -> Result<()> {
+    fn forwards_a_port_taken_here_from_another_local_port() -> Result<()> {
         let mut connection = connection(&[]);
         connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
-        // Stands for a port the container engine already publishes here.
-        let published = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let published_port = published.local_addr()?.port();
-        let unpublished_port = loop {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")?
-                .local_addr()?
-                .port();
-            if port != published_port {
-                break port;
-            }
-        };
-        connection.forward_ports = [published_port, unpublished_port]
-            .map(|port| ForwardTarget { host: None, port })
-            .to_vec();
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher);
+        // Stands for another program of this machine listening on the port.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = taken.local_addr()?.port();
 
-        smol::block_on(connection.start_port_forwards());
+        let local_port = smol::block_on(connection.forward_port(port))?;
 
-        let mut expected_ports = vec![
-            ForwardedPort {
-                port: published_port,
-                relayed: false,
-                label: None,
-                protocol: PortProtocol::Http,
-            },
-            ForwardedPort {
-                port: unpublished_port,
+        assert_ne!(local_port, port);
+        assert_eq!(
+            connection.forwarded_ports(),
+            [ForwardedPort {
+                port,
+                local_port,
                 relayed: true,
                 label: None,
                 protocol: PortProtocol::Http,
+            }]
+        );
+        let error = std::net::TcpListener::bind(("127.0.0.1", local_port))
+            .expect_err("the other local port is listened on");
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_forward_a_port_taken_here_that_requires_its_local_port() -> Result<()> {
+        let mut connection = connection(&[]);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = taken.local_addr()?.port();
+        connection.ports_attributes = PortsAttributes::from_labels(&HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            format!(r#"[{{ "portsAttributes": {{ "{port}": {{ "requireLocalPort": true }} }} }}]"#),
+        )]));
+
+        let error =
+            smol::block_on(connection.forward_port(port)).expect_err("the local port is taken");
+
+        assert!(
+            format!("{error:#}").contains(&format!("local port {port}")),
+            "{error:#}"
+        );
+        assert_eq!(connection.forwarded_ports(), []);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relays_the_declared_ports_that_the_container_does_not_publish() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Stands for the port the container engine publishes here.
+        let published = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let published_port = published.local_addr()?.port();
+        // Stands for another program of this machine.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let taken_port = taken.local_addr()?.port();
+        let inspect = serde_json::json!({
+            "State": { "Running": true },
+            "Config": {
+                "Labels": {
+                    "devcontainer.metadata": serde_json::json!([
+                        { "forwardPorts": [published_port, taken_port] }
+                    ])
+                    .to_string()
+                }
             },
-        ];
-        expected_ports.sort_by_key(|forwarded| forwarded.port);
-        assert_eq!(connection.forwarded_ports(), expected_ports);
+            "NetworkSettings": {
+                "Ports": {
+                    format!("{published_port}/tcp"): [
+                        { "HostIp": "0.0.0.0", "HostPort": published_port.to_string() }
+                    ],
+                    format!("{taken_port}/tcp"): null
+                }
+            }
+        });
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!("[ \"$1\" = inspect ] && echo '{inspect}'\nexit 0"),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+
+        smol::block_on(async {
+            connection.resume_container().await?.await?;
+            connection.start_port_forwards().await;
+            anyhow::Ok(())
+        })?;
+
+        let forwarded_ports = connection.forwarded_ports();
+        let forwarded = |port: u16| {
+            forwarded_ports
+                .iter()
+                .find(|forwarded| forwarded.port == port)
+                .cloned()
+        };
+        assert_eq!(
+            forwarded(published_port),
+            Some(ForwardedPort {
+                port: published_port,
+                local_port: published_port,
+                relayed: false,
+                label: None,
+                protocol: PortProtocol::Http,
+            })
+        );
+        let taken_forward = forwarded(taken_port).context("the taken port is forwarded")?;
+        assert!(taken_forward.relayed);
+        assert_ne!(taken_forward.local_port, taken_port);
         Ok(())
     }
 
@@ -4206,7 +4411,7 @@ esac"#,
         )]);
         let attributes = PortsAttributes::from_labels(&labels);
         let described = |port: u16| {
-            let forwarded = attributes.describe(port, true);
+            let forwarded = attributes.describe(port, port, true);
             (forwarded.label, forwarded.protocol)
         };
 
@@ -4227,9 +4432,10 @@ esac"#,
             (Some("Other".to_string()), PortProtocol::Http)
         );
         assert_eq!(
-            PortsAttributes::default().describe(5432, false),
+            PortsAttributes::default().describe(5432, 5432, false),
             ForwardedPort {
                 port: 5432,
+                local_port: 5432,
                 relayed: false,
                 label: None,
                 protocol: PortProtocol::Http,
@@ -4268,6 +4474,7 @@ esac"#,
             shell: "/bin/sh".to_string(),
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
+            published_ports: BTreeSet::new(),
             ports_attributes: PortsAttributes::default(),
             dev_container_origin: None,
             port_forwards: Default::default(),
