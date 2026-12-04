@@ -155,6 +155,34 @@ message RemoveContainer {
   string container_id = 4;
 }
 
+message ListContainerVolumes {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+}
+
+message ListContainerVolumesResponse {
+  repeated string volumes = 1;
+}
+
+message ExploreVolume {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+  string volume = 4;
+}
+
+message ExploreVolumeResponse {
+  RunningContainer container = 1;
+}
+
+message RemoveVolume {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+  string volume = 4;
+}
+
 message GetContainerAttachTarget {
   uint64 project_id = 1;
   bool use_podman = 2;

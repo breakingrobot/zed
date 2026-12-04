@@ -610,12 +610,35 @@ pub async fn remove_container(engine: &ContainerEngine, id: &str) -> Result<(), 
     DockerClient::remove_container(&Docker::new(&cli, SKIP_BUILDKIT_PROBE).await, id).await
 }
 
-/// Starts the container of the engine of this machine that mounts the
-/// volume at `/workspaces`, to look into the volume.
+/// Starts the container of the machine of the engine that mounts the volume
+/// at `/workspaces`, to look into the volume.
 pub async fn explore_volume(
     engine: &ContainerEngine,
     volume: &str,
 ) -> Result<RunningContainer, DevContainerError> {
+    if let Some(host) = &engine.host {
+        let response = host
+            .client
+            .request(proto::ExploreVolume {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+                volume: volume.to_string(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        let container = response.container.ok_or_else(|| {
+            DevContainerError::RemoteHostFailed(
+                "the host did not say which container mounts the volume".to_string(),
+            )
+        })?;
+        return Ok(RunningContainer {
+            id: container.id,
+            name: container.name,
+            image: container.image,
+        });
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     Docker::new(&cli, SKIP_BUILDKIT_PROBE)
@@ -624,12 +647,25 @@ pub async fn explore_volume(
         .await
 }
 
-/// Removes a volume of the engine of this machine, which fails while a
+/// Removes a volume of the machine of the engine, which fails while a
 /// container other than the one it was explored in uses it.
 pub async fn remove_volume(
     engine: &ContainerEngine,
     volume: &str,
 ) -> Result<(), DevContainerError> {
+    if let Some(host) = &engine.host {
+        host.client
+            .request(proto::RemoveVolume {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+                volume: volume.to_string(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        return Ok(());
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     Docker::new(&cli, SKIP_BUILDKIT_PROBE)
@@ -638,8 +674,21 @@ pub async fn remove_volume(
         .await
 }
 
-/// The named volumes of the engine of this machine.
+/// The named volumes of the machine of the engine.
 pub async fn container_volumes(engine: &ContainerEngine) -> Result<Vec<String>, DevContainerError> {
+    if let Some(host) = &engine.host {
+        let response = host
+            .client
+            .request(proto::ListContainerVolumes {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        return Ok(response.volumes);
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     Docker::new(&cli, SKIP_BUILDKIT_PROBE)

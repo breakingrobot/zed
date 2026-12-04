@@ -4908,6 +4908,82 @@ async fn test_listing_stopping_and_removing_the_dev_containers_of_the_host(
     assert!(calls.contains(&"rm -f abc123"), "{calls:?}");
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_listing_exploring_and_removing_the_volumes_of_the_host(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine_cli = engine_directory.path().join("docker");
+    let calls = engine_directory.path().join("calls");
+    std::fs::write(
+        &engine_cli,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{calls}'\ncase \"$1\" in\nvolume) [ \"$2\" = ls ] && printf 'sources\\ncache\\n' ;;\nrun) echo fed789 ;;\nesac\nexit 0\n",
+            calls = calls.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let engine = Some(engine_cli.to_string_lossy().into_owned());
+
+    let response = proto_client
+        .request(proto::ListContainerVolumes {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            use_podman: false,
+            engine: engine.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.volumes, ["sources", "cache"]);
+
+    let response = proto_client
+        .request(proto::ExploreVolume {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            use_podman: false,
+            engine: engine.clone(),
+            volume: "sources".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        response.container,
+        Some(proto::RunningContainer {
+            id: "fed789".to_string(),
+            name: "sources".to_string(),
+            image: "mcr.microsoft.com/devcontainers/base:debian".to_string(),
+        })
+    );
+
+    proto_client
+        .request(proto::RemoveVolume {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            use_podman: false,
+            engine,
+            volume: "sources".to_string(),
+        })
+        .await
+        .unwrap();
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    let calls = calls.lines().collect::<Vec<_>>();
+    assert!(calls.contains(&"volume rm sources"), "{calls:?}");
+}
+
 #[gpui::test]
 async fn test_remote_archive_git_operations_are_supported(
     cx: &mut TestAppContext,

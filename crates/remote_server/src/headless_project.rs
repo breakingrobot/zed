@@ -332,6 +332,9 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_list_dev_containers);
         session.add_request_handler(cx.weak_entity(), Self::handle_stop_container);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_container);
+        session.add_request_handler(cx.weak_entity(), Self::handle_list_container_volumes);
+        session.add_request_handler(cx.weak_entity(), Self::handle_explore_volume);
+        session.add_request_handler(cx.weak_entity(), Self::handle_remove_volume);
 
         session.add_entity_request_handler(Self::handle_add_worktree);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
@@ -1604,6 +1607,60 @@ impl HeadlessProject {
             host: None,
         };
         dev_container::remove_container(&engine, &envelope.payload.container_id)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::Ack {})
+    }
+
+    async fn handle_list_container_volumes(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ListContainerVolumes>,
+        _cx: AsyncApp,
+    ) -> Result<proto::ListContainerVolumesResponse> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        let volumes = dev_container::container_volumes(&engine)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::ListContainerVolumesResponse { volumes })
+    }
+
+    async fn handle_explore_volume(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ExploreVolume>,
+        _cx: AsyncApp,
+    ) -> Result<proto::ExploreVolumeResponse> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        let container = dev_container::explore_volume(&engine, &envelope.payload.volume)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::ExploreVolumeResponse {
+            container: Some(proto::RunningContainer {
+                id: container.id,
+                name: container.name,
+                image: container.image,
+            }),
+        })
+    }
+
+    async fn handle_remove_volume(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::RemoveVolume>,
+        _cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        dev_container::remove_volume(&engine, &envelope.payload.volume)
             .await
             .map_err(|error| anyhow!("{error}"))?;
         Ok(proto::Ack {})
