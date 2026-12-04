@@ -335,6 +335,7 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_list_container_volumes);
         session.add_request_handler(cx.weak_entity(), Self::handle_explore_volume);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_volume);
+        session.add_request_handler(cx.weak_entity(), Self::handle_clone_repository_for_volume);
 
         session.add_entity_request_handler(Self::handle_add_worktree);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
@@ -1473,7 +1474,9 @@ impl HeadlessProject {
             environment: this.environment.downgrade(),
             host: None,
             lifecycle_credentials: None,
-            workspace_volume: None,
+            workspace_volume: dev_container::workspace_volume_of(Path::new(
+                &request.project_directory,
+            )),
         });
         let config = DevContainerConfig {
             name: request.config_name,
@@ -1664,6 +1667,26 @@ impl HeadlessProject {
             .await
             .map_err(|error| anyhow!("{error}"))?;
         Ok(proto::Ack {})
+    }
+
+    async fn handle_clone_repository_for_volume(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CloneRepositoryForVolume>,
+        cx: AsyncApp,
+    ) -> Result<proto::CloneRepositoryForVolumeResponse> {
+        let fs = this.read_with(&cx, |this, _| this.fs.clone());
+        let request = envelope.payload;
+        let directory = dev_container::clone_repository_for_volume(
+            None,
+            fs.as_ref(),
+            &request.url,
+            &request.volume,
+            request.folder.as_deref(),
+        )
+        .await?;
+        Ok(proto::CloneRepositoryForVolumeResponse {
+            directory: directory.to_string_lossy().into_owned(),
+        })
     }
 
     async fn handle_get_container_attach_target(

@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use fs::Fs;
+use fs::{Fs, RemoveOptions, RenameOptions};
 use futures::{StreamExt as _, TryFutureExt};
 use gpui::{AsyncWindowContext, Entity};
 use project::{Project, Worktree};
@@ -1297,4 +1297,116 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+/// Clones a repository on the machine of the engine, for a volume of that
+/// engine: into the directory Zed keeps there for the volume, in `folder` or
+/// else in the folder git names. Returns the directory of the clone, which
+/// the dev container of the repository is built from.
+pub async fn clone_repository_for_volume(
+    host: Option<&DevContainerHost>,
+    fs: &dyn Fs,
+    url: &str,
+    volume: &str,
+    folder: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(host) = host {
+        let response = host
+            .client
+            .request(proto::CloneRepositoryForVolume {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                url: url.to_string(),
+                volume: volume.to_string(),
+                folder: folder.map(str::to_string),
+            })
+            .await?;
+        return Ok(PathBuf::from(response.directory));
+    }
+
+    let volume_directory = crate::cloned_repositories_directory().join(volume);
+    let volume_existed = fs.is_dir(&volume_directory).await;
+    let target_directory = folder.map(|folder| volume_directory.join(folder));
+    if let Some(target_directory) = &target_directory
+        && fs.is_dir(target_directory).await
+    {
+        anyhow::bail!(
+            "The volume already has a folder named {}",
+            target_directory
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        );
+    }
+    // Cloning into a folder of a chosen name goes through a folder of its
+    // own, since git names the folder of the clone.
+    let clone_directory = match folder {
+        Some(folder) => volume_directory.join(format!(".{folder}.cloning")),
+        None => volume_directory.clone(),
+    };
+    fs.create_dir(&clone_directory).await?;
+    // A named volume can hold the clones of other repositories.
+    let directories_before = directories_in(fs, &clone_directory).await?;
+    let cloned = async {
+        fs.git_clone(&clone_directory, url).await?;
+        let cloned_directory = directories_in(fs, &clone_directory)
+            .await?
+            .into_iter()
+            .find(|directory| !directories_before.contains(directory))
+            .ok_or_else(|| anyhow::anyhow!("git cloned nothing"))?;
+        let Some(target_directory) = &target_directory else {
+            return Ok(cloned_directory);
+        };
+        fs.rename(
+            &cloned_directory,
+            target_directory,
+            RenameOptions::default(),
+        )
+        .await?;
+        anyhow::Ok(target_directory.clone())
+    }
+    .await;
+    if clone_directory != volume_directory
+        && let Err(error) = fs
+            .remove_dir(
+                &clone_directory,
+                RemoveOptions {
+                    recursive: true,
+                    ignore_if_not_exists: true,
+                },
+            )
+            .await
+    {
+        log::error!("Failed to remove {}: {error:#}", clone_directory.display());
+    }
+    match cloned {
+        Ok(repository_directory) => Ok(repository_directory),
+        Err(error) => {
+            if !volume_existed
+                && let Err(error) = fs
+                    .remove_dir(
+                        &volume_directory,
+                        RemoveOptions {
+                            recursive: true,
+                            ignore_if_not_exists: true,
+                        },
+                    )
+                    .await
+            {
+                log::error!("Failed to remove {}: {error:#}", volume_directory.display());
+            }
+            Err(error.context(format!("cloning {url}")))
+        }
+    }
+}
+
+async fn directories_in(fs: &dyn Fs, directory: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut entries = fs.read_dir(directory).await?;
+    let mut directories = Vec::new();
+    while let Some(entry) = entries.next().await {
+        let entry = entry?;
+        if fs.is_dir(&entry).await {
+            directories.push(entry);
+        }
+    }
+    Ok(directories)
 }

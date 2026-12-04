@@ -139,11 +139,11 @@ Values can refer to the environment of Zed with `${localEnv:NAME}`, and to the e
 
 Run {#action projects::CloneRepositoryInContainerVolume} from the command palette and enter the URL of a repository, or `owner/repository` for one on GitHub, to work on it in a container volume instead of a folder of your machine. File operations in a volume are faster than in a folder mounted from your machine, notably with Docker Desktop on macOS and Windows.
 
-Zed clones the repository with the git credentials of your machine, opens it and builds its dev container. The repository is copied into a new volume, mounted at `/workspaces` in the container, and is then edited there.
+Zed clones the repository with the git credentials of your machine, opens it and builds its dev container. In a project opened on an SSH host or in a WSL distribution, or in the window of a dev container that runs there, the repository is cloned on that machine, with its git credentials, into a volume of its engine. The repository is copied into a new volume, mounted at `/workspaces` in the container, and is then edited there.
 
 To pick the volume, run {#action projects::CloneRepositoryInNamedContainerVolume} instead, then select one of the volumes of the engine or enter the name of a new one, and the name of the folder of `/workspaces` to clone it into, which defaults to the name of the repository. A volume can hold several repositories, each in its own folder.
 
-Zed keeps the clone in the `dev_containers/volumes` directory of its data directory, to build the container from and to open the project again from your recent projects. The volume is kept when the container is removed. Rebuilding the container first replaces the clone with the files of the volume, except the ones git ignores, so it is built from the configuration as it was changed in the container.
+Zed keeps the clone in the `dev_containers/volumes` directory of its data directory, on the machine it was cloned on, to build the container from and to open the project again from your recent projects. The volume is kept when the container is removed. Rebuilding the container first replaces the clone with the files of the volume, except the ones git ignores, so it is built from the configuration as it was changed in the container.
 
 ### Exploring a volume
 

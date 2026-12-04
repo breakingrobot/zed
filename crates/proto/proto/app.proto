@@ -183,6 +183,17 @@ message RemoveVolume {
   string volume = 4;
 }
 
+message CloneRepositoryForVolume {
+  uint64 project_id = 1;
+  string url = 2;
+  string volume = 3;
+  optional string folder = 4;
+}
+
+message CloneRepositoryForVolumeResponse {
+  string directory = 1;
+}
+
 message GetContainerAttachTarget {
   uint64 project_id = 1;
   bool use_podman = 2;

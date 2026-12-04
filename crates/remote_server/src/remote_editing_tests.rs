@@ -4831,6 +4831,109 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
 
 #[cfg(unix)]
 #[gpui::test]
+async fn test_creating_the_dev_container_of_a_repository_cloned_into_a_volume_of_the_host(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    let project_directory = dev_container::cloned_repositories_directory()
+        .join("sources")
+        .join("project1");
+    fs.insert_tree(
+        &project_directory,
+        json!({
+            ".devcontainer": {
+                "devcontainer.json": r#"{ "image": "debian" }"#,
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    let calls = engine_directory.path().join("calls");
+    // The image is there, and creating the container fails once the engine
+    // was told what to mount.
+    std::fs::write(
+        &engine,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{calls}'\ncase \"$1\" in\ninspect) echo '{{\"Id\":\"abc123\",\"Config\":{{\"User\":\"root\"}}}}' ;;\nrun|create) exit 1 ;;\nesac\nexit 0\n",
+            calls = calls.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: project_directory.to_string_lossy().into_owned(),
+            config_name: "default".to_string(),
+            config_path: project_directory
+                .join(".devcontainer/devcontainer.json")
+                .to_string_lossy()
+                .into_owned(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+    while futures::StreamExt::next(&mut responses).await.is_some() {}
+
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        calls.contains("type=volume,source=sources,target=/workspaces"),
+        "{calls}"
+    );
+}
+
+#[gpui::test]
+async fn test_a_repository_that_fails_to_clone_leaves_no_volume_directory_on_the_host(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+
+    // The fake file system of the host cannot clone.
+    let error = proto_client
+        .request(proto::CloneRepositoryForVolume {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            url: "https://example.com/me/project1.git".to_string(),
+            volume: "sources".to_string(),
+            folder: None,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("cloning https://example.com/me/project1.git"),
+        "{error:#}"
+    );
+    let volume_directory = dev_container::cloned_repositories_directory().join("sources");
+    assert!(!fs.is_dir(&volume_directory).await);
+}
+
+#[cfg(unix)]
+#[gpui::test]
 async fn test_listing_stopping_and_removing_the_dev_containers_of_the_host(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

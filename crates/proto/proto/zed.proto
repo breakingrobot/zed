@@ -543,7 +543,9 @@ message Envelope {
     ListContainerVolumesResponse list_container_volumes_response = 516;
     ExploreVolume explore_volume = 517;
     ExploreVolumeResponse explore_volume_response = 518;
-    RemoveVolume remove_volume = 519; // current max
+    RemoveVolume remove_volume = 519;
+    CloneRepositoryForVolume clone_repository_for_volume = 520;
+    CloneRepositoryForVolumeResponse clone_repository_for_volume_response = 521; // current max
   }
 
   reserved 87 to 88;
