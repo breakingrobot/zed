@@ -18,7 +18,7 @@ use util::{ResultExt, command::Command, paths::normalize_path};
 use crate::{
     DevContainerBuildMode, DevContainerConfig, DevContainerContext, DotfilesSettings,
     LifecycleCredentials,
-    command_json::{CommandRunner, DefaultCommandRunner},
+    command_json::{CommandRunner, DefaultCommandRunner, write_to_creation_log},
     devcontainer_api::{DevContainerError, DevContainerUp, get_backup_project_name},
     devcontainer_json::{
         ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, LifecycleHook,
@@ -148,6 +148,13 @@ impl LifecycleRunner {
     ) -> Result<(), DevContainerError> {
         for (hook, scripts) in stages {
             log::debug!("Running {hook:?} commands");
+            write_to_creation_log(
+                format!(
+                    "\nRunning the {} of the dev container…\n",
+                    hook.property_name()
+                )
+                .as_bytes(),
+            );
             for commands in scripts {
                 // The named commands of one script are independent of each other
                 // and run in parallel; scripts run one after the other.
@@ -2952,6 +2959,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         if let Some(lifecycle_credentials) = &self.lifecycle_credentials
             && (!stages.is_empty() || !deferred_stages.is_empty())
         {
+            write_to_creation_log(
+                "\nConnecting to the container to give the lifecycle commands the credentials of this machine…\n"
+                    .as_bytes(),
+            );
             match lifecycle_credentials
                 .forward(self.connection_options(devcontainer_up))
                 .await

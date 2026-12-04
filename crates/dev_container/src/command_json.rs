@@ -56,7 +56,9 @@ pub(crate) async fn run_logged_command(
     input: Option<&[u8]>,
 ) -> Result<Output, std::io::Error> {
     write_to_creation_log(format!("\n$ {description}\n").as_bytes());
+    // The log is read as text, where color codes would show as noise.
     let mut child = command
+        .env("NO_COLOR", "1")
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
