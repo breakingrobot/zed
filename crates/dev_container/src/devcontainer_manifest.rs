@@ -2674,6 +2674,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         log::debug!("Checking for existing container");
         if self.build_mode != DevContainerBuildMode::Reuse {
             if let Some(existing_container) = self.check_for_existing_container().await? {
+                if self.workspace_volume.is_some() {
+                    self.refresh_project_from_volume(&existing_container.id)
+                        .await?;
+                }
                 log::debug!("Removing existing container before rebuilding");
                 self.docker_client
                     .remove_container(&existing_container.id)
@@ -3088,6 +3092,27 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
             Ok(None)
         }
+    }
+
+    /// The project of a volume is edited in the container, while a container
+    /// is built from the copy of the project on this machine.
+    async fn refresh_project_from_volume(
+        &mut self,
+        container_id: &str,
+    ) -> Result<(), DevContainerError> {
+        let remote_workspace_folder = self.remote_workspace_folder()?;
+        self.docker_client
+            .copy_directory_from_container(
+                container_id,
+                &remote_workspace_folder.display().to_string(),
+                &self.local_project_directory,
+            )
+            .await?;
+        self.raw_config = self.fs.load(&self.config_file()).await.map_err(|error| {
+            log::error!("Unable to read the configuration copied from the volume: {error}");
+            DevContainerError::DevContainerParseFailed
+        })?;
+        self.parse_nonremote_vars()
     }
 
     async fn check_for_existing_container(&self) -> Result<Option<DockerPs>, DevContainerError> {
@@ -6115,6 +6140,69 @@ chmod +x ./install.sh
 
         assert!(arguments.contains(&"--security-opt=label=disable".to_string()));
         assert!(!arguments.contains(&"--userns=keep-id".to_string()));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_rebuilding_a_cloned_repository_uses_the_configuration_in_its_volume(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.executor());
+        let fake_docker = Arc::new(FakeDocker::new());
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            fs.clone(),
+            fake_http_client(),
+            fake_docker.clone(),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{ "name": "cli-volume-rebuild-test", "image": "test_image:latest" }"#,
+        )
+        .await
+        .unwrap();
+        // The configuration was changed in the container since it was cloned.
+        *fake_docker.workspace_in_container.lock().unwrap() = Some((
+            fs.clone(),
+            r#"{
+                "name": "cli-volume-rebuild-test",
+                "image": "test_image:latest",
+                "containerEnv": { "EDITED_IN_CONTAINER": "yes" }
+            }"#
+            .to_string(),
+        ));
+        devcontainer_manifest.workspace_volume = Some("project-1a2b3c".to_string());
+        devcontainer_manifest.build_mode = DevContainerBuildMode::Rebuild;
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        devcontainer_manifest.up().await.unwrap();
+
+        assert_eq!(
+            *fake_docker.copied_back_directories.lock().unwrap(),
+            [(
+                "found_docker_ps".to_string(),
+                "/workspaces/project".to_string(),
+                PathBuf::from(TEST_PROJECT_PATH)
+            )]
+        );
+        let run_arguments = test_dependencies
+            .command_runner
+            .commands_by_program("docker")
+            .into_iter()
+            .find(|command| {
+                command
+                    .args
+                    .first()
+                    .is_some_and(|argument| argument == "run")
+            })
+            .expect("a new container was started")
+            .args;
+        assert!(
+            run_arguments
+                .windows(2)
+                .any(|pair| pair[0] == "-e" && pair[1] == "EDITED_IN_CONTAINER=yes"),
+            "{run_arguments:?}"
+        );
     }
 
     #[gpui::test]
@@ -10439,6 +10527,12 @@ RUN echo $RUBY_VERSION2
     pub(crate) struct FakeDocker {
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
         copied_directories: Mutex<Vec<CopiedDirectory>>,
+        /// The file system of this machine, and the `devcontainer.json` of
+        /// the project in the container.
+        pub(crate) workspace_in_container: Mutex<Option<(Arc<FakeFs>, String)>>,
+        /// The container, directory of the container and directory of this
+        /// machine of each copy out of a container.
+        pub(crate) copied_back_directories: Mutex<Vec<(String, String, PathBuf)>>,
         engine_cli: String,
         engine_kind: EngineKind,
         running_execs: AtomicUsize,
@@ -10473,6 +10567,8 @@ RUN echo $RUBY_VERSION2
                 standalone_compose: false,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 copied_directories: Mutex::new(Vec::new()),
+                workspace_in_container: Mutex::new(None),
+                copied_back_directories: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
                 metadata_overrides: Mutex::new(HashMap::new()),
@@ -10936,6 +11032,27 @@ RUN echo $RUBY_VERSION2
                     remote_directory: remote_directory.to_string(),
                     commands_run_before,
                 });
+            Ok(())
+        }
+        async fn copy_directory_from_container(
+            &self,
+            container_id: &str,
+            remote_directory: &str,
+            local_directory: &Path,
+        ) -> Result<(), DevContainerError> {
+            self.copied_back_directories.lock().unwrap().push((
+                container_id.to_string(),
+                remote_directory.to_string(),
+                local_directory.to_path_buf(),
+            ));
+            let workspace = self.workspace_in_container.lock().unwrap().clone();
+            if let Some((fs, configuration)) = workspace {
+                fs.insert_file(
+                    local_directory.join(".devcontainer/devcontainer.json"),
+                    configuration.into_bytes(),
+                )
+                .await;
+            }
             Ok(())
         }
         async fn probe_user_environment(
