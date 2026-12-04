@@ -2731,17 +2731,28 @@ impl RemoteServerProjects {
                     div()
                         .child(
                             div().track_focus(&self.focus_handle(cx)).size_full().child(
-                                v_flex().py_1().child(
-                                    ListItem::new("Error")
-                                        .inset(true)
-                                        .selectable(false)
-                                        .spacing(ui::ListItemSpacing::Sparse)
-                                        .start_slot(
-                                            Icon::new(IconName::XCircle).color(Color::Error),
-                                        )
-                                        .child(Label::new("Error Creating Dev Container:"))
-                                        .child(Label::new(message).buffer_font(cx)),
-                                ),
+                                v_flex()
+                                    .py_1()
+                                    .child(
+                                        ListItem::new("Error")
+                                            .inset(true)
+                                            .selectable(false)
+                                            .spacing(ui::ListItemSpacing::Sparse)
+                                            .start_slot(
+                                                Icon::new(IconName::XCircle).color(Color::Error),
+                                            )
+                                            .child(Label::new("Error Creating Dev Container")),
+                                    )
+                                    // Below the row rather than in it, where a
+                                    // reason of several sentences would be cut.
+                                    .child(
+                                        div().px_3().pb_1().child(
+                                            Label::new(message)
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted)
+                                                .buffer_font(cx),
+                                        ),
+                                    ),
                             ),
                         )
                         .child(ListSeparator)
