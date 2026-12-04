@@ -4756,6 +4756,79 @@ async fn test_remote_search_commits_streams_proto_chunks(
     assert_eq!(actual_shas, expected_shas);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".devcontainer": {
+                    "devcontainer.json": r#"{ "image": "debian" }"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    // The image is there, no container is, and what would start one fails
+    // after writing some output.
+    std::fs::write(
+        &engine,
+        "#!/bin/sh\ncase \"$1\" in\ninspect) echo '[{\"Id\":\"sha256:1\",\"Config\":{\"User\":\"root\",\"Env\":[],\"Labels\":null}}]' ;;\nbuild|buildx|pull|run|create) echo \"engine output of $1\"; exit 1 ;;\nesac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: path!("/code/project1").to_string(),
+            config_name: "default".to_string(),
+            config_path: path!("/code/project1/.devcontainer/devcontainer.json").to_string(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+
+    let mut log_output = Vec::new();
+    let mut outcome = None;
+    while let Some(response) = futures::StreamExt::next(&mut responses).await {
+        match response {
+            Ok(response) if !response.log_output.is_empty() => {
+                assert!(outcome.is_none(), "the output comes before the outcome");
+                log_output.extend(response.log_output);
+            }
+            response => outcome = Some(response),
+        }
+    }
+
+    assert!(
+        String::from_utf8_lossy(&log_output).contains("engine output of"),
+        "{}",
+        String::from_utf8_lossy(&log_output)
+    );
+    assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
+}
+
 #[gpui::test]
 async fn test_remote_archive_git_operations_are_supported(
     cx: &mut TestAppContext,
