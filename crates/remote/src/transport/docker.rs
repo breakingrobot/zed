@@ -151,6 +151,8 @@ pub(crate) struct DockerExecConnection {
     ssh_agent_forwarding: parking_lot::Mutex<Option<SshAgentForwarding>>,
     /// The git program of this machine, when it is asked for credentials.
     local_git: Option<String>,
+    local_gpg: Option<LocalGpg>,
+    gpg_agent_forwarding: parking_lot::Mutex<Option<Task<()>>>,
     git_credential_forwarding: parking_lot::Mutex<Option<GitCredentialForwarding>>,
     executor: BackgroundExecutor,
 }
@@ -200,6 +202,107 @@ async fn answer_git_credential_request(git: String, request: Vec<u8>) -> std::io
     } else {
         Vec::new()
     })
+}
+
+/// The GPG programs of this machine.
+#[derive(Clone)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct LocalGpg {
+    gpg: String,
+    gpgconf: String,
+}
+
+impl LocalGpg {
+    fn find() -> Option<Self> {
+        // The agent of GnuPG for Windows is not reached through a socket.
+        cfg!(unix).then(|| Self {
+            gpg: "gpg".to_string(),
+            gpgconf: "gpgconf".to_string(),
+        })
+    }
+}
+
+#[cfg(not(unix))]
+async fn relay_gpg_agent(
+    _local_gpg: LocalGpg,
+    _remote_binary_path: String,
+    _in_container: impl Fn(&[&str]) -> Result<util::command::Command>,
+) -> Result<()> {
+    Ok(())
+}
+
+/// Gives the container the public keys of this machine, then relays the
+/// connections made to the socket of the GPG agent of the container to the
+/// agent of this machine, until the container is done.
+#[cfg(unix)]
+async fn relay_gpg_agent(
+    local_gpg: LocalGpg,
+    remote_binary_path: String,
+    in_container: impl Fn(&[&str]) -> Result<util::command::Command>,
+) -> Result<()> {
+    async fn only_line(mut command: util::command::Command) -> Result<String> {
+        let output = command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await?;
+        let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        anyhow::ensure!(output.status.success() && !line.is_empty(), "no answer");
+        Ok(line)
+    }
+
+    // The socket that serves the programs of other machines: the agent
+    // does not let them read or change the private keys.
+    let mut local_socket_query = util::command::new_command(&local_gpg.gpgconf);
+    local_socket_query.args(["--list-dirs", "agent-extra-socket"]);
+    let local_socket = only_line(local_socket_query)
+        .await
+        .context("asking the gpgconf of this machine for the socket of the agent")?;
+    let container_socket = only_line(in_container(&["gpgconf", "--list-dirs", "agent-socket"])?)
+        .await
+        .context("asking the gpgconf of the container for the socket of the agent")?;
+
+    for (export, import) in [
+        ("--export", "--import"),
+        ("--export-ownertrust", "--import-ownertrust"),
+    ] {
+        let exported = util::command::new_command(&local_gpg.gpg)
+            .arg(export)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await
+            .with_context(|| format!("running gpg {export}"))?;
+        if !exported.status.success() || exported.stdout.is_empty() {
+            continue;
+        }
+        let mut importing = in_container(&["gpg", import])?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("running gpg {import} in the container"))?;
+        if let Some(mut input) = importing.stdin.take() {
+            futures::AsyncWriteExt::write_all(&mut input, &exported.stdout).await?;
+        }
+        if !importing.status().await?.success() {
+            log::warn!("gpg {import} failed in the dev container");
+        }
+    }
+
+    let mut relay = in_container(&[&remote_binary_path, "socket-relay", &container_socket])?
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("starting the socket relay of the remote server")?;
+    let from_container = relay.stdout.take().context("relay has no output")?;
+    let to_container = relay.stdin.take().context("relay has no input")?;
+    ssh_agent::relay_streams(from_container, to_container, move || {
+        smol::net::unix::UnixStream::connect(local_socket.clone())
+    })
+    .await
 }
 
 /// The git credentials of this machine, made available in the container.
@@ -294,6 +397,8 @@ impl DockerExecConnection {
             local_ssh_agent: LocalAgent::find(),
             ssh_agent_forwarding: Default::default(),
             local_git: Some("git".to_string()),
+            local_gpg: LocalGpg::find(),
+            gpg_agent_forwarding: Default::default(),
             git_credential_forwarding: Default::default(),
             executor: cx.background_executor().clone(),
         };
@@ -968,6 +1073,41 @@ impl DockerExecConnection {
         Ok(Some(socket))
     }
 
+    /// Has the GPG agent of this machine sign and decrypt for the programs of
+    /// the container, which are given the public keys of this machine. This
+    /// happens in the background: a machine or a container without GPG is
+    /// left alone.
+    fn forward_gpg_agent(&self) -> Result<()> {
+        let Some(local_gpg) = self.local_gpg.clone() else {
+            return Ok(());
+        };
+        if self.path_style() == PathStyle::Windows {
+            return Ok(());
+        }
+        let docker_cli = self.docker_cli().to_string();
+        let host = self.host.clone();
+        let exec_arguments = vec![
+            "exec".to_string(),
+            "-u".to_string(),
+            self.connection_options.remote_user.clone(),
+            "-i".to_string(),
+            self.connection_options.container_id.clone(),
+        ];
+        let remote_binary_path = self.remote_binary_path()?;
+        let in_container = move |program: &[&str]| {
+            let mut arguments = exec_arguments.clone();
+            arguments.extend(program.iter().map(|argument| argument.to_string()));
+            new_docker_command(&docker_cli, host.as_ref(), arguments)
+        };
+        let forwarding = self.executor.spawn(async move {
+            if let Err(error) = relay_gpg_agent(local_gpg, remote_binary_path, in_container).await {
+                log::info!("Not forwarding the GPG agent: {error:#}");
+            }
+        });
+        *self.gpg_agent_forwarding.lock() = Some(forwarding);
+        Ok(())
+    }
+
     /// Has git in the container ask the git of this machine for credentials,
     /// and returns the environment that configures it to.
     fn forward_git_credentials(&self, unique_identifier: &str) -> Result<Vec<(String, String)>> {
@@ -1375,6 +1515,9 @@ impl RemoteConnection for DockerExecConnection {
                 }
             }
             Err(error) => log::warn!("Not forwarding the git credentials: {error:#}"),
+        }
+        if let Err(error) = self.forward_gpg_agent() {
+            log::warn!("Not forwarding the GPG agent: {error:#}");
         }
         for env_var in ["RUST_LOG", "RUST_BACKTRACE", "ZED_GENERATE_MINIDUMPS"] {
             if let Some(value) = std::env::var(env_var).ok() {
@@ -3435,6 +3578,95 @@ exit 0"#,
 
     #[cfg(unix)]
     #[test]
+    fn forwards_the_local_gpg_agent_and_public_keys_into_the_container() -> Result<()> {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir()?;
+        // Stands for the agent of this machine, which speaks first.
+        let local_agent_socket = directory.path().join("S.gpg-agent.extra");
+        let local_agent = std::os::unix::net::UnixListener::bind(&local_agent_socket)?;
+        std::thread::spawn(move || {
+            while let Ok((mut connection, _)) = local_agent.accept() {
+                connection.write_all(b"OK\n").ok();
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+        let script = |name: &str, contents: String| -> Result<String> {
+            let path = directory.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{contents}"))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            Ok(path.display().to_string())
+        };
+        let gpgconf = script(
+            "gpgconf",
+            format!(
+                "[ \"$*\" = '--list-dirs agent-extra-socket' ] && echo '{}'",
+                local_agent_socket.display()
+            ),
+        )?;
+        let gpg = script(
+            "gpg",
+            "case \"$*\" in --export) printf 'PUBLIC KEYS' ;; --export-ownertrust) printf 'TRUST' ;; esac"
+                .to_string(),
+        )?;
+        // Stands for the container. Its side of the relay opens a connection,
+        // as it does when a program there connects to the agent, and what
+        // the agent says comes back on its standard input.
+        let docker_cli = fake_docker_cli(
+            &directory.path().join("engine"),
+            r#"case "$*" in
+*"gpgconf --list-dirs agent-socket") echo /home/user/.gnupg/S.gpg-agent ;;
+*"gpg --import-ownertrust") cat > "$0.ownertrust" ;;
+*"gpg --import") cat > "$0.keys" ;;
+*socket-relay*) printf '\000\000\000\005\000\000\000\000\000'; dd bs=1 count=12 2>/dev/null > "$0.reply"; sleep 60 ;;
+esac"#,
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.local_gpg = Some(LocalGpg { gpg, gpgconf });
+
+        connection.forward_gpg_agent()?;
+
+        let reply_path = format!("{docker_cli}.reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read(&reply_path).unwrap_or_default().len() < 12 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the local agent greets the program of the container"
+            );
+            dispatcher.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert_eq!(std::fs::read(&reply_path)?, b"\0\0\0\x08\0\0\0\0\x01OK\n");
+        assert_eq!(
+            std::fs::read_to_string(format!("{docker_cli}.keys"))?,
+            "PUBLIC KEYS"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{docker_cli}.ownertrust"))?,
+            "TRUST"
+        );
+        let mut calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                "exec -u user -i container_id /tmp/zed/remote-server socket-relay /home/user/.gnupg/S.gpg-agent ",
+                "exec -u user -i container_id gpg --import ",
+                "exec -u user -i container_id gpg --import-ownertrust ",
+                "exec -u user -i container_id gpgconf --list-dirs agent-socket ",
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn forwards_git_credential_requests_to_the_local_git() -> Result<()> {
         let directory = tempfile::tempdir()?;
         // Stands for the git of this machine, which knows the credentials.
@@ -3803,6 +4035,8 @@ exit 0"#,
             local_ssh_agent: None,
             ssh_agent_forwarding: Default::default(),
             local_git: None,
+            local_gpg: None,
+            gpg_agent_forwarding: Default::default(),
             git_credential_forwarding: Default::default(),
             executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }

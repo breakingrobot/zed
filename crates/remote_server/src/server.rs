@@ -113,6 +113,12 @@ pub enum Commands {
     GitCredentialRelay {
         socket: std::path::PathBuf,
     },
+    /// Serves a socket, relaying each connection made to it over stdio to a
+    /// socket of the machine Zed runs on.
+    #[cfg(unix)]
+    SocketRelay {
+        socket: std::path::PathBuf,
+    },
     /// A git credential helper that asks the machine Zed runs on.
     #[cfg(unix)]
     GitCredential {
@@ -141,7 +147,31 @@ fn git_credential(socket: &std::path::Path, operation: &str) -> anyhow::Result<(
 }
 
 #[cfg(unix)]
-fn serve_relay(socket: &std::path::Path) -> anyhow::Result<()> {
+fn serve_socket_relay(socket: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    // GPG refuses a home directory that others can read.
+    if let Some(directory) = socket.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)
+            .with_context(|| format!("creating {directory:?}"))?;
+    }
+    let listener = listen_on_private_socket(socket)?;
+    smol::block_on(remote::ssh_agent::serve_streams(
+        listener,
+        smol::Unblock::new(std::io::stdout()),
+        smol::Unblock::new(std::io::stdin()),
+        tcp::stdin_closed(),
+    ))
+}
+
+#[cfg(unix)]
+fn listen_on_private_socket(
+    socket: &std::path::Path,
+) -> anyhow::Result<smol::net::unix::UnixListener> {
     use anyhow::Context as _;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -156,6 +186,12 @@ fn serve_relay(socket: &std::path::Path) -> anyhow::Result<()> {
         .with_context(|| format!("listening on {socket:?}"))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
         .context("restricting the socket to its user")?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn serve_relay(socket: &std::path::Path) -> anyhow::Result<()> {
+    let listener = listen_on_private_socket(socket)?;
     smol::block_on(remote::ssh_agent::serve(
         listener,
         smol::Unblock::new(std::io::stdout()),
@@ -193,6 +229,8 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         Commands::SshAgent { socket } | Commands::GitCredentialRelay { socket } => {
             serve_relay(&socket)
         }
+        #[cfg(unix)]
+        Commands::SocketRelay { socket } => serve_socket_relay(&socket),
         #[cfg(unix)]
         Commands::GitCredential { socket, operation } => git_credential(&socket, &operation),
         Commands::Tcp {

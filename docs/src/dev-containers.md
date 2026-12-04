@@ -123,12 +123,19 @@ The list names each port with the `label` that `portsAttributes` (or `otherPorts
 The SSH agent of your machine is available in the container, so `git` and `ssh` there can use your keys without the keys being copied into it. Zed sets `SSH_AUTH_SOCK` for the terminals, the tasks and the git operations of the project, and relays what is asked of the agent to the one of the machine Zed runs on: the agent that `SSH_AUTH_SOCK` names, or the OpenSSH Authentication Agent service on Windows.
 
 The agent is not forwarded when the machine has none, or when the dev container sets `SSH_AUTH_SOCK` itself in `remoteEnv`.
+The lifecycle commands of `devcontainer.json`, such as `postCreateCommand`, run without the agent and without the git credentials of your machine: both are only available once Zed is connected to the container.
 
 ### Git credentials
 
 Git in the container asks the git of your machine for the credentials of the HTTPS remotes, so the credential helper you already use, such as Git Credential Manager or the macOS keychain, serves the container too. When your machine has no credentials for a remote, git asks for them in the container as usual, and the ones you give are saved by the credential helper of your machine.
 
 Zed configures this through the environment of the terminals, the tasks and the git operations of the project (`GIT_CONFIG_COUNT` and the variables that go with it). A dev container that sets `GIT_CONFIG_COUNT` itself in `remoteEnv` keeps its own configuration.
+
+### GPG keys
+
+To sign commits with GPG in the container, install GnuPG in it, for example with a Feature or in its Dockerfile. When both your machine and the container have GnuPG, Zed copies your public keys and their trust into the container, and has the GPG agent of your machine sign and decrypt for the programs of the container. Your private keys stay on your machine.
+
+This is available when Zed runs on macOS or Linux.
 
 ### Leaving the container
 
