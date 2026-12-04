@@ -1467,6 +1467,12 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: true
     pub dev_container_mount_wayland_socket: Option<bool>,
+    /// Whether to set up the Docker of the dev containers, when they have
+    /// one, to ask for the registry logins of your machine. A container
+    /// that already has a Docker configuration keeps it.
+    ///
+    /// Default: true
+    pub dev_container_docker_credential_helper: Option<bool>,
     /// Whether this machine has GPUs to give to the dev containers whose
     /// `hostRequirements` ask for one.
     ///

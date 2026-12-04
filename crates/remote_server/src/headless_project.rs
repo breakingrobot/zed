@@ -1468,6 +1468,7 @@ impl HeadlessProject {
             compose: request.compose,
             copy_git_config: request.copy_git_config.unwrap_or(true),
             mount_wayland_socket: request.mount_wayland_socket.unwrap_or(false),
+            docker_credential_helper: request.docker_credential_helper.unwrap_or(false),
             gpu_available: request.gpu_available,
             creation_log: creation_log.clone(),
             dotfiles: request.dotfiles.map(|dotfiles| DotfilesSettings {

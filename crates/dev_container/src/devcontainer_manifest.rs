@@ -77,6 +77,7 @@ pub(crate) struct DevContainerManifest {
     workspace_volume: Option<String>,
     copy_git_config: bool,
     mount_wayland_socket: bool,
+    docker_credential_helper: bool,
     gpu_available: Option<bool>,
     creation_log: CreationLog,
 }
@@ -233,6 +234,7 @@ impl DevContainerManifest {
             workspace_volume: context.workspace_volume.clone(),
             copy_git_config: context.copy_git_config,
             mount_wayland_socket: context.mount_wayland_socket,
+            docker_credential_helper: context.docker_credential_helper,
             gpu_available: context.gpu_available,
             creation_log: context.creation_log.clone(),
         })
@@ -2901,6 +2903,53 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
     }
 
+    /// Has the Docker of the container, when it has one, ask Zed for the
+    /// logins of registries, which Zed answers with those of the machine it
+    /// runs on. A container that already has a Docker configuration keeps it.
+    async fn install_docker_credential_helper(&self, devcontainer_up: &DevContainerUp) {
+        if !self.docker_credential_helper {
+            return;
+        }
+        let mut install_helper = Command::new("/bin/sh");
+        install_helper.args([
+            "-c",
+            r#"command -v docker >/dev/null 2>&1 || exit 0
+mkdir -p /usr/local/bin && printf %s "$1" > /usr/local/bin/docker-credential-zed && chmod 755 /usr/local/bin/docker-credential-zed"#,
+            "sh",
+            DOCKER_CREDENTIAL_HELPER,
+        ]);
+        let mut configure_docker = Command::new("/bin/sh");
+        configure_docker.args([
+            "-c",
+            r#"command -v docker >/dev/null 2>&1 || exit 0
+config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+[ -e "$config" ] || { mkdir -p "$(dirname "$config")" && printf %s '{"credsStore":"zed"}' > "$config"; }"#,
+        ]);
+        // Only root can add a program to the `PATH` of everyone, and the
+        // Docker configuration is the one of the user of the container.
+        for (user, command) in [
+            ("root", install_helper),
+            (devcontainer_up.remote_user.as_str(), configure_docker),
+        ] {
+            let installed = self
+                .docker_client
+                .run_docker_exec(
+                    &devcontainer_up.container_id,
+                    &devcontainer_up.remote_workspace_folder,
+                    user,
+                    &HashMap::default(),
+                    command,
+                )
+                .await;
+            if let Err(error) = installed {
+                log::warn!(
+                    "Failed to install the Docker credential helper in the dev container: {error}"
+                );
+                return;
+            }
+        }
+    }
+
     async fn run_remote_scripts(
         &self,
         devcontainer_up: &DevContainerUp,
@@ -2908,6 +2957,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         container_started: bool,
     ) -> Result<(), DevContainerError> {
         self.copy_git_config(devcontainer_up).await;
+        self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
         if existing_container.is_none() {
@@ -3447,6 +3497,17 @@ pub(crate) async fn spawn_dev_container(
 }
 
 const CONTAINER_WAYLAND_SOCKET: &str = "/tmp/zed-wayland.sock";
+
+/// The credential helper of the container. Zed tells the programs it starts
+/// there where its remote server is; for the others, Docker goes on without
+/// a login when told there is none.
+const DOCKER_CREDENTIAL_HELPER: &str = r#"#!/bin/sh
+if [ -x "$ZED_DOCKER_CREDENTIAL_SERVER" ]; then
+    exec "$ZED_DOCKER_CREDENTIAL_SERVER" docker-credential "$@"
+fi
+echo "credentials not found in native keychain"
+exit 1
+"#;
 
 #[derive(Debug)]
 struct DockerBuildResources {
@@ -4405,6 +4466,7 @@ mod test {
             compose: None,
             copy_git_config: true,
             mount_wayland_socket: false,
+            docker_credential_helper: false,
             gpu_available: None,
             creation_log: Default::default(),
             dotfiles: None,
@@ -9509,6 +9571,63 @@ chmod +x ./install.sh
             test_dependencies.docker.recorded_exec_commands(),
             ["'/bin/sh' '-c' 'true'"]
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_a_docker_credential_helper_in_the_container(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let executed_for = async |docker_credential_helper: bool, cx: &mut TestAppContext| {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_default_devcontainer_manifest(
+                    cx,
+                    r#"{
+                    "name": "cli-docker-credential-test",
+                    "image": "test_image:latest",
+                    "remoteUser": "dev"
+                }"#,
+                )
+                .await
+                .unwrap();
+            devcontainer_manifest.docker_credential_helper = docker_credential_helper;
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+            cx.run_until_parked();
+
+            test_dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|exec| {
+                    let arguments = exec
+                        ._inner_command
+                        .get_args()
+                        .map(|argument| argument.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                    (exec._user.clone(), arguments.join("\n"))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let executed = executed_for(true, cx).await;
+        let users: Vec<&str> = executed.iter().map(|(user, _)| user.as_str()).collect();
+        // Only root can add a program to the `PATH` of everyone, and the
+        // Docker configuration is the one of the user of the container.
+        assert_eq!(users, ["root", "dev"]);
+        assert!(
+            executed[0]
+                .1
+                .contains("/usr/local/bin/docker-credential-zed"),
+            "{executed:?}"
+        );
+        assert!(
+            executed[1].1.contains(r#"{"credsStore":"zed"}"#),
+            "{executed:?}"
+        );
+
+        assert_eq!(executed_for(false, cx).await, []);
     }
 
     #[cfg(not(target_os = "windows"))]

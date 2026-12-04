@@ -449,6 +449,7 @@ async fn start_dev_container_on_host(
             compose: context.compose.clone(),
             copy_git_config: Some(context.copy_git_config),
             mount_wayland_socket: Some(context.mount_wayland_socket),
+            docker_credential_helper: Some(context.docker_credential_helper),
             gpu_available: context.gpu_available,
             rebuild: context.build_mode != DevContainerBuildMode::Reuse,
             rebuild_without_cache: context.build_mode == DevContainerBuildMode::RebuildWithoutCache,

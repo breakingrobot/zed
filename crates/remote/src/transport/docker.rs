@@ -160,6 +160,8 @@ pub(crate) struct DockerExecConnection {
     local_gpg: Option<LocalGpg>,
     gpg_agent_forwarding: parking_lot::Mutex<Option<Task<()>>>,
     git_credential_forwarding: parking_lot::Mutex<Option<GitCredentialForwarding>>,
+    local_docker: Option<LocalDocker>,
+    docker_credential_forwarding: parking_lot::Mutex<Option<DockerCredentialForwarding>>,
     executor: BackgroundExecutor,
 }
 
@@ -208,6 +210,143 @@ async fn answer_git_credential_request(git: String, request: Vec<u8>) -> std::io
     } else {
         Vec::new()
     })
+}
+
+/// Where the Docker of this machine keeps the logins of registries.
+#[derive(Clone)]
+struct LocalDocker {
+    config: PathBuf,
+    /// Where the credential helpers are, when not on the `PATH`.
+    helper_directory: Option<PathBuf>,
+}
+
+impl LocalDocker {
+    fn find() -> Self {
+        let directory = std::env::var_os("DOCKER_CONFIG")
+            .filter(|directory| !directory.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths::home_dir().join(".docker"));
+        Self {
+            config: directory.join("config.json"),
+            helper_directory: None,
+        }
+    }
+}
+
+/// The host of a registry, as it is named in the Docker configuration or
+/// asked of a credential helper.
+fn registry_host(server: &str) -> &str {
+    let host = server
+        .strip_prefix("https://")
+        .or_else(|| server.strip_prefix("http://"))
+        .unwrap_or(server);
+    host.split_once('/').map_or(host, |(host, _)| host)
+}
+
+/// Answers a request of the Docker credential helper of the container, which
+/// is the operation on a line followed by the registry, with the login that
+/// the Docker of this machine has for that registry. No answer means none.
+///
+/// See: https://github.com/docker/docker-credential-helpers#development
+async fn answer_docker_credential_request(
+    local_docker: LocalDocker,
+    request: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Credentials<'a> {
+        #[serde(rename = "ServerURL")]
+        server_url: &'a str,
+        username: &'a str,
+        secret: &'a str,
+    }
+
+    let request = String::from_utf8_lossy(&request);
+    let Some(("get", server)) = request.split_once('\n') else {
+        return Ok(Vec::new());
+    };
+    let server = server.trim();
+    let Ok(config) = smol::fs::read(&local_docker.config).await else {
+        return Ok(Vec::new());
+    };
+    let config: serde_json::Value = match serde_json::from_slice(&config) {
+        Ok(config) => config,
+        Err(error) => {
+            log::warn!("Ignoring {:?}: {error}", local_docker.config);
+            return Ok(Vec::new());
+        }
+    };
+    let registry = registry_host(server);
+
+    let helper = config
+        .get("credHelpers")
+        .and_then(|helpers| helpers.get(registry).or_else(|| helpers.get(server)))
+        .or_else(|| config.get("credsStore"))
+        .and_then(|helper| helper.as_str())
+        .filter(|helper| !helper.is_empty());
+    if let Some(helper) = helper {
+        let program = format!("docker-credential-{helper}");
+        let program = match &local_docker.helper_directory {
+            Some(directory) => directory.join(&program),
+            None => PathBuf::from(program),
+        };
+        let mut command = util::command::new_command(&program);
+        command
+            .arg("get")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = command.spawn()?;
+        if let Some(mut input) = process.stdin.take() {
+            futures::AsyncWriteExt::write_all(&mut input, server.as_bytes()).await?;
+        }
+        let output = process.output().await?;
+        // The helper has no login for registries the user never logged in to.
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+    }
+
+    let login = config
+        .get("auths")
+        .and_then(|logins| logins.as_object())
+        .and_then(|logins| {
+            logins
+                .iter()
+                .find(|(logged_in_server, _)| registry_host(logged_in_server) == registry)
+        })
+        .map(|(_, login)| login);
+    let Some(login) = login else {
+        return Ok(Vec::new());
+    };
+    if let Some(identity_token) = login.get("identitytoken").and_then(|token| token.as_str()) {
+        return Ok(serde_json::to_vec(&Credentials {
+            server_url: server,
+            username: "<token>",
+            secret: identity_token,
+        })?);
+    }
+    let decoded = login
+        .get("auth")
+        .and_then(|encoded| encoded.as_str())
+        .and_then(|encoded| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+        })
+        .and_then(|decoded| String::from_utf8(decoded).ok());
+    let Some((username, secret)) = decoded
+        .as_deref()
+        .and_then(|decoded| decoded.split_once(':'))
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::to_vec(&Credentials {
+        server_url: server,
+        username,
+        secret,
+    })?)
 }
 
 /// The GPG programs of this machine.
@@ -377,6 +516,13 @@ struct GitCredentialForwarding {
     relay: Task<()>,
 }
 
+/// The Docker logins of this machine, made available in the container.
+struct DockerCredentialForwarding {
+    /// What tells the credential helper of the container how to ask for them.
+    environment: Vec<(String, String)>,
+    relay: Task<()>,
+}
+
 /// The SSH agent of this machine, made available in the container.
 struct SshAgentForwarding {
     /// The socket of the agent in the container.
@@ -471,6 +617,8 @@ impl DockerExecConnection {
             local_gpg: LocalGpg::find(),
             gpg_agent_forwarding: Default::default(),
             git_credential_forwarding: Default::default(),
+            local_docker: Some(LocalDocker::find()),
+            docker_credential_forwarding: Default::default(),
             executor: cx.background_executor().clone(),
         };
         let (release_channel, version, commit) = cx.update(|cx| {
@@ -1255,6 +1403,45 @@ impl DockerExecConnection {
         Ok(Some(GitCredentialForwarding { environment, relay }))
     }
 
+    /// Has the Docker credential helper that Zed installs in dev containers
+    /// ask this machine for the logins of registries, and returns the
+    /// environment that tells it how to.
+    fn forward_docker_credentials(&self, unique_identifier: &str) -> Result<Vec<(String, String)>> {
+        let Some(forwarding) = self.start_docker_credential_forwarding(unique_identifier)? else {
+            return Ok(Vec::new());
+        };
+        let environment = forwarding.environment.clone();
+        *self.docker_credential_forwarding.lock() = Some(forwarding);
+        Ok(environment)
+    }
+
+    fn start_docker_credential_forwarding(
+        &self,
+        unique_identifier: &str,
+    ) -> Result<Option<DockerCredentialForwarding>> {
+        let Some(local_docker) = self.local_docker.clone() else {
+            return Ok(None);
+        };
+        if self.path_style() == PathStyle::Windows {
+            return Ok(None);
+        }
+        let socket = format!(
+            "/tmp/zed-docker-credential-{}.sock",
+            socket_name(unique_identifier)
+        );
+        let relay = self.start_relay("docker-credential-relay", &socket, move |request| {
+            answer_docker_credential_request(local_docker.clone(), request)
+        })?;
+        let environment = vec![
+            (
+                "ZED_DOCKER_CREDENTIAL_SERVER".to_string(),
+                self.remote_binary_path()?,
+            ),
+            ("ZED_DOCKER_CREDENTIAL_SOCK".to_string(), socket),
+        ];
+        Ok(Some(DockerCredentialForwarding { environment, relay }))
+    }
+
     /// Runs a subcommand of the remote server in the container that listens
     /// on `socket` and writes the requests it receives there to its output,
     /// and answers each of them with `exchange`.
@@ -1643,6 +1830,15 @@ impl RemoteConnection for DockerExecConnection {
             }
             Err(error) => log::warn!("Not forwarding the git credentials: {error:#}"),
         }
+        match self.forward_docker_credentials(&unique_identifier) {
+            Ok(environment) => {
+                for (name, value) in environment {
+                    docker_args.push("-e".to_string());
+                    docker_args.push(format!("{name}={value}"));
+                }
+            }
+            Err(error) => log::warn!("Not forwarding the Docker credentials: {error:#}"),
+        }
         if let Err(error) = self.forward_gpg_agent() {
             log::warn!("Not forwarding the GPG agent: {error:#}");
         }
@@ -1860,6 +2056,12 @@ impl RemoteConnection for DockerExecConnection {
             environment.extend(git_credentials.environment);
             forwarding.push(git_credentials.relay);
         }
+        if let Some(docker_credentials) =
+            self.start_docker_credential_forwarding(unique_identifier)?
+        {
+            environment.extend(docker_credentials.environment);
+            forwarding.push(docker_credentials.relay);
+        }
         Ok(ForwardedCredentials::new(environment, forwarding))
     }
 
@@ -1960,6 +2162,12 @@ impl RemoteConnection for DockerExecConnection {
             docker_args.push(format!("SSH_AUTH_SOCK={}", forwarding.socket));
         }
         if let Some(forwarding) = self.git_credential_forwarding.lock().as_ref() {
+            for (name, value) in &forwarding.environment {
+                docker_args.push("-e".to_string());
+                docker_args.push(format!("{name}={value}"));
+            }
+        }
+        if let Some(forwarding) = self.docker_credential_forwarding.lock().as_ref() {
             for (name, value) in &forwarding.environment {
                 docker_args.push("-e".to_string());
                 docker_args.push(format!("{name}={value}"));
@@ -4194,6 +4402,115 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
+    fn forwards_docker_credential_requests_to_the_docker_login_of_this_machine() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("config.json");
+        // `bWU6c2VjcmV0` is `me:secret`.
+        std::fs::write(
+            &config,
+            r#"{
+                "auths": { "https://ghcr.io/v1/": { "auth": "bWU6c2VjcmV0" } },
+                "credHelpers": { "example.com": "fake" }
+            }"#,
+        )?;
+        // Stands for a credential helper of this machine, such as the one of
+        // the keychain.
+        let helper = directory.path().join("docker-credential-fake");
+        let helper_reply = r#"{"ServerURL":"example.com","Username":"you","Secret":"token"}"#;
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > \"$0.operation\"\ncat > \"$0.input\"\nprintf '%s' '{helper_reply}'"
+            ),
+        )?;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
+        let file_reply = r#"{"ServerURL":"ghcr.io","Username":"me","Secret":"secret"}"#;
+        let framed = |reply: &str| {
+            let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+            frame.extend_from_slice(reply.as_bytes());
+            frame
+        };
+        let expected_replies = [framed(file_reply), framed(helper_reply), framed("")].concat();
+        // Stands for the process in the container: docker there asks for the
+        // login of three registries, the last of which this machine lacks.
+        let docker_cli = fake_docker_cli(
+            &directory.path().join("engine"),
+            &format!(
+                "printf '\\000\\000\\000\\013get\\nghcr.io'\nprintf '\\000\\000\\000\\017get\\nexample.com'\nprintf '\\000\\000\\000\\020get\\nunknown.test'\ndd bs=1 count={} 2>/dev/null > \"$0.reply\"\nsleep 60",
+                expected_replies.len()
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.local_docker = Some(LocalDocker {
+            config,
+            helper_directory: Some(directory.path().to_path_buf()),
+        });
+
+        let environment = connection.forward_docker_credentials("workspace 7/a")?;
+
+        let expected_environment = [
+            ("ZED_DOCKER_CREDENTIAL_SERVER", "/tmp/zed/remote-server"),
+            (
+                "ZED_DOCKER_CREDENTIAL_SOCK",
+                "/tmp/zed-docker-credential-workspace-7-a.sock",
+            ),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(environment, expected_environment);
+        let reply_path = format!("{docker_cli}.reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read(&reply_path).unwrap_or_default().len() < expected_replies.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "this machine answers the container"
+            );
+            dispatcher.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert_eq!(std::fs::read(&reply_path)?, expected_replies);
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.operation", helper.display()))?,
+            "get"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!("{}.input", helper.display()))?,
+            "example.com"
+        );
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            calls.contains(
+                &"exec -u user -i container_id /tmp/zed/remote-server docker-credential-relay /tmp/zed-docker-credential-workspace-7-a.sock "
+                    .to_string()
+            ),
+            "{calls:?}"
+        );
+
+        let terminal = connection.build_command(
+            None,
+            &[],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::Yes,
+        )?;
+        for (name, value) in &expected_environment {
+            assert!(
+                terminal.args.contains(&format!("{name}={value}")),
+                "{name} in {:?}",
+                terminal.args
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn forwards_the_ports_that_programs_of_the_container_listen_on() -> Result<()> {
         let free_port = || -> Result<u16> {
             Ok(std::net::TcpListener::bind("127.0.0.1:0")?
@@ -4549,6 +4866,8 @@ esac"#,
             local_gpg: None,
             gpg_agent_forwarding: Default::default(),
             git_credential_forwarding: Default::default(),
+            local_docker: None,
+            docker_credential_forwarding: Default::default(),
             executor: BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0))),
         }
     }
