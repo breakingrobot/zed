@@ -516,6 +516,7 @@ fn show_dev_container_modal(
         return;
     }
 
+    dev_container_suggest::dismiss_suggestions(workspace, cx);
     let fs = workspace.project().read(cx).fs().clone();
     // A known configuration does not have to be found in the project, which
     // may not be scanned yet when it was just opened.

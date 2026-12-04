@@ -9,6 +9,8 @@ use ui::prelude::*;
 use util::ResultExt;
 use util::rel_path::RelPath;
 use workspace::Workspace;
+
+use crate::RemoteServerProjects;
 use workspace::notifications::NotificationId;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use worktree::UpdatedEntriesSet;
@@ -153,11 +155,13 @@ fn suggest_for_worktree(
     }
 
     cx.on_next_frame(window, move |workspace, _window, cx| {
-        struct DevContainerSuggestionNotification;
+        // The project is already being opened in a dev container, as when
+        // a rebuild reopened it here first.
+        if workspace.active_modal::<RemoteServerProjects>(cx).is_some() {
+            return;
+        }
 
-        let notification_id = NotificationId::composite::<DevContainerSuggestionNotification>(
-            SharedString::from(project_path.clone()),
-        );
+        let notification_id = suggestion_notification_id(&project_path);
 
         workspace.show_notification(notification_id, cx, |cx| {
             cx.new(move |cx| {
@@ -199,6 +203,28 @@ fn suggest_for_worktree(
             })
         });
     });
+}
+
+struct DevContainerSuggestionNotification;
+
+fn suggestion_notification_id(project_path: &str) -> NotificationId {
+    NotificationId::composite::<DevContainerSuggestionNotification>(SharedString::from(
+        project_path.to_string(),
+    ))
+}
+
+/// Dismisses the suggestions to open the project in a dev container, once
+/// it is being opened in one.
+pub(crate) fn dismiss_suggestions(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    let project_paths = workspace
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    for project_path in project_paths {
+        workspace.dismiss_notification(&suggestion_notification_id(&project_path), cx);
+    }
 }
 
 pub fn open_dev_container_from_cli(
