@@ -63,8 +63,8 @@ use workspace::{
 use zed_actions::{
     AttachToRunningContainer, CloneRepositoryInContainerVolume,
     CloneRepositoryInNamedContainerVolume, OpenAttachedContainerConfiguration, OpenDevContainer,
-    OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
-    RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
+    OpenDevContainerConfiguration, OpenFolderInDevContainer, OpenRecent, OpenRemote,
+    RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
 };
 
 actions!(
@@ -832,6 +832,7 @@ pub fn init(cx: &mut App) {
         clone_in_volume::open_clone_in_volume_modal(clone_in_volume::TargetVolume::Named, cx)
     });
     cx.on_action(|_: &ShowDevContainerLog, cx| show_dev_container_log(cx));
+    cx.on_action(|_: &OpenFolderInDevContainer, cx| open_folder_in_dev_container(cx));
     cx.on_action(|_: &OpenAttachedContainerConfiguration, cx| {
         attach_to_container::open_attach_to_container_modal(
             attach_to_container::Purpose::Configure,
@@ -881,6 +882,53 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+/// Asks for a folder of this machine, opens it, and opens it in its dev
+/// container.
+fn open_folder_in_dev_container(cx: &mut App) {
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        let app_state = workspace.app_state().clone();
+        let folder = workspace.prompt_for_open_path(
+            gpui::PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Open in Dev Container".into()),
+            },
+            project::DirectoryLister::Local(workspace.project().clone(), app_state.fs.clone()),
+            OpenPathPromptMode::SelectPath,
+            window,
+            cx,
+        );
+        let open_options = OpenOptions {
+            requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+            open_mode: if default_open_in_new_window(cx) {
+                OpenMode::NewWindow
+            } else {
+                OpenMode::Activate
+            },
+            ..OpenOptions::default()
+        };
+        cx.spawn_in(window, async move |_, cx| {
+            let Some(folder) = folder.await?.filter(|folder| !folder.paths.is_empty()) else {
+                return anyhow::Ok(());
+            };
+            let opened = cx
+                .update(|_, cx| workspace::open_paths(&folder.paths, app_state, open_options, cx))?
+                .await?;
+            opened.window.update(cx, |_, window, cx| {
+                window.dispatch_action(OpenDevContainer.boxed_clone(), cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to open the folder in a dev container",
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
+    });
 }
 
 fn show_dev_container_log(cx: &mut App) {

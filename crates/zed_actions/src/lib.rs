@@ -744,6 +744,12 @@ pub struct AttachToRunningContainer;
 #[serde(deny_unknown_fields)]
 pub struct OpenAttachedContainerConfiguration;
 
+/// Opens a folder of this machine in its dev container.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct OpenFolderInDevContainer;
+
 /// Clones a repository into a container volume and opens it in its dev
 /// container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]

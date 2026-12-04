@@ -33,6 +33,8 @@ When you open a project that contains the `.devcontainer/devcontainer.json` dire
 If you dismiss the prompt or want to reopen the project inside a container later, you can use Zed's command palette to run the "Project: Open Remote" command and select the option to open the project in a dev container.
 Alternatively, you can reach for the Remote Projects modal (through the {#kb projects::OpenRemote} binding) and choose the "Connect Dev Container" option.
 
+To open another folder of your machine in its dev container, run {#action projects::OpenFolderInDevContainer} and select the folder.
+
 ### Trust
 
 Creating a dev container runs commands of the project on your machine, such as its `initializeCommand` and the build of its image. When the project is in [Restricted Mode](./worktree-trust.md), Zed asks you to trust it first, then opens it in the dev container. The project in the container is trusted as well.
