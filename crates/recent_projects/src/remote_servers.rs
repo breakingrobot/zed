@@ -2538,7 +2538,8 @@ impl RemoteServerProjects {
                 host.options.connection_options().display_name()
             ),
         };
-        dev_container::start_creation_log(&log_header, None).log_err();
+        let creation_log = dev_container::CreationLog::start(&log_header, None);
+        context.creation_log = creation_log.clone();
 
         // The lifecycle commands run on a container whose engine is on this
         // machine; for one on a remote host, that host runs them.
@@ -2566,7 +2567,7 @@ impl RemoteServerProjects {
             let host = context.host.as_ref().map(|host| host.options.clone());
 
             let creation = start_dev_container_with_config(context, config, environment).await;
-            dev_container::finish_creation_log();
+            creation_log.finish();
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.dismiss_notification(&dev_container_creation_notification_id(), cx);

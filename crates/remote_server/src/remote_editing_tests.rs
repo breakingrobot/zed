@@ -4831,6 +4831,99 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
 
 #[cfg(unix)]
 #[gpui::test]
+async fn test_creating_two_dev_containers_at_once_streams_the_output_of_each(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    let configuration = json!({
+        ".devcontainer": {
+            "devcontainer.json": r#"{ "image": "debian" }"#,
+        },
+    });
+    fs.insert_tree(
+        path!("/code"),
+        json!({ "first": configuration.clone(), "second": configuration }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let second_is_pulling = engine_directory.path().join("second-is-pulling");
+    let first_engine = engine_directory.path().join("first");
+    let second_engine = engine_directory.path().join("second");
+    // The first creation is still pulling its image when the second one
+    // starts, and both fail there.
+    std::fs::write(
+        &first_engine,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\npull) while [ ! -e '{}' ]; do sleep 0.05; done; echo 'output of the first'; exit 1 ;;\nbuild|buildx|run|create) exit 1 ;;\nesac\nexit 0\n",
+            second_is_pulling.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &second_engine,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\npull) echo 'output of the second'; touch '{}'; exit 1 ;;\nbuild|buildx|run|create) exit 1 ;;\nesac\nexit 0\n",
+            second_is_pulling.display()
+        ),
+    )
+    .unwrap();
+    for engine in [&first_engine, &second_engine] {
+        std::fs::set_permissions(engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let creation_output = async |name: &str, engine: &Path| {
+        let mut responses = proto_client
+            .request_stream(proto::StartDevContainer {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                project_directory: format!("/code/{name}"),
+                config_name: "default".to_string(),
+                config_path: format!("/code/{name}/.devcontainer/devcontainer.json"),
+                engine: Some(engine.to_string_lossy().into_owned()),
+                ..proto::StartDevContainer::default()
+            })
+            .await
+            .expect("the creation should start");
+        let mut log_output = Vec::new();
+        while let Some(response) = futures::StreamExt::next(&mut responses).await {
+            if let Ok(response) = response {
+                log_output.extend(response.log_output);
+            }
+        }
+        String::from_utf8_lossy(&log_output).into_owned()
+    };
+
+    let (first_output, second_output) = futures::join!(
+        creation_output("first", &first_engine),
+        creation_output("second", &second_engine)
+    );
+
+    assert!(
+        first_output.contains("output of the first")
+            && !first_output.contains("output of the second"),
+        "{first_output}"
+    );
+    assert!(
+        second_output.contains("output of the second")
+            && !second_output.contains("output of the first"),
+        "{second_output}"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
 async fn test_creating_the_dev_container_of_a_repository_cloned_into_a_volume_of_the_host(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

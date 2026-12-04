@@ -9,7 +9,8 @@ use util::{ResultExt as _, command::Command};
 
 use crate::{
     command_json::{
-        describe_command, evaluate_json_command, evaluate_yaml_command, run_logged_command,
+        CreationLog, describe_command, evaluate_json_command, evaluate_yaml_command,
+        run_logged_command,
     },
     devcontainer_api::DevContainerError,
     devcontainer_json::{MountDefinition, UserEnvProbe},
@@ -262,6 +263,7 @@ pub(crate) struct Docker {
     /// engine has no `compose` command of its own.
     standalone_compose: Option<String>,
     has_buildx: bool,
+    creation_log: CreationLog,
 }
 
 impl DockerInspect {
@@ -308,11 +310,18 @@ impl Docker {
             kind,
             standalone_compose: standalone_compose(docker_cli, kind).await,
             has_buildx,
+            creation_log: CreationLog::default(),
         }
     }
 
     /// Runs Docker Compose through the program the user chose, when there
     /// is one, instead of the `compose` command of the engine.
+    /// Writes the output of the long commands to the log of a creation.
+    pub(crate) fn with_creation_log(mut self, creation_log: CreationLog) -> Self {
+        self.creation_log = creation_log;
+        self
+    }
+
     pub(crate) fn with_compose_program(mut self, program: Option<String>) -> Self {
         if program.is_some() {
             self.standalone_compose = program;
@@ -330,7 +339,7 @@ impl Docker {
 
         // Pulling a large image takes a while, which the log shows the progress of.
         let description = describe_command(&command);
-        let output = run_logged_command(&mut command, &description, None)
+        let output = run_logged_command(&self.creation_log, &mut command, &description, None)
             .await
             .map_err(|e| {
                 log::error!("Error pulling image: {e}");
@@ -652,7 +661,7 @@ impl DockerClient for Docker {
         }
 
         let description = describe_command(&command);
-        let output = run_logged_command(&mut command, &description, None)
+        let output = run_logged_command(&self.creation_log, &mut command, &description, None)
             .await
             .map_err(|e| {
                 log::error!("Error running docker compose up: {e}");
@@ -705,7 +714,7 @@ impl DockerClient for Docker {
             [flag, script] if *flag == "-c" => script.to_string_lossy().into_owned(),
             _ => inner_program_script.clone(),
         };
-        let output = run_logged_command(&mut command, &description, None)
+        let output = run_logged_command(&self.creation_log, &mut command, &description, None)
             .await
             .map_err(|e| {
                 log::error!("Error running command {e} in container exec");
@@ -1826,6 +1835,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
         let given_id = "given_docker_id";
 
@@ -1862,6 +1872,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
         assert_eq!(
             docker
@@ -1875,6 +1886,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "wslc".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
         assert_eq!(
             wslc.create_docker_list_running_containers()
@@ -1929,6 +1941,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
         assert_eq!(
             docker
@@ -1946,6 +1959,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
         assert_eq!(
             docker
@@ -1975,6 +1989,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "docker".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
         assert_eq!(
             docker
@@ -2106,6 +2121,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "wslc".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
 
         let inspect = wslc.create_docker_inspect("container");
@@ -2204,6 +2220,7 @@ mod test {
             standalone_compose: None,
             docker_cli: "false".to_string(),
             has_buildx: false,
+            creation_log: Default::default(),
         };
 
         let result = gpui::block_on(docker.run_docker_exec(

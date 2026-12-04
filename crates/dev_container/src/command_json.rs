@@ -2,9 +2,13 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     process::Output,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, channel::mpsc::UnboundedSender};
 use serde::Deserialize;
@@ -21,63 +25,89 @@ pub fn creation_log_path() -> PathBuf {
     paths::logs_dir().join("dev_container.log")
 }
 
-struct CreationLog {
-    file: std::fs::File,
+/// The log of the commands run to create one dev container.
+///
+/// Each creation writes to its own log, so that two containers created at
+/// once do not write into the output of each other. The default log keeps
+/// nothing.
+#[derive(Clone, Default)]
+pub struct CreationLog {
+    state: Arc<Mutex<Option<CreationLogState>>>,
+}
+
+struct CreationLogState {
+    /// The file at [`creation_log_path`], which only the creation that
+    /// started last writes to.
+    file: Option<std::fs::File>,
+    generation: usize,
     /// Where the output is sent as well, when the container is created for
     /// another machine, whose user follows the creation there.
     forward: Option<UnboundedSender<Vec<u8>>>,
 }
 
-static CREATION_LOG: Mutex<Option<CreationLog>> = Mutex::new(None);
+static LAST_CREATION: AtomicUsize = AtomicUsize::new(0);
 
-/// Starts writing the output of the commands run to create a dev container
-/// to the creation log, after `header`, in place of the log of the previous
-/// creation. The output is also sent to `forward` until
-/// [`finish_creation_log`].
-pub fn start_creation_log(
-    header: &str,
-    forward: Option<UnboundedSender<Vec<u8>>>,
-) -> std::io::Result<()> {
+impl CreationLog {
+    /// Starts the log of a creation with `header`, in place of the log of
+    /// the previous creation. The output is also sent to `forward` until
+    /// [`CreationLog::finish`].
+    pub fn start(header: &str, forward: Option<UnboundedSender<Vec<u8>>>) -> Self {
+        let generation = LAST_CREATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let file = create_creation_log_file(header)
+            .context("creating the dev container creation log")
+            .log_err();
+        Self {
+            state: Arc::new(Mutex::new(Some(CreationLogState {
+                file,
+                generation,
+                forward,
+            }))),
+        }
+    }
+
+    /// Stops keeping the output, which closes the channel it is sent to.
+    pub fn finish(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.take();
+        }
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(state) = state.as_mut()
+        {
+            if state.generation == LAST_CREATION.load(Ordering::SeqCst)
+                && let Some(file) = state.file.as_mut()
+            {
+                file.write_all(bytes).log_err();
+            }
+            if let Some(forward) = &state.forward {
+                forward.unbounded_send(bytes.to_vec()).ok();
+            }
+        }
+    }
+}
+
+fn create_creation_log_file(header: &str) -> std::io::Result<std::fs::File> {
     let path = creation_log_path();
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
     let mut file = std::fs::File::create(&path)?;
     writeln!(file, "{header}")?;
-    if let Ok(mut log) = CREATION_LOG.lock() {
-        *log = Some(CreationLog { file, forward });
-    }
-    Ok(())
-}
-
-/// Stops writing to the creation log, which closes the channel its output is
-/// sent to.
-pub fn finish_creation_log() {
-    if let Ok(mut log) = CREATION_LOG.lock() {
-        log.take();
-    }
-}
-
-pub(crate) fn write_to_creation_log(bytes: &[u8]) {
-    if let Ok(mut log) = CREATION_LOG.lock()
-        && let Some(log) = log.as_mut()
-    {
-        log.file.write_all(bytes).log_err();
-        if let Some(forward) = &log.forward {
-            forward.unbounded_send(bytes.to_vec()).ok();
-        }
-    }
+    Ok(file)
 }
 
 /// Runs a command like `Command::output`, while writing its output to the
 /// creation log as it comes. Only `description` is written of the command
 /// itself, as its arguments can hold the values of secrets.
 pub(crate) async fn run_logged_command(
+    creation_log: &CreationLog,
     command: &mut Command,
     description: &str,
     input: Option<&[u8]>,
 ) -> Result<Output, std::io::Error> {
-    write_to_creation_log(format!("\n$ {description}\n").as_bytes());
+    creation_log.write(format!("\n$ {description}\n").as_bytes());
     // The log is read as text, where color codes would show as noise.
     let mut child = command
         .env("NO_COLOR", "1")
@@ -94,8 +124,8 @@ pub(crate) async fn run_logged_command(
         stdin.flush().await?;
     }
     let (stdout, stderr) = futures::join!(
-        read_logged(child.stdout.take()),
-        read_logged(child.stderr.take())
+        read_logged(creation_log, child.stdout.take()),
+        read_logged(creation_log, child.stderr.take())
     );
     let status = child.status().await?;
     Ok(Output {
@@ -105,7 +135,10 @@ pub(crate) async fn run_logged_command(
     })
 }
 
-async fn read_logged(stream: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, std::io::Error> {
+async fn read_logged(
+    creation_log: &CreationLog,
+    stream: Option<impl AsyncRead + Unpin>,
+) -> Result<Vec<u8>, std::io::Error> {
     let Some(mut stream) = stream else {
         return Ok(Vec::new());
     };
@@ -116,7 +149,7 @@ async fn read_logged(stream: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, 
         let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
             return Ok(collected);
         };
-        write_to_creation_log(chunk);
+        creation_log.write(chunk);
         collected.extend_from_slice(chunk);
     }
 }
@@ -133,11 +166,13 @@ pub(crate) fn describe_command(command: &Command) -> String {
     }
 }
 
-pub(crate) struct DefaultCommandRunner;
+pub(crate) struct DefaultCommandRunner {
+    creation_log: CreationLog,
+}
 
 impl DefaultCommandRunner {
-    pub(crate) fn new() -> Self {
-        Self
+    pub(crate) fn new(creation_log: CreationLog) -> Self {
+        Self { creation_log }
     }
 }
 
@@ -145,7 +180,7 @@ impl DefaultCommandRunner {
 impl CommandRunner for DefaultCommandRunner {
     async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
         let description = describe_command(command);
-        run_logged_command(command, &description, None).await
+        run_logged_command(&self.creation_log, command, &description, None).await
     }
 
     async fn run_command_with_input(
@@ -154,7 +189,7 @@ impl CommandRunner for DefaultCommandRunner {
         input: &[u8],
     ) -> Result<Output, std::io::Error> {
         let description = describe_command(command);
-        run_logged_command(command, &description, Some(input)).await
+        run_logged_command(&self.creation_log, command, &description, Some(input)).await
     }
 }
 

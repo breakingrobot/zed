@@ -18,7 +18,7 @@ use util::{ResultExt, command::Command, paths::normalize_path};
 use crate::{
     DevContainerBuildMode, DevContainerConfig, DevContainerContext, DotfilesSettings,
     LifecycleCredentials,
-    command_json::{CommandRunner, DefaultCommandRunner, write_to_creation_log},
+    command_json::{CommandRunner, CreationLog, DefaultCommandRunner},
     devcontainer_api::{DevContainerError, DevContainerUp, get_backup_project_name},
     devcontainer_json::{
         ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, LifecycleHook,
@@ -76,6 +76,7 @@ pub(crate) struct DevContainerManifest {
     lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
     workspace_volume: Option<String>,
     copy_git_config: bool,
+    creation_log: CreationLog,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
 
@@ -138,6 +139,7 @@ struct LifecycleRunner {
     remote_folder: String,
     remote_user: String,
     remote_env: HashMap<String, String>,
+    creation_log: CreationLog,
 }
 
 impl LifecycleRunner {
@@ -149,7 +151,7 @@ impl LifecycleRunner {
     ) -> Result<(), DevContainerError> {
         for (hook, scripts) in stages {
             log::debug!("Running {hook:?} commands");
-            write_to_creation_log(
+            self.creation_log.write(
                 format!(
                     "\nRunning the {} of the dev container…\n",
                     hook.property_name()
@@ -228,6 +230,7 @@ impl DevContainerManifest {
             lifecycle_credentials: context.lifecycle_credentials.clone(),
             workspace_volume: context.workspace_volume.clone(),
             copy_git_config: context.copy_git_config,
+            creation_log: context.creation_log.clone(),
         })
     }
 
@@ -2964,7 +2967,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         if let Some(lifecycle_credentials) = &self.lifecycle_credentials
             && (!stages.is_empty() || !deferred_stages.is_empty())
         {
-            write_to_creation_log(
+            self.creation_log.write(
                 "\nConnecting to the container to give the lifecycle commands the credentials of this machine…\n"
                     .as_bytes(),
             );
@@ -2988,6 +2991,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             remote_folder: self.remote_workspace_folder()?.display().to_string(),
             remote_user: devcontainer_up.remote_user.clone(),
             remote_env,
+            creation_log: self.creation_log.clone(),
         };
         lifecycle_runner.run(stages).await?;
 
@@ -3341,12 +3345,13 @@ pub(crate) async fn read_devcontainer_configuration(
 ) -> Result<DevContainer, DevContainerError> {
     let docker = Docker::new(&context.engine_cli(), context.use_buildkit)
         .await
-        .with_compose_program(context.compose.clone());
+        .with_compose_program(context.compose.clone())
+        .with_creation_log(context.creation_log.clone());
     let mut dev_container = DevContainerManifest::new(
         context,
         environment,
         Arc::new(docker),
-        Arc::new(DefaultCommandRunner::new()),
+        Arc::new(DefaultCommandRunner::new(context.creation_log.clone())),
         config,
         &context.project_directory.as_ref(),
     )
@@ -3363,12 +3368,13 @@ pub(crate) async fn spawn_dev_container(
 ) -> Result<DevContainerUp, DevContainerError> {
     let docker = Docker::new(&context.engine_cli(), context.use_buildkit)
         .await
-        .with_compose_program(context.compose.clone());
+        .with_compose_program(context.compose.clone())
+        .with_creation_log(context.creation_log.clone());
     let mut devcontainer_manifest = DevContainerManifest::new(
         context,
         environment,
         Arc::new(docker),
-        Arc::new(DefaultCommandRunner::new()),
+        Arc::new(DefaultCommandRunner::new(context.creation_log.clone())),
         config,
         local_project_path,
     )
@@ -4338,6 +4344,7 @@ mod test {
             use_buildkit: None,
             compose: None,
             copy_git_config: true,
+            creation_log: Default::default(),
             dotfiles: None,
             default_features: HashMap::new(),
             fs: fs.clone(),

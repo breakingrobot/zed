@@ -16,7 +16,7 @@ use util::shell::Shell;
 
 mod attached_container;
 mod command_json;
-pub use command_json::{creation_log_path, finish_creation_log, start_creation_log};
+pub use command_json::{CreationLog, creation_log_path};
 mod devcontainer_api;
 mod devcontainer_json;
 mod devcontainer_manifest;
@@ -83,6 +83,8 @@ pub struct DevContainerContext {
     /// Whether the git configuration of the user is copied into the
     /// containers that have none.
     pub copy_git_config: bool,
+    /// Where the output of the commands that create the container goes.
+    pub creation_log: CreationLog,
     pub build_mode: DevContainerBuildMode,
     pub use_buildkit: Option<bool>,
     pub dotfiles: Option<DotfilesSettings>,
@@ -207,6 +209,7 @@ impl DevContainerContext {
             use_buildkit,
             compose,
             copy_git_config,
+            creation_log: CreationLog::default(),
             dotfiles,
             default_features,
             fs,
@@ -835,6 +838,7 @@ mod tests {
             use_buildkit: None,
             compose: None,
             copy_git_config: true,
+            creation_log: Default::default(),
             dotfiles: None,
             default_features: Default::default(),
             fs: FakeFs::new(cx.executor()),

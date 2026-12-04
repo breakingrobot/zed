@@ -1444,6 +1444,14 @@ impl HeadlessProject {
         mut cx: AsyncApp,
     ) -> Result<impl Stream<Item = Result<proto::StartDevContainerResponse>>> {
         let request = envelope.payload;
+        let (log_output_tx, log_output_rx) = mpsc::unbounded();
+        let creation_log = dev_container::CreationLog::start(
+            &format!(
+                "Creating the dev container of {}",
+                request.project_directory
+            ),
+            Some(log_output_tx),
+        );
         let context = this.read_with(&cx, |this, cx| DevContainerContext {
             background_executor: cx.background_executor().clone(),
             project_directory: Arc::from(Path::new(&request.project_directory)),
@@ -1459,6 +1467,7 @@ impl HeadlessProject {
             use_buildkit: request.use_buildkit,
             compose: request.compose,
             copy_git_config: request.copy_git_config.unwrap_or(true),
+            creation_log: creation_log.clone(),
             dotfiles: request.dotfiles.map(|dotfiles| DotfilesSettings {
                 repository: dotfiles.repository,
                 install_command: dotfiles.install_command,
@@ -1485,21 +1494,12 @@ impl HeadlessProject {
             config_path: PathBuf::from(request.config_path),
         };
         let environment = context.environment(&mut cx).await;
-        let (log_output_tx, log_output_rx) = mpsc::unbounded();
-        dev_container::start_creation_log(
-            &format!(
-                "Creating the dev container of {}",
-                request.project_directory
-            ),
-            Some(log_output_tx),
-        )
-        .log_err();
         let creation = cx.spawn(async move |_| {
             let creation =
                 dev_container::start_dev_container_with_config(context, Some(config), environment)
                     .await;
             // Ends the stream of the output, after which the outcome is sent.
-            dev_container::finish_creation_log();
+            creation_log.finish();
             creation
         });
 
