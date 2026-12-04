@@ -143,8 +143,13 @@ impl AttachToContainerModal {
             containers,
             selected_index: 0,
             opens_in_new_window: default_open_in_new_window(cx),
+            focus_handle: None,
         };
-        let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        let picker = cx.new(|cx| {
+            let mut picker = Picker::uniform_list(delegate, window, cx);
+            picker.delegate.focus_handle = Some(picker.focus_handle(cx));
+            picker
+        });
         Self { picker }
     }
 }
@@ -177,6 +182,9 @@ struct AttachToContainerDelegate {
     /// Whether confirming opens a new window, and the secondary confirm
     /// reuses this one, or the other way around.
     opens_in_new_window: bool,
+    /// The focus handle of the picker, which the footer cannot read from the
+    /// picker while it renders.
+    focus_handle: Option<FocusHandle>,
 }
 
 impl PickerDelegate for AttachToContainerDelegate {
@@ -347,7 +355,7 @@ impl PickerDelegate for AttachToContainerDelegate {
         if self.matches.is_empty() {
             return None;
         }
-        let focus_handle = self.modal.upgrade()?.focus_handle(cx);
+        let focus_handle = self.focus_handle.clone()?;
         let (confirm_label, secondary_label) = match self.purpose {
             Purpose::Configure => ("Configure Image", "Configure Container"),
             Purpose::Attach if self.opens_in_new_window => {
