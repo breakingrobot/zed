@@ -48,6 +48,13 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
             window,
             cx,
         );
+        // The container of the window is the likeliest one to configure.
+        let current_container = match workspace.project().read(cx).remote_connection_options(cx) {
+            Some(RemoteConnectionOptions::Docker(options)) if purpose == Purpose::Configure => {
+                Some(options.container_id.clone())
+            }
+            _ => None,
+        };
         cx.spawn_in(window, async move |workspace, cx| {
             let Some((engine, host_client)) = engine.await else {
                 return;
@@ -75,7 +82,12 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
                 .background_spawn(async move { running_containers(&engine).await })
                 .await;
             match containers {
-                Ok(containers) => {
+                Ok(mut containers) => {
+                    if let Some(current_container) = &current_container {
+                        containers.sort_by_key(|container| {
+                            !is_same_container(&container.id, current_container)
+                        });
+                    }
                     modal
                         .update_in(cx, |modal, window, cx| {
                             modal.picker.update(cx, |picker, cx| {
@@ -103,6 +115,11 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
         })
         .detach();
     });
+}
+
+/// Engines list containers by the first characters of their ID.
+fn is_same_container(id: &str, other_id: &str) -> bool {
+    !id.is_empty() && !other_id.is_empty() && (id.starts_with(other_id) || other_id.starts_with(id))
 }
 
 /// The engine of the machine the project of the workspace lives on, with
