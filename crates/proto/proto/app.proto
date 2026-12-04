@@ -93,6 +93,8 @@ message StartDevContainer {
   optional bool gpu_available = 14;
   // Unset by the versions that never mounted it.
   optional bool mount_wayland_socket = 15;
+  // Unset by the versions that never installed it.
+  optional bool docker_credential_helper = 16;
 }
 
 message DevContainerDotfiles {

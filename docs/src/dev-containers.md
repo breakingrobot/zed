@@ -215,6 +215,14 @@ Git in the container asks the git of your machine for the credentials of the HTT
 
 Zed configures this through the environment of the terminals, the tasks and the git operations of the project (`GIT_CONFIG_COUNT` and the variables that go with it). A dev container that sets `GIT_CONFIG_COUNT` itself in `remoteEnv` keeps its own configuration.
 
+### Docker logins
+
+When the dev container has the Docker CLI, for example with the `docker-in-docker` or `docker-outside-of-docker` Feature, Docker there asks Zed for the logins of registries, and Zed answers with those of your machine: the ones `docker login` saved in its Docker configuration or in its credential helper, such as the keychain. Pulling an image of a private registry you are logged in to on your machine works in the container without logging in again.
+
+For this, Zed installs a credential helper, `docker-credential-zed`, in `/usr/local/bin` of the container and names it in the Docker configuration of the container user. A container that already has a Docker configuration keeps it. The helper only reads your logins: `docker login` in the container fails, so log in to the registry on your machine instead, or remove `credsStore` from the `~/.docker/config.json` of the container to log in there. Outside of the terminals and tasks of Zed, the helper tells Docker there is no login.
+
+Set `dev_container_docker_credential_helper` to `false` in your settings to keep Zed from setting this up.
+
 ### GPG keys
 
 To sign commits with GPG in the container, install GnuPG in it, for example with a Feature or in its Dockerfile. When both your machine and the container have GnuPG, Zed copies your public keys and their trust into the container, and has the GPG agent of your machine sign and decrypt for the programs of the container. Your private keys stay on your machine.

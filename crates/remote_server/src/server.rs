@@ -125,6 +125,66 @@ pub enum Commands {
         socket: std::path::PathBuf,
         operation: String,
     },
+    /// Serves the requests of `docker-credential` on a socket, relaying them
+    /// over stdio to the machine Zed runs on.
+    #[cfg(unix)]
+    DockerCredentialRelay {
+        socket: std::path::PathBuf,
+    },
+    /// A Docker credential helper that asks the machine Zed runs on.
+    #[cfg(unix)]
+    DockerCredential {
+        operation: String,
+    },
+}
+
+/// Does what Docker asks of this credential helper, which only reads: it
+/// prints the login that the machine Zed runs on has for a registry.
+///
+/// See: https://github.com/docker/docker-credential-helpers#development
+#[cfg(unix)]
+fn docker_credential(operation: &str) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::io::{Read as _, Write as _};
+
+    // Docker reads what went wrong on the standard output of its helpers.
+    let refuse = |message: &str| -> ! {
+        println!("{message}");
+        std::process::exit(1)
+    };
+    match operation {
+        "get" => {
+            let mut request = b"get\n".to_vec();
+            std::io::stdin()
+                .read_to_end(&mut request)
+                .context("reading what Docker asks")?;
+            // The helper stays in the container after Zed is gone, and Docker
+            // goes on without a login when told there is none.
+            let reply = std::env::var_os("ZED_DOCKER_CREDENTIAL_SOCK")
+                .and_then(|socket| {
+                    smol::block_on(remote::ssh_agent::request(
+                        std::path::Path::new(&socket),
+                        &request,
+                    ))
+                    .ok()
+                })
+                .unwrap_or_default();
+            if reply.is_empty() {
+                refuse("credentials not found in native keychain");
+            }
+            std::io::stdout()
+                .write_all(&reply)
+                .context("answering Docker")?;
+            Ok(())
+        }
+        "list" => {
+            println!("{{}}");
+            Ok(())
+        }
+        _ => refuse(
+            "Zed only reads the Docker logins of the machine it runs on: log in to the registry there",
+        ),
+    }
 }
 
 /// Asks the git of the machine Zed runs on to do what git asks of this
@@ -226,9 +286,11 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
         #[cfg(unix)]
         Commands::Exec => execute_command(),
         #[cfg(unix)]
-        Commands::SshAgent { socket } | Commands::GitCredentialRelay { socket } => {
-            serve_relay(&socket)
-        }
+        Commands::SshAgent { socket }
+        | Commands::GitCredentialRelay { socket }
+        | Commands::DockerCredentialRelay { socket } => serve_relay(&socket),
+        #[cfg(unix)]
+        Commands::DockerCredential { operation } => docker_credential(&operation),
         #[cfg(unix)]
         Commands::SocketRelay { socket } => serve_socket_relay(&socket),
         #[cfg(unix)]
