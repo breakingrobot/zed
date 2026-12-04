@@ -19,14 +19,13 @@ use crate::{
     command_json::{CommandRunner, DefaultCommandRunner},
     devcontainer_api::{DevContainerError, DevContainerUp},
     devcontainer_json::{
-        ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, ForwardPort,
-        LifecycleHook, LifecycleScript, MountDefinition, deserialize_devcontainer_json,
+        ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, LifecycleHook,
+        LifecycleScript, MountDefinition, deserialize_devcontainer_json,
         deserialize_devcontainer_json_from_value, deserialize_devcontainer_json_to_value,
     },
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
-        DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
-        compose_command,
+        DockerComposeVolume, DockerInspect, DockerPs, EngineKind, compose_command,
     },
     features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
     oci::{
@@ -1719,10 +1718,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             self.build_merged_resources(built_service_image, built_service_image_tag)?;
         resources.gpu = self.gpu_for_container().await;
 
-        let network_mode = main_service.network_mode.as_ref();
-        let network_mode_service = network_mode.and_then(|mode| mode.strip_prefix("service:"));
         let runtime_override_file = self
-            .write_runtime_override_file(&main_service_name, network_mode_service, resources)
+            .write_runtime_override_file(&main_service_name, resources)
             .await?;
 
         docker_compose_resources.files.push(runtime_override_file);
@@ -1733,11 +1730,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
     async fn write_runtime_override_file(
         &self,
         main_service_name: &str,
-        network_mode_service: Option<&str>,
         resources: DockerBuildResources,
     ) -> Result<PathBuf, DevContainerError> {
-        let config =
-            self.build_runtime_override(main_service_name, network_mode_service, resources)?;
+        let config = self.build_runtime_override(main_service_name, resources)?;
         let temp_base = std::env::temp_dir().join("devcontainer-zed");
         let config_location = temp_base.join("docker_compose_runtime.json");
 
@@ -1760,7 +1755,6 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
     fn build_runtime_override(
         &self,
         main_service_name: &str,
-        network_mode_service: Option<&str>,
         resources: DockerBuildResources,
     ) -> Result<DockerComposeConfig, DevContainerError> {
         let mut runtime_labels = HashMap::new();
@@ -1867,7 +1861,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             })
         });
 
-        let mut main_service = DockerComposeService {
+        let main_service = DockerComposeService {
             deploy,
             entrypoint,
             cap_add,
@@ -1879,100 +1873,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             environment,
             ..Default::default()
         };
-        // let mut extra_service_port_declarations: Vec<(String, DockerComposeService)> = Vec::new();
+        // `forwardPorts` are not published: the connection relays them, those
+        // of the other services through the dev container, to the loopback
+        // interface of the machine Zed runs on.
         let mut service_declarations: HashMap<String, DockerComposeService> = HashMap::new();
-        if let Some(forward_ports) = &self.dev_container().forward_ports {
-            let main_service_ports: Vec<String> = forward_ports
-                .iter()
-                .filter_map(|f| match f {
-                    ForwardPort::Number(port) => Some(port.to_string()),
-                    ForwardPort::String(port) => {
-                        let parts: Vec<&str> = port.split(":").collect();
-                        if parts.len() <= 1 {
-                            Some(port.to_string())
-                        } else if parts.len() == 2 {
-                            if parts[0] == main_service_name {
-                                Some(parts[1].to_string())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                })
-                .collect();
-            for port in main_service_ports {
-                // If the main service uses a different service's network bridge, append to that service's ports instead
-                if let Some(network_service_name) = network_mode_service {
-                    if let Some(service) = service_declarations.get_mut(network_service_name) {
-                        service.ports.push(DockerComposeServicePort {
-                            target: port.clone(),
-                            published: port,
-                            ..Default::default()
-                        });
-                    } else {
-                        service_declarations.insert(
-                            network_service_name.to_string(),
-                            DockerComposeService {
-                                ports: vec![DockerComposeServicePort {
-                                    target: port.clone(),
-                                    published: port,
-                                    ..Default::default()
-                                }],
-                                ..Default::default()
-                            },
-                        );
-                    }
-                } else {
-                    main_service.ports.push(DockerComposeServicePort {
-                        target: port.clone(),
-                        published: port,
-                        ..Default::default()
-                    });
-                }
-            }
-            let other_service_ports: Vec<(&str, &str)> = forward_ports
-                .iter()
-                .filter_map(|f| match f {
-                    ForwardPort::Number(_) => None,
-                    ForwardPort::String(port) => {
-                        let parts: Vec<&str> = port.split(":").collect();
-                        if parts.len() != 2 {
-                            None
-                        } else {
-                            if parts[0] == main_service_name {
-                                None
-                            } else {
-                                Some((parts[0], parts[1]))
-                            }
-                        }
-                    }
-                })
-                .collect();
-            for (service_name, port) in other_service_ports {
-                if let Some(service) = service_declarations.get_mut(service_name) {
-                    service.ports.push(DockerComposeServicePort {
-                        target: port.to_string(),
-                        published: port.to_string(),
-                        ..Default::default()
-                    });
-                } else {
-                    service_declarations.insert(
-                        service_name.to_string(),
-                        DockerComposeService {
-                            ports: vec![DockerComposeServicePort {
-                                target: port.to_string(),
-                                published: port.to_string(),
-                                ..Default::default()
-                            }],
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-        }
-
         service_declarations.insert(main_service_name.to_string(), main_service);
         let new_docker_compose_config = DockerComposeConfig {
             name: None,
@@ -2706,14 +2610,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
-        if let Some(forward_ports) = &self.dev_container().forward_ports {
-            for port in forward_ports {
-                if let ForwardPort::Number(port_number) = port {
-                    command.arg("-p");
-                    command.arg(format!("{port_number}:{port_number}"));
-                }
-            }
-        }
+        // `forwardPorts` are not published: the connection relays them to the
+        // loopback interface of the machine Zed runs on, where publishing
+        // would expose them on every interface of the machine of the engine.
         for app_port in &self.dev_container().app_port {
             command.arg("-p");
             command.arg(app_port);
@@ -4857,7 +4756,7 @@ mod test {
         let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
 
         let runtime_override = devcontainer_manifest
-            .build_runtime_override("app", None, resources)
+            .build_runtime_override("app", resources)
             .unwrap();
 
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
@@ -4876,10 +4775,41 @@ mod test {
     }
 
     #[gpui::test]
+    async fn should_not_publish_forward_ports_in_compose_override(cx: &mut TestAppContext) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "dockerComposeFile": "docker-compose.yml",
+                "service": "app",
+                "forwardPorts": [3000, "app:3001", "db:5432"]
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let (_, resources) = mount_options_test_resources(cx).await;
+
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        assert_eq!(
+            runtime_override["services"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["app"]
+        );
+        assert_eq!(runtime_override["services"]["app"].get("ports"), None);
+    }
+
+    #[gpui::test]
     async fn should_reserve_gpus_in_compose_override(cx: &mut TestAppContext) {
         let (devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
         let runtime_override = devcontainer_manifest
-            .build_runtime_override("app", None, resources)
+            .build_runtime_override("app", resources)
             .unwrap();
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
         assert_eq!(runtime_override["services"]["app"].get("deploy"), None);
@@ -4887,7 +4817,7 @@ mod test {
         let (devcontainer_manifest, mut resources) = mount_options_test_resources(cx).await;
         resources.gpu = true;
         let runtime_override = devcontainer_manifest
-            .build_runtime_override("app", None, resources)
+            .build_runtime_override("app", resources)
             .unwrap();
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
         assert_eq!(
@@ -5942,6 +5872,15 @@ chmod +x ./install.sh
         assert!(args.contains(&"SYS_PTRACE".to_string()));
         assert!(args.contains(&"--security-opt".to_string()));
         assert!(args.contains(&"seccomp=unconfined".to_string()));
+        // Only `appPort` is published: Zed relays `forwardPorts` itself, to
+        // the loopback interface of the machine it runs on.
+        let published_ports: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| *flag == "-p")
+            .map(|(_, port)| port)
+            .collect();
+        assert_eq!(published_ports, ["8084:8084", "8085:8086"]);
 
         let metadata_arg = args
             .iter()
@@ -6728,8 +6667,9 @@ ENV DOCKER_BUILDKIT=1
         assert_eq!(app_service.volumes.len(), 1);
         assert_eq!(app_service.volumes[0].target, "/var/lib/docker");
 
-        let db_service = runtime_config.services.get("db").expect("db service");
-        assert_eq!(db_service.ports.len(), 3);
+        // The forwarded ports are relayed by the connection, not published.
+        assert!(!runtime_config.services.contains_key("db"));
+        assert!(app_service.ports.is_empty());
 
         assert!(
             runtime_config
