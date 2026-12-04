@@ -286,9 +286,6 @@ impl PickerDelegate for AttachToContainerDelegate {
             self.dismissed(window, cx);
             return;
         }
-        let engine = self.engine.clone();
-        let host = engine.host.as_ref().map(|host| host.options.clone());
-        let app_state = workspace::AppState::global(cx);
         let open_options = OpenOptions {
             requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
             open_mode: if secondary == self.opens_in_new_window {
@@ -299,67 +296,10 @@ impl PickerDelegate for AttachToContainerDelegate {
             ..OpenOptions::default()
         };
         let failure_message = format!("Failed to attach to {}", container.name);
+        let app_state = workspace::AppState::global(cx);
+        let engine = self.engine.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let fs = app_state.fs.clone();
-            let AttachedContainer {
-                connection,
-                workspace_folder,
-                forward_ports,
-                post_attach_commands,
-            } = cx
-                .background_spawn(async move {
-                    let target = attach_to_container(&engine, &container).await?;
-                    let local_environment = std::env::vars_os()
-                        .filter_map(|(name, value)| {
-                            Some((name.into_string().ok()?, value.into_string().ok()?))
-                        })
-                        .collect();
-                    attached_container(fs.as_ref(), &container, target, &local_environment).await
-                })
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            let connection_options = RemoteConnectionOptions::Docker(DockerConnectionOptions {
-                name: connection.name,
-                remote_user: connection.remote_user,
-                container_id: connection.container_id,
-                upload_binary_over_docker_exec: false,
-                use_podman: connection.use_podman,
-                engine: connection.engine,
-                remote_env: connection.remote_env,
-                host,
-            });
-            open_remote_project(
-                connection_options.clone(),
-                // A remote project is opened at a folder, so a container
-                // without one opens at the home folder of its user.
-                vec![PathBuf::from(workspace_folder.as_deref().unwrap_or("~"))],
-                app_state,
-                open_options,
-                cx,
-            )
-            .await?;
-
-            cx.update(|_, cx| {
-                ExtensionStore::global(cx).update(cx, |store, cx| {
-                    for extension in &connection.extension_ids {
-                        store.install_latest_extension(Arc::from(extension.as_str()), cx);
-                    }
-                })
-            })?;
-            if !forward_ports.is_empty() || !post_attach_commands.is_empty() {
-                // The project just opened, so this is its connection.
-                let remote_connection = connect_in_background(connection_options, cx).await?;
-                for port in forward_ports {
-                    remote_connection.forward_port(port).await.log_err();
-                }
-                cx.background_spawn(run_post_attach_commands(
-                    remote_connection,
-                    post_attach_commands,
-                    workspace_folder,
-                ))
-                .detach();
-            }
-            anyhow::Ok(())
+            open_attached_container(engine, container, app_state, open_options, cx).await
         })
         .detach_and_prompt_err(&failure_message, window, cx, |error, _, _| {
             Some(format!("{error:#}"))
@@ -441,6 +381,78 @@ impl PickerDelegate for AttachToContainerDelegate {
                 ),
         )
     }
+}
+
+/// Opens the folder of a running container that its configuration, its
+/// dev container metadata or its image names, as the user they name.
+pub(crate) async fn open_attached_container(
+    engine: ContainerEngine,
+    container: RunningContainer,
+    app_state: Arc<workspace::AppState>,
+    open_options: OpenOptions,
+    cx: &mut gpui::AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let host = engine.host.as_ref().map(|host| host.options.clone());
+    let fs = app_state.fs.clone();
+    let AttachedContainer {
+        connection,
+        workspace_folder,
+        forward_ports,
+        post_attach_commands,
+    } = cx
+        .background_spawn(async move {
+            let target = attach_to_container(&engine, &container).await?;
+            let local_environment = std::env::vars_os()
+                .filter_map(|(name, value)| {
+                    Some((name.into_string().ok()?, value.into_string().ok()?))
+                })
+                .collect();
+            attached_container(fs.as_ref(), &container, target, &local_environment).await
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let connection_options = RemoteConnectionOptions::Docker(DockerConnectionOptions {
+        name: connection.name,
+        remote_user: connection.remote_user,
+        container_id: connection.container_id,
+        upload_binary_over_docker_exec: false,
+        use_podman: connection.use_podman,
+        engine: connection.engine,
+        remote_env: connection.remote_env,
+        host,
+    });
+    open_remote_project(
+        connection_options.clone(),
+        // A remote project is opened at a folder, so a container
+        // without one opens at the home folder of its user.
+        vec![PathBuf::from(workspace_folder.as_deref().unwrap_or("~"))],
+        app_state,
+        open_options,
+        cx,
+    )
+    .await?;
+
+    cx.update(|_, cx| {
+        ExtensionStore::global(cx).update(cx, |store, cx| {
+            for extension in &connection.extension_ids {
+                store.install_latest_extension(Arc::from(extension.as_str()), cx);
+            }
+        })
+    })?;
+    if !forward_ports.is_empty() || !post_attach_commands.is_empty() {
+        // The project just opened, so this is its connection.
+        let remote_connection = connect_in_background(connection_options, cx).await?;
+        for port in forward_ports {
+            remote_connection.forward_port(port).await.log_err();
+        }
+        cx.background_spawn(run_post_attach_commands(
+            remote_connection,
+            post_attach_commands,
+            workspace_folder,
+        ))
+        .detach();
+    }
+    anyhow::Ok(())
 }
 
 /// Runs the `postAttachCommand` of the configuration of an attached

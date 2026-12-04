@@ -610,6 +610,20 @@ pub async fn remove_container(engine: &ContainerEngine, id: &str) -> Result<(), 
     DockerClient::remove_container(&Docker::new(&cli, SKIP_BUILDKIT_PROBE).await, id).await
 }
 
+/// Starts the container of the engine of this machine that mounts the
+/// volume at `/workspaces`, to look into the volume.
+pub async fn explore_volume(
+    engine: &ContainerEngine,
+    volume: &str,
+) -> Result<RunningContainer, DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .explore_volume(volume)
+        .await
+}
+
 /// The named volumes of the engine of this machine.
 pub async fn container_volumes(engine: &ContainerEngine) -> Result<Vec<String>, DevContainerError> {
     let cli = engine.cli();

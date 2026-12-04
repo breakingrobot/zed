@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use dev_container::{ContainerEngine, container_volumes};
+use dev_container::{ContainerEngine, container_volumes, explore_volume};
 use editor::Editor;
 use fs::{RemoveOptions, RenameOptions};
 use futures::StreamExt as _;
@@ -28,7 +28,7 @@ use workspace::{
 };
 use zed_actions::OpenDevContainer;
 
-use crate::default_open_in_new_window;
+use crate::{attach_to_container::open_attached_container, default_open_in_new_window};
 
 /// Which volume a repository is cloned into.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,7 +138,20 @@ impl Render for CloneInVolumeModal {
                         clone_repository_in_volume(url, volume, None, window, cx);
                     }
                     TargetVolume::Named => {
-                        open_volume_picker(this.workspace.clone(), url, window, cx);
+                        let Some(engine) = this
+                            .workspace
+                            .upgrade()
+                            .map(|workspace| local_engine(workspace.read(cx), cx))
+                        else {
+                            return;
+                        };
+                        open_volume_picker(
+                            this.workspace.clone(),
+                            engine,
+                            VolumePurpose::CloneRepository(url),
+                            window,
+                            cx,
+                        );
                     }
                 }
                 cx.emit(DismissEvent);
@@ -209,28 +222,47 @@ fn is_valid_volume_name(name: &str) -> bool {
         })
 }
 
+/// Lists the volumes of the engine of this machine to open one in a
+/// container that mounts it.
+pub(crate) fn open_explore_volume_modal(cx: &mut App) {
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        let engine = local_engine(workspace, cx);
+        open_volume_picker(cx.weak_entity(), engine, VolumePurpose::Explore, window, cx);
+    });
+}
+
+/// What the picked volume is for.
+#[derive(Clone)]
+enum VolumePurpose {
+    /// Cloning the repository of this URL into it.
+    CloneRepository(String),
+    /// Opening it in a container that mounts it.
+    Explore,
+}
+
+/// A repository is cloned on this machine, so its volume is one of the
+/// engine of this machine.
+fn local_engine(workspace: &Workspace, cx: &App) -> ContainerEngine {
+    ContainerEngine {
+        host: None,
+        ..ContainerEngine::from_project(workspace.project().read(cx), cx)
+    }
+}
+
 fn open_volume_picker(
     workspace: WeakEntity<Workspace>,
-    url: String,
+    engine: ContainerEngine,
+    purpose: VolumePurpose,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(project) = workspace
-        .upgrade()
-        .map(|workspace| workspace.read(cx).project().clone())
-    else {
-        return;
-    };
-    // The repository is cloned on this machine, so its volume is one of the
-    // engine of this machine.
-    let engine = ContainerEngine {
-        host: None,
-        ..ContainerEngine::from_project(project.read(cx), cx)
-    };
     window
         .spawn(cx, async move |cx| {
             let volumes = cx
-                .background_spawn(async move { container_volumes(&engine).await })
+                .background_spawn({
+                    let engine = engine.clone();
+                    async move { container_volumes(&engine).await }
+                })
                 .await;
             let volumes = match volumes {
                 Ok(volumes) => volumes,
@@ -250,7 +282,14 @@ fn open_volume_picker(
                 .update_in(cx, |workspace, window, cx| {
                     let workspace_handle = cx.weak_entity();
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        VolumePickerModal::new(workspace_handle, url, volumes, window, cx)
+                        VolumePickerModal::new(
+                            workspace_handle,
+                            purpose,
+                            engine,
+                            volumes,
+                            window,
+                            cx,
+                        )
                     });
                 })
                 .ok();
@@ -265,7 +304,8 @@ struct VolumePickerModal {
 impl VolumePickerModal {
     fn new(
         workspace: WeakEntity<Workspace>,
-        url: String,
+        purpose: VolumePurpose,
+        engine: ContainerEngine,
         volumes: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -273,7 +313,9 @@ impl VolumePickerModal {
         let delegate = VolumePickerDelegate {
             modal: cx.weak_entity(),
             workspace,
-            url,
+            purpose,
+            engine,
+            opens_in_new_window: default_open_in_new_window(cx),
             matches: volumes.iter().cloned().map(VolumeMatch::Existing).collect(),
             volumes,
             selected_index: 0,
@@ -307,7 +349,9 @@ enum VolumeMatch {
 struct VolumePickerDelegate {
     modal: WeakEntity<VolumePickerModal>,
     workspace: WeakEntity<Workspace>,
-    url: String,
+    purpose: VolumePurpose,
+    engine: ContainerEngine,
+    opens_in_new_window: bool,
     volumes: Vec<String>,
     matches: Vec<VolumeMatch>,
     selected_index: usize,
@@ -317,19 +361,29 @@ impl PickerDelegate for VolumePickerDelegate {
     type ListItem = ListItem;
 
     fn name() -> &'static str {
-        "clone in named volume"
+        "container volumes"
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select a volume or enter the name of a new one…".into()
+        match self.purpose {
+            VolumePurpose::CloneRepository(_) => {
+                "Select a volume or enter the name of a new one…".into()
+            }
+            VolumePurpose::Explore => "Select a volume to explore in a container…".into(),
+        }
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some(if self.volumes.is_empty() {
-            "No volumes. Enter the name of a new one.".into()
-        } else {
-            "A volume name starts with a letter or a digit, followed by letters, digits, _, . or -."
-                .into()
+        Some(match self.purpose {
+            VolumePurpose::CloneRepository(_) if self.volumes.is_empty() => {
+                "No volumes. Enter the name of a new one.".into()
+            }
+            VolumePurpose::CloneRepository(_) => {
+                "A volume name starts with a letter or a digit, followed by letters, digits, _, . or -."
+                    .into()
+            }
+            VolumePurpose::Explore if self.volumes.is_empty() => "No volumes".into(),
+            VolumePurpose::Explore => "No matching volumes".into(),
         })
     }
 
@@ -366,7 +420,10 @@ impl PickerDelegate for VolumePickerDelegate {
             .map(VolumeMatch::Existing)
             .collect();
         let existing: HashSet<&str> = self.volumes.iter().map(String::as_str).collect();
-        if is_valid_volume_name(query) && !existing.contains(query) {
+        if matches!(self.purpose, VolumePurpose::CloneRepository(_))
+            && is_valid_volume_name(query)
+            && !existing.contains(query)
+        {
             self.matches.push(VolumeMatch::New(query.to_string()));
         }
         self.selected_index = self
@@ -376,14 +433,48 @@ impl PickerDelegate for VolumePickerDelegate {
         Task::ready(())
     }
 
-    fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(volume) = self.matches.get(self.selected_index) else {
             return;
         };
         let volume = match volume {
             VolumeMatch::Existing(volume) | VolumeMatch::New(volume) => volume.clone(),
         };
-        let url = self.url.clone();
+        let url = match self.purpose.clone() {
+            VolumePurpose::CloneRepository(url) => url,
+            VolumePurpose::Explore => {
+                let engine = self.engine.clone();
+                let app_state = AppState::global(cx);
+                let open_options = OpenOptions {
+                    requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+                    open_mode: if secondary == self.opens_in_new_window {
+                        OpenMode::Activate
+                    } else {
+                        OpenMode::NewWindow
+                    },
+                    ..OpenOptions::default()
+                };
+                let failure_message = format!("Failed to explore the volume {volume}");
+                cx.spawn_in(window, async move |_, cx| {
+                    let container = cx
+                        .background_spawn({
+                            let engine = engine.clone();
+                            async move { explore_volume(&engine, &volume).await }
+                        })
+                        .await
+                        .map_err(|error| anyhow::anyhow!("{error}"))?;
+                    open_attached_container(engine, container, app_state, open_options, cx).await
+                })
+                .detach_and_prompt_err(
+                    &failure_message,
+                    window,
+                    cx,
+                    |error, _, _| Some(format!("{error:#}")),
+                );
+                self.dismissed(window, cx);
+                return;
+            }
+        };
         let workspace = self.workspace.clone();
         // Replacing the modal of this picker drops the picker, so it waits
         // for the picker to be done updating.
