@@ -15,6 +15,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// The state of a listening socket in `/proc/net/tcp`.
 const LISTEN: &str = "0A";
 
+/// 127.0.0.11, as `/proc/net/tcp` writes it: the address of the DNS server
+/// that Docker runs for the containers of a user-defined network. Its socket
+/// is in the network of the container, but served from outside of it.
+const DOCKER_DNS_ADDRESS: &str = "0B00007F";
+
 /// Writes the listening ports, separated by spaces on one line, each time
 /// they change, until the standard input is closed.
 pub fn report() -> Result<()> {
@@ -81,7 +86,10 @@ fn parse_socket_table(table: &str) -> Vec<ListeningSocket> {
             if *columns.get(3)? != LISTEN {
                 return None;
             }
-            let (_, port) = columns.get(1)?.rsplit_once(':')?;
+            let (address, port) = columns.get(1)?.rsplit_once(':')?;
+            if address == DOCKER_DNS_ADDRESS {
+                return None;
+            }
             Some(ListeningSocket {
                 port: u16::from_str_radix(port, 16).ok()?,
                 inode: columns.get(9)?.parse().ok()?,
@@ -165,5 +173,33 @@ impl ProcessStatus {
             parent,
             has_terminal: terminal != 0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaves_out_the_dns_server_of_docker() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0B00007F:96A3 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22374 2 0000000009bdc8d8 100 0 0 10 0
+   1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 22375 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 22376 1 0000000000000000 100 0 0 10 0
+   3: 0100007F:1F91 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 22377 1 0000000000000000 100 0 0 10 0
+";
+        assert_eq!(
+            parse_socket_table(table),
+            [
+                ListeningSocket {
+                    port: 3000,
+                    inode: 22375
+                },
+                ListeningSocket {
+                    port: 8080,
+                    inode: 22376
+                },
+            ]
+        );
     }
 }
