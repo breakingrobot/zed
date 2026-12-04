@@ -15,6 +15,8 @@ use gpui::{
     Focusable, PromptLevel, Render, SharedString, Task, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
+use remote::RemoteClient;
+use remote_connection::dismiss_connection_modal;
 use ui::{
     ActiveTheme as _, Button, ButtonCommon as _, Clickable as _, Color, Disableable as _,
     FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, IntoElement,
@@ -28,7 +30,10 @@ use workspace::{
 };
 use zed_actions::OpenDevContainer;
 
-use crate::{attach_to_container::open_attached_container, default_open_in_new_window};
+use crate::{
+    attach_to_container::{connect_to_container_engine, open_attached_container},
+    default_open_in_new_window,
+};
 
 /// Which volume a repository is cloned into.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,6 +153,7 @@ impl Render for CloneInVolumeModal {
                         open_volume_picker(
                             this.workspace.clone(),
                             engine,
+                            None,
                             VolumePurpose::CloneRepository(url),
                             window,
                             cx,
@@ -222,12 +228,29 @@ fn is_valid_volume_name(name: &str) -> bool {
         })
 }
 
-/// Lists the volumes of the engine of this machine to open one in a
-/// container that mounts it.
+/// Lists the volumes of the engine of the machine of the project to open one
+/// in a container that mounts it.
 pub(crate) fn open_explore_volume_modal(cx: &mut App) {
     with_active_or_new_workspace(cx, |workspace, window, cx| {
-        let engine = local_engine(workspace, cx);
-        open_volume_picker(cx.weak_entity(), engine, VolumePurpose::Explore, window, cx);
+        let engine =
+            connect_to_container_engine(workspace, "Failed to list the volumes", window, cx);
+        cx.spawn_in(window, async move |workspace, cx| {
+            let Some((engine, host_client)) = engine.await else {
+                return;
+            };
+            cx.update(|window, cx| {
+                open_volume_picker(
+                    workspace,
+                    engine,
+                    host_client,
+                    VolumePurpose::Explore,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
     });
 }
 
@@ -252,6 +275,7 @@ fn local_engine(workspace: &Workspace, cx: &App) -> ContainerEngine {
 fn open_volume_picker(
     workspace: WeakEntity<Workspace>,
     engine: ContainerEngine,
+    host_client: Option<Entity<RemoteClient>>,
     purpose: VolumePurpose,
     window: &mut Window,
     cx: &mut App,
@@ -267,6 +291,9 @@ fn open_volume_picker(
             let volumes = match volumes {
                 Ok(volumes) => volumes,
                 Err(error) => {
+                    if let Some(workspace) = workspace.upgrade() {
+                        dismiss_connection_modal(&workspace, cx);
+                    }
                     cx.prompt(
                         PromptLevel::Critical,
                         "Failed to list the volumes",
@@ -286,6 +313,7 @@ fn open_volume_picker(
                             workspace_handle,
                             purpose,
                             engine,
+                            host_client,
                             volumes,
                             window,
                             cx,
@@ -306,6 +334,7 @@ impl VolumePickerModal {
         workspace: WeakEntity<Workspace>,
         purpose: VolumePurpose,
         engine: ContainerEngine,
+        host_client: Option<Entity<RemoteClient>>,
         volumes: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -315,6 +344,7 @@ impl VolumePickerModal {
             workspace,
             purpose,
             engine,
+            _host_client: host_client,
             opens_in_new_window: default_open_in_new_window(cx),
             pending_removal: None,
             confirming_removal: false,
@@ -363,6 +393,9 @@ struct VolumePickerDelegate {
     workspace: WeakEntity<Workspace>,
     purpose: VolumePurpose,
     engine: ContainerEngine,
+    /// Keeps the connection to the machine of the engine open while its
+    /// volumes are listed, when the window is not connected to it.
+    _host_client: Option<Entity<RemoteClient>>,
     opens_in_new_window: bool,
     /// Removing a volume, after which the list is refreshed.
     pending_removal: Option<Task<()>>,

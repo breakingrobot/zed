@@ -538,7 +538,12 @@ message Envelope {
     ListDevContainers list_dev_containers = 511;
     ListDevContainersResponse list_dev_containers_response = 512;
     StopContainer stop_container = 513;
-    RemoveContainer remove_container = 514; // current max
+    RemoveContainer remove_container = 514;
+    ListContainerVolumes list_container_volumes = 515;
+    ListContainerVolumesResponse list_container_volumes_response = 516;
+    ExploreVolume explore_volume = 517;
+    ExploreVolumeResponse explore_volume_response = 518;
+    RemoveVolume remove_volume = 519; // current max
   }
 
   reserved 87 to 88;

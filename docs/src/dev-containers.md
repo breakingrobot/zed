@@ -147,7 +147,7 @@ Zed keeps the clone in the `dev_containers/volumes` directory of its data direct
 
 ### Exploring a volume
 
-Run {#action projects::ExploreVolumeInDevContainer} from the command palette to look into a volume of the engine of your machine, such as one a repository was cloned into. Zed lists the named volumes, and opens the one you select in a container that mounts it at `/workspaces`. The container is created from the `mcr.microsoft.com/devcontainers/base:debian` image the first time, and used again the next times. Like the other containers Zed attaches to, it keeps running when you close its window.
+Run {#action projects::ExploreVolumeInDevContainer} from the command palette to look into a volume of the engine, such as one a repository was cloned into. In a project opened on an SSH host or in a WSL distribution, or in the window of a dev container that runs there, the volumes are those of the engine of that machine. Zed lists the named volumes, and opens the one you select in a container that mounts it at `/workspaces`. The container is created from the `mcr.microsoft.com/devcontainers/base:debian` image the first time, and used again the next times. Like the other containers Zed attaches to, it keeps running when you close its window.
 
 Hover over a volume in the list to remove it. Zed asks first, since the files the volume holds are deleted with it, and removes the container the volume was explored in as well. The engine refuses to remove a volume that another container still uses.
 
