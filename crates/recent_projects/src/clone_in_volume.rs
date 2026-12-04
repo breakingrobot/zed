@@ -8,7 +8,7 @@ use std::{
 
 use dev_container::{ContainerEngine, container_volumes};
 use editor::Editor;
-use fs::RemoveOptions;
+use fs::{RemoveOptions, RenameOptions};
 use futures::StreamExt as _;
 use gpui::{
     Action as _, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
@@ -21,6 +21,7 @@ use ui::{
     ListItemSpacing, ParentElement as _, Styled as _, StyledExt as _, Toggleable as _, div, h_flex,
     rems, v_flex,
 };
+use util::ResultExt as _;
 use workspace::{
     AppState, ModalView, MultiWorkspace, OpenMode, OpenOptions, Workspace,
     notifications::DetachAndPromptErr as _, with_active_or_new_workspace,
@@ -134,7 +135,7 @@ impl Render for CloneInVolumeModal {
                 match this.target_volume {
                     TargetVolume::New => {
                         let volume = volume_name(&url);
-                        clone_repository_in_volume(url, volume, window, cx);
+                        clone_repository_in_volume(url, volume, None, window, cx);
                     }
                     TargetVolume::Named => {
                         open_volume_picker(this.workspace.clone(), url, window, cx);
@@ -165,15 +166,19 @@ fn repository_url(repository: &str) -> String {
     }
 }
 
-/// A new volume name for the repository at `url`, after its name.
-fn volume_name(url: &str) -> String {
-    let repository_name = url
-        .trim_end_matches('/')
+/// The name of the repository at `url`, which `git clone` names its folder
+/// after.
+fn repository_name(url: &str) -> &str {
+    url.trim_end_matches('/')
         .rsplit(['/', ':'])
         .next()
         .unwrap_or_default()
-        .trim_end_matches(".git");
-    let mut name: String = repository_name
+        .trim_end_matches(".git")
+}
+
+/// A new volume name for the repository at `url`, after its name.
+fn volume_name(url: &str) -> String {
+    let mut name: String = repository_name(url)
         .chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-') {
@@ -243,8 +248,9 @@ fn open_volume_picker(
             };
             workspace
                 .update_in(cx, |workspace, window, cx| {
+                    let workspace_handle = cx.weak_entity();
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        VolumePickerModal::new(url, volumes, window, cx)
+                        VolumePickerModal::new(workspace_handle, url, volumes, window, cx)
                     });
                 })
                 .ok();
@@ -257,9 +263,16 @@ struct VolumePickerModal {
 }
 
 impl VolumePickerModal {
-    fn new(url: String, volumes: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        url: String,
+        volumes: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let delegate = VolumePickerDelegate {
             modal: cx.weak_entity(),
+            workspace,
             url,
             matches: volumes.iter().cloned().map(VolumeMatch::Existing).collect(),
             volumes,
@@ -293,6 +306,7 @@ enum VolumeMatch {
 
 struct VolumePickerDelegate {
     modal: WeakEntity<VolumePickerModal>,
+    workspace: WeakEntity<Workspace>,
     url: String,
     volumes: Vec<String>,
     matches: Vec<VolumeMatch>,
@@ -369,8 +383,19 @@ impl PickerDelegate for VolumePickerDelegate {
         let volume = match volume {
             VolumeMatch::Existing(volume) | VolumeMatch::New(volume) => volume.clone(),
         };
-        clone_repository_in_volume(self.url.clone(), volume, window, cx);
-        self.dismissed(window, cx);
+        let url = self.url.clone();
+        let workspace = self.workspace.clone();
+        // Replacing the modal of this picker drops the picker, so it waits
+        // for the picker to be done updating.
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.toggle_modal(window, cx, |window, cx| {
+                        FolderNameModal::new(url, volume, window, cx)
+                    });
+                })
+                .ok();
+        });
     }
 
     fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -399,7 +424,127 @@ impl PickerDelegate for VolumePickerDelegate {
     }
 }
 
-fn clone_repository_in_volume(url: String, volume: String, window: &mut Window, cx: &mut App) {
+/// Asks for the folder of the volume to clone the repository into, which
+/// defaults to the one `git clone` creates.
+struct FolderNameModal {
+    url: String,
+    volume: String,
+    folder_input: Entity<Editor>,
+    error: Option<SharedString>,
+}
+
+impl FolderNameModal {
+    fn new(url: String, volume: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let folder_input = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Enter the folder name…", window, cx);
+            editor.set_text(repository_name(&url), window, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor
+        });
+        window.focus(&folder_input.focus_handle(cx), cx);
+        cx.subscribe(&folder_input, |this: &mut Self, _, event, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) && this.error.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            url,
+            volume,
+            folder_input,
+            error: None,
+        }
+    }
+}
+
+/// Why `name` cannot name a folder of the volume, if it cannot.
+fn invalid_folder_name(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("Enter the name of the folder.")
+    } else if name == "." || name == ".." || name.contains(['/', '\\']) {
+        Some("A folder name cannot contain / or \\, nor be . or ..")
+    } else {
+        None
+    }
+}
+
+impl Focusable for FolderNameModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.folder_input.focus_handle(cx)
+    }
+}
+
+impl Render for FolderNameModal {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (message, color) = match &self.error {
+            Some(error) => (error.clone(), Color::Error),
+            None => (
+                format!(
+                    "The folder of /workspaces in \"{}\" to clone into.",
+                    self.volume
+                )
+                .into(),
+                Color::Muted,
+            ),
+        };
+        div()
+            .elevation_3(cx)
+            .w(rems(34.))
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(self.folder_input.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p_2()
+                    .rounded_b_sm()
+                    .bg(cx.theme().colors().editor_background)
+                    .child(Label::new(message).color(color).size(LabelSize::Small)),
+            )
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
+                cx.emit(DismissEvent);
+            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                let folder = this.folder_input.read(cx).text(cx);
+                let folder = folder.trim();
+                if let Some(error) = invalid_folder_name(folder) {
+                    this.error = Some(error.into());
+                    cx.notify();
+                    return;
+                }
+                clone_repository_in_volume(
+                    this.url.clone(),
+                    this.volume.clone(),
+                    Some(folder.to_string()),
+                    window,
+                    cx,
+                );
+                cx.emit(DismissEvent);
+            }))
+    }
+}
+
+impl EventEmitter<DismissEvent> for FolderNameModal {}
+
+impl ModalView for FolderNameModal {}
+
+/// Clones the repository at `url` into `folder` of the volume, or else into
+/// the folder `git clone` creates.
+fn clone_repository_in_volume(
+    url: String,
+    volume: String,
+    folder: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let app_state = AppState::global(cx);
     let fs = app_state.fs.clone();
     let volume_directory = dev_container::cloned_repositories_directory().join(volume);
@@ -415,18 +560,57 @@ fn clone_repository_in_volume(url: String, volume: String, window: &mut Window, 
     window
         .spawn(cx, async move |cx| {
             let volume_existed = fs.is_dir(&volume_directory).await;
-            fs.create_dir(&volume_directory).await?;
+            let target_directory = folder.as_ref().map(|folder| volume_directory.join(folder));
+            if let Some(target_directory) = &target_directory
+                && fs.is_dir(target_directory).await
+            {
+                anyhow::bail!(
+                    "The volume already has a folder named {}",
+                    target_directory
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                );
+            }
+            // Cloning into a folder of a chosen name goes through a folder of
+            // its own, since git names the folder of the clone.
+            let clone_directory = match &folder {
+                Some(folder) => volume_directory.join(format!(".{folder}.cloning")),
+                None => volume_directory.clone(),
+            };
+            fs.create_dir(&clone_directory).await?;
             // A named volume can hold the clones of other repositories.
-            let directories_before = directories_in(fs.as_ref(), &volume_directory).await?;
+            let directories_before = directories_in(fs.as_ref(), &clone_directory).await?;
             let cloned = async {
-                fs.git_clone(&volume_directory, &url).await?;
-                directories_in(fs.as_ref(), &volume_directory)
+                fs.git_clone(&clone_directory, &url).await?;
+                let cloned_directory = directories_in(fs.as_ref(), &clone_directory)
                     .await?
                     .into_iter()
                     .find(|directory| !directories_before.contains(directory))
-                    .ok_or_else(|| anyhow::anyhow!("git cloned nothing"))
+                    .ok_or_else(|| anyhow::anyhow!("git cloned nothing"))?;
+                let Some(target_directory) = &target_directory else {
+                    return Ok(cloned_directory);
+                };
+                fs.rename(
+                    &cloned_directory,
+                    target_directory,
+                    RenameOptions::default(),
+                )
+                .await?;
+                anyhow::Ok(target_directory.clone())
             }
             .await;
+            if clone_directory != volume_directory {
+                fs.remove_dir(
+                    &clone_directory,
+                    RemoveOptions {
+                        recursive: true,
+                        ignore_if_not_exists: true,
+                    },
+                )
+                .await
+                .log_err();
+            }
             let repository_directory = match cloned {
                 Ok(repository_directory) => repository_directory,
                 Err(error) => {
