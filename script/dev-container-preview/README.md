@@ -2,7 +2,9 @@
 
 This package is a build of Zed that can open dev containers for projects that live in a WSL distribution or on an SSH host, and that can use Docker, Podman or `wslc` as the container engine.
 
-It is an unsigned development build. It installs nothing, uses the `Zed Dev` data directories, and does not replace or update an installed Zed.
+It is an unsigned development build. It uses the `Zed Dev` data directories, and does not replace or update an installed Zed.
+
+It comes as an installer, `ZedDevContainerPreviewSetup-x64.exe`, and as an archive to extract, `zed-dev-container-preview-windows-x86_64.zip`. Both hold the same files.
 
 ## Contents
 
@@ -13,12 +15,16 @@ It is an unsigned development build. It installs nothing, uses the `Zed Dev` dat
 | `start-zed.cmd`                     | Starts `zed.exe` and tells it where the remote server is.                                |
 | `dev-containers.md`                 | The dev container documentation for this build.                                          |
 
-## Starting Zed
+## Installing Zed
+
+Run `ZedDevContainerPreviewSetup-x64.exe`. Windows SmartScreen may warn about it because it is unsigned. It installs the preview for your user, without administrator rights, in `%LOCALAPPDATA%\Programs\Zed Dev Container Preview`, and adds "Zed Dev Container Preview" to the Start menu. Running a newer installer replaces the installed preview, and "Installed apps" in the Windows settings removes it.
+
+## Starting Zed from the archive
 
 1. Extract the archive to a folder of your choice.
 2. Run `start-zed.cmd`. Windows SmartScreen may warn about `zed.exe` because it is unsigned.
 
-Always start Zed through `start-zed.cmd`. It sets `ZED_COPY_REMOTE_SERVER` to the remote server in this folder. Without it, this build tries to compile the remote server from source and remote connections fail.
+Always start Zed through the Start menu shortcut of the installer or through `start-zed.cmd`. It sets `ZED_COPY_REMOTE_SERVER` to the remote server in this folder. Without it, this build tries to compile the remote server from source and remote connections fail.
 
 To start it from another script or shortcut, set the variable yourself:
 
@@ -73,7 +79,7 @@ After changing `devcontainer.json`, open the project itself (in WSL or on the SS
 
 ## Building this package
 
-The `dev_container_preview_build` workflow builds it on every push to `develop`. Download the `zed-dev-container-preview-windows-x86_64` artifact from the workflow run. Running the workflow manually with a `release_tag` also publishes it as a prerelease.
+The `dev_container_preview_build` workflow builds it on every push to `develop`. Download the `zed-dev-container-preview-windows-x86_64-setup` artifact from the workflow run for the installer, or `zed-dev-container-preview-windows-x86_64` for the archive. Running the workflow manually with a `release_tag` also publishes it as a prerelease.
 
 To build it yourself:
 
