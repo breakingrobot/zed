@@ -86,6 +86,7 @@ message StartDevContainer {
   optional DevContainerDotfiles dotfiles = 10;
   // The options of each default Feature, as JSON.
   map<string, string> default_features = 11;
+  optional string compose = 12;
 }
 
 message DevContainerDotfiles {

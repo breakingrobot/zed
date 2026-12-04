@@ -3334,7 +3334,9 @@ pub(crate) async fn read_devcontainer_configuration(
     context: &DevContainerContext,
     environment: HashMap<String, String>,
 ) -> Result<DevContainer, DevContainerError> {
-    let docker = Docker::new(&context.engine_cli(), context.use_buildkit).await;
+    let docker = Docker::new(&context.engine_cli(), context.use_buildkit)
+        .await
+        .with_compose_program(context.compose.clone());
     let mut dev_container = DevContainerManifest::new(
         context,
         environment,
@@ -3354,7 +3356,9 @@ pub(crate) async fn spawn_dev_container(
     config: DevContainerConfig,
     local_project_path: &Path,
 ) -> Result<DevContainerUp, DevContainerError> {
-    let docker = Docker::new(&context.engine_cli(), context.use_buildkit).await;
+    let docker = Docker::new(&context.engine_cli(), context.use_buildkit)
+        .await
+        .with_compose_program(context.compose.clone());
     let mut devcontainer_manifest = DevContainerManifest::new(
         context,
         environment,
@@ -4327,6 +4331,7 @@ mod test {
             engine: None,
             build_mode: Default::default(),
             use_buildkit: None,
+            compose: None,
             dotfiles: None,
             default_features: HashMap::new(),
             fs: fs.clone(),

@@ -77,6 +77,9 @@ pub struct DevContainerContext {
     pub use_podman: bool,
     /// The name or path of the container engine CLI, when the user chose one.
     pub engine: Option<String>,
+    /// The name or path of the Docker Compose program, when the user chose
+    /// one over the `compose` command of the engine.
+    pub compose: Option<String>,
     pub build_mode: DevContainerBuildMode,
     pub use_buildkit: Option<bool>,
     pub dotfiles: Option<DotfilesSettings>,
@@ -169,6 +172,7 @@ impl DevContainerContext {
         let use_podman = settings.use_podman;
         let engine = settings.engine.clone();
         let use_buildkit = settings.use_buildkit;
+        let compose = settings.compose.clone();
         let dotfiles = settings.dotfiles.clone();
         let default_features = settings.default_features.clone();
         let http_client = cx.http_client().clone();
@@ -197,6 +201,7 @@ impl DevContainerContext {
             engine,
             build_mode: DevContainerBuildMode::default(),
             use_buildkit,
+            compose,
             dotfiles,
             default_features,
             fs,
@@ -323,6 +328,7 @@ impl DotfilesSettings {
 struct DevContainerSettings {
     use_podman: bool,
     engine: Option<String>,
+    compose: Option<String>,
     use_buildkit: Option<bool>,
     dotfiles: Option<DotfilesSettings>,
     default_features: HashMap<String, serde_json::Value>,
@@ -344,6 +350,7 @@ impl Settings for DevContainerSettings {
         Self {
             use_podman: content.remote.use_podman.unwrap_or(false),
             engine: content.remote.dev_container_engine.clone(),
+            compose: content.remote.dev_container_compose.clone(),
             use_buildkit: content.remote.dev_container_use_buildkit,
             dotfiles: content
                 .remote
@@ -616,6 +623,35 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_compose_program_follows_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".devcontainer.json": "{}" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        let compose_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerContext::from_project(project.read(cx), cx)
+                    .and_then(|context| context.compose)
+            })
+        };
+
+        assert_eq!(compose_for("{}", cx), None);
+        assert_eq!(
+            compose_for(r#"{ "dev_container_compose": "podman-compose" }"#, cx).as_deref(),
+            Some("podman-compose")
+        );
+    }
+
+    #[gpui::test]
     fn test_dotfiles_follow_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
@@ -761,6 +797,7 @@ mod tests {
             engine: None,
             build_mode: Default::default(),
             use_buildkit: None,
+            compose: None,
             dotfiles: None,
             default_features: Default::default(),
             fs: FakeFs::new(cx.executor()),

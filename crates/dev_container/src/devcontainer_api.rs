@@ -447,6 +447,7 @@ async fn start_dev_container_on_host(
             use_podman: context.use_podman,
             use_buildkit: context.use_buildkit,
             engine: context.engine.clone(),
+            compose: context.compose.clone(),
             rebuild: context.build_mode != DevContainerBuildMode::Reuse,
             rebuild_without_cache: context.build_mode == DevContainerBuildMode::RebuildWithoutCache,
             dotfiles: context
