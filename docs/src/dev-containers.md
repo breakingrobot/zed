@@ -106,6 +106,14 @@ The file is written like `devcontainer.json`, comments included, and supports th
 }
 ```
 
+## Cloning a repository into a volume
+
+Run {#action projects::CloneRepositoryInContainerVolume} from the command palette and enter the URL of a repository, or `owner/repository` for one on GitHub, to work on it in a container volume instead of a folder of your machine. File operations in a volume are faster than in a folder mounted from your machine, notably with Docker Desktop on macOS and Windows.
+
+Zed clones the repository with the git credentials of your machine, opens it and builds its dev container. The repository is copied into a new volume, mounted at `/workspaces` in the container, and is then edited there.
+
+Zed keeps the clone in the `dev_containers/volumes` directory of its data directory, to build the container from and to open the project again from your recent projects. The volume is kept when the container is removed. Rebuilding the container first replaces the clone with the files of the volume, except the ones git ignores, so it is built from the configuration as it was changed in the container.
+
 ## Editing the dev container configuration
 
 Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.

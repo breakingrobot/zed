@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fs::Fs;
@@ -142,6 +142,23 @@ pub struct DevContainerHost {
     pub client: AnyProtoClient,
 }
 
+/// Where the copies of the repositories cloned into container volumes are
+/// kept on this machine, each in the directory named after its volume.
+pub fn cloned_repositories_directory() -> PathBuf {
+    paths::data_dir().join("dev_containers").join("volumes")
+}
+
+/// The volume that a project directory is the copy of a cloned repository
+/// of, if it is one.
+fn workspace_volume_of(project_directory: &Path) -> Option<String> {
+    let relative_path = project_directory
+        .strip_prefix(cloned_repositories_directory())
+        .ok()?;
+    let mut components = relative_path.components();
+    let volume = components.next()?.as_os_str().to_str()?.to_string();
+    (components.count() == 1).then_some(volume)
+}
+
 impl DevContainerContext {
     pub fn from_project(project: &Project, cx: &App) -> Option<Self> {
         let project_directory = project.active_project_directory(cx)?;
@@ -167,6 +184,10 @@ impl DevContainerContext {
             }
             None => None,
         };
+        let workspace_volume = host
+            .is_none()
+            .then(|| workspace_volume_of(&project_directory))
+            .flatten();
         Some(Self {
             project_directory,
             use_podman,
@@ -181,7 +202,7 @@ impl DevContainerContext {
             host,
             background_executor: cx.background_executor().clone(),
             lifecycle_credentials: None,
-            workspace_volume: None,
+            workspace_volume,
         })
     }
 
