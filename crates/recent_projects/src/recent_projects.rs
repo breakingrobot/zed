@@ -1,4 +1,5 @@
 mod attach_to_container;
+mod clone_in_volume;
 mod dev_container_suggest;
 pub mod disconnected_overlay;
 mod remote_connections;
@@ -59,8 +60,8 @@ use workspace::{
     with_active_or_new_workspace,
 };
 use zed_actions::{
-    AttachToRunningContainer, OpenAttachedContainerConfiguration, OpenDevContainer,
-    OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
+    AttachToRunningContainer, CloneRepositoryInContainerVolume, OpenAttachedContainerConfiguration,
+    OpenDevContainer, OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
     RebuildDevContainerWithoutCache, ReopenFolderLocally,
 };
 
@@ -768,6 +769,9 @@ pub fn init(cx: &mut App) {
             attach_to_container::Purpose::Attach,
             cx,
         )
+    });
+    cx.on_action(|_: &CloneRepositoryInContainerVolume, cx| {
+        clone_in_volume::open_clone_in_volume_modal(cx)
     });
     cx.on_action(|_: &OpenAttachedContainerConfiguration, cx| {
         attach_to_container::open_attach_to_container_modal(

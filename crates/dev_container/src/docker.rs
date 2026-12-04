@@ -1,8 +1,11 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Deserializer, Serialize, de};
-use util::command::Command;
+use util::{ResultExt as _, command::Command};
 
 use crate::{
     command_json::{evaluate_json_command, evaluate_yaml_command},
@@ -533,6 +536,174 @@ impl DockerClient for Docker {
 
         Ok(())
     }
+    async fn copy_directory_into_container(
+        &self,
+        container_id: &str,
+        user: &str,
+        local_directory: &Path,
+        remote_directory: &str,
+    ) -> Result<(), DevContainerError> {
+        let failed = |error: String| {
+            log::error!("Copying {local_directory:?} into the container failed: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        };
+        let mut prepare = Command::new(&self.docker_cli);
+        prepare.args([
+            "exec",
+            "-u",
+            "root",
+            container_id,
+            "sh",
+            "-c",
+            r#"mkdir -p "$1" && chown "$2" "$1""#,
+            "sh",
+            remote_directory,
+            user,
+        ]);
+        let output = prepare
+            .output()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(String::from_utf8_lossy(&output.stderr).into_owned()));
+        }
+
+        let mut extract = Command::new(&self.docker_cli);
+        // The contents of a directory that is not empty, such as the one of a
+        // volume kept when the container is rebuilt, are the user's.
+        extract.args([
+            "exec",
+            "-i",
+            "-u",
+            user,
+            container_id,
+            "sh",
+            "-c",
+            // The archive would give the folder itself the mode of its root entry.
+            r#"if [ -n "$(ls -A "$1")" ]; then cat > /dev/null; else tar -x -C "$1" && chmod 755 "$1"; fi"#,
+            "sh",
+            remote_directory,
+        ]);
+        extract
+            .stdin(util::command::Stdio::piped())
+            .stdout(util::command::Stdio::null())
+            .stderr(util::command::Stdio::piped());
+        let mut child = extract.spawn().map_err(|error| failed(error.to_string()))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| failed("no input".to_string()))?;
+        let mut archive = async_tar::Builder::new(stdin);
+        archive.follow_symlinks(false);
+        archive
+            .append_dir_all(".", local_directory)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        archive
+            .into_inner()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        let output = child
+            .output()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(String::from_utf8_lossy(&output.stderr).into_owned()));
+        }
+        Ok(())
+    }
+    async fn copy_directory_from_container(
+        &self,
+        container_id: &str,
+        remote_directory: &str,
+        local_directory: &Path,
+    ) -> Result<(), DevContainerError> {
+        let failed = |error: String| {
+            log::error!("Copying {remote_directory} out of the container failed: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        };
+        // Commands can only run in a container that is running.
+        let output = Command::new(&self.docker_cli)
+            .args(["start", container_id])
+            .output()
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        if !output.status.success() {
+            return Err(failed(String::from_utf8_lossy(&output.stderr).into_owned()));
+        }
+
+        let mut archive = Command::new(&self.docker_cli);
+        archive.args([
+            "exec",
+            "-u",
+            "root",
+            container_id,
+            "sh",
+            "-c",
+            // The files git ignores, such as build outputs, are not needed to
+            // build the container and can be large.
+            r#"cd "$1" || exit
+if git -c safe.directory='*' rev-parse >/dev/null 2>&1; then
+    {
+        git -c safe.directory='*' rev-parse --git-dir
+        git -c safe.directory='*' -c core.quotePath=false ls-files --cached --others --exclude-standard
+    } |
+        while IFS= read -r file; do { [ -e "$file" ] || [ -L "$file" ]; } && printf '%s\n' "$file"; done |
+        tar -c -T -
+else
+    tar -c .
+fi"#,
+            "sh",
+            remote_directory,
+        ]);
+        archive
+            .stdin(util::command::Stdio::null())
+            .stdout(util::command::Stdio::piped())
+            .stderr(util::command::Stdio::piped());
+        let mut child = archive.spawn().map_err(|error| failed(error.to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| failed("no output".to_string()))?;
+
+        // Files removed in the container are removed here too, and the copy
+        // here stays whole if the copy fails.
+        let mut staging_name = local_directory
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        staging_name.push(".copying");
+        let staging_directory = local_directory.with_file_name(staging_name);
+        if staging_directory.exists() {
+            std::fs::remove_dir_all(&staging_directory)
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        std::fs::create_dir_all(&staging_directory).map_err(|error| failed(error.to_string()))?;
+        let unpacked = async_tar::Archive::new(stdout)
+            .unpack(&staging_directory)
+            .await
+            .map_err(|error| failed(error.to_string()));
+        let output = child
+            .output()
+            .await
+            .map_err(|error| failed(error.to_string()));
+        let copied = unpacked.and_then(|()| {
+            let output = output?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(failed(String::from_utf8_lossy(&output.stderr).into_owned()))
+            }
+        });
+        if let Err(error) = copied {
+            std::fs::remove_dir_all(&staging_directory).log_err();
+            return Err(error);
+        }
+        std::fs::remove_dir_all(local_directory).map_err(|error| failed(error.to_string()))?;
+        std::fs::rename(&staging_directory, local_directory)
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(())
+    }
     async fn probe_user_environment(
         &self,
         container_id: &str,
@@ -883,6 +1054,24 @@ pub(crate) trait DockerClient: Send + Sync {
         user: &str,
         env: &HashMap<String, String>,
         inner_command: Command,
+    ) -> Result<(), DevContainerError>;
+    /// Copies the contents of a directory of this machine into an empty
+    /// directory of the container, which `user` then owns. A directory that
+    /// already has contents is left as it is.
+    async fn copy_directory_into_container(
+        &self,
+        container_id: &str,
+        user: &str,
+        local_directory: &Path,
+        remote_directory: &str,
+    ) -> Result<(), DevContainerError>;
+    /// Replaces the contents of a directory of this machine with the files of
+    /// a directory of the container, leaving out the ones git ignores.
+    async fn copy_directory_from_container(
+        &self,
+        container_id: &str,
+        remote_directory: &str,
+        local_directory: &Path,
     ) -> Result<(), DevContainerError>;
     /// The environment the shell of `user` sets up in the container, which is
     /// where tools installed for that user are put on the `PATH`.
