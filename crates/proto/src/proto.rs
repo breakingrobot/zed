@@ -447,6 +447,11 @@ messages!(
     (ListDevContainersResponse, Background),
     (StopContainer, Background),
     (RemoveContainer, Background),
+    (ListContainerVolumes, Background),
+    (ListContainerVolumesResponse, Background),
+    (ExploreVolume, Background),
+    (ExploreVolumeResponse, Background),
+    (RemoveVolume, Background),
 );
 
 request_messages!(
@@ -694,6 +699,9 @@ request_messages!(
     (ListDevContainers, ListDevContainersResponse),
     (StopContainer, Ack),
     (RemoveContainer, Ack),
+    (ListContainerVolumes, ListContainerVolumesResponse),
+    (ExploreVolume, ExploreVolumeResponse),
+    (RemoveVolume, Ack),
 );
 
 lsp_messages!(
@@ -936,7 +944,10 @@ entity_messages!(
     GetContainerAttachTarget,
     ListDevContainers,
     StopContainer,
-    RemoveContainer
+    RemoveContainer,
+    ListContainerVolumes,
+    ExploreVolume,
+    RemoveVolume
 );
 
 entity_messages!(
