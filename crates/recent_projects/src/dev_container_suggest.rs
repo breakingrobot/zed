@@ -90,6 +90,38 @@ pub fn suggest_on_worktree_updated(
         return;
     }
 
+    suggest_for_worktree(worktree_id, project, window, cx);
+}
+
+pub fn suggest_after_initial_scans(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let scans_complete = workspace.worktree_scans_complete(cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        scans_complete.await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let project = workspace.project().clone();
+            let worktree_ids: Vec<WorktreeId> = project
+                .read(cx)
+                .worktrees(cx)
+                .map(|worktree| worktree.read(cx).id())
+                .collect();
+            for worktree_id in worktree_ids {
+                suggest_for_worktree(worktree_id, &project, window, cx);
+            }
+        })
+    })
+    .detach_and_log_err(cx);
+}
+
+fn suggest_for_worktree(
+    worktree_id: WorktreeId,
+    project: &gpui::Entity<Project>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let Some(worktree) = project.read(cx).worktree_for_id(worktree_id, cx) else {
         return;
     };
