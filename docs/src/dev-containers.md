@@ -145,6 +145,8 @@ Data that only lives in the removed container is lost. Volumes and the project f
 Once connected, Zed operates inside the container environment for tasks, terminals, and language servers.
 Files are linked from your workspace into the container according to the dev container specification.
 
+The name of the container in the title bar opens a menu of its commands: reopen the folder locally, rebuild the container, forward a port, open its configuration or the log of its creation. For a container Zed attached to, the menu configures the attached container instead of rebuilding it.
+
 ### Forwarded ports
 
 The ports listed in `forwardPorts` are reachable on `localhost` of the machine Zed runs on, wherever the container engine runs: on that machine, on a remote machine or in WSL.

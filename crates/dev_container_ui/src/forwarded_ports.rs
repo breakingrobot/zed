@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, SharedString, Task, TaskExt as _, WeakEntity, Window, actions,
+    FocusHandle, Focusable, SharedString, Task, TaskExt as _, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
 use remote::{ForwardedPort, RemoteConnection, RemoteConnectionOptions};
@@ -19,14 +19,7 @@ use workspace::{
         DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
     },
 };
-
-actions!(
-    projects,
-    [
-        /// Forwards a port of the dev container to this machine, or lists the forwarded ports.
-        ForwardPort
-    ]
-);
+use zed_actions::ForwardPort;
 
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, cx| {

@@ -59,7 +59,10 @@ use workspace::{
     notifications::{NotifyResultExt, NotifyTaskExt as _},
 };
 
-use zed_actions::OpenRemote;
+use zed_actions::{
+    ForwardPort, OpenAttachedContainerConfiguration, OpenDevContainerConfiguration, OpenRemote,
+    RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
+};
 
 pub use onboarding_banner::restore_banner;
 
@@ -673,6 +676,46 @@ impl TitleBar {
 
         let meta = SharedString::from(meta);
 
+        let trigger = ButtonLike::new("remote_project")
+            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .max_w_32()
+                    .child(
+                        IconWithIndicator::new(
+                            Icon::new(icon).size(IconSize::Small).color(icon_color),
+                            Some(Indicator::dot().color(indicator_color)),
+                        )
+                        .indicator_border_color(Some(cx.theme().colors().title_bar_background))
+                        .into_any_element(),
+                    )
+                    .child(Label::new(host).size(LabelSize::Small).truncate()),
+            );
+
+        if let RemoteConnectionOptions::Docker(_) = options {
+            // Only a container created from a configuration can be rebuilt or
+            // reopened outside of it, unlike one Zed attached to.
+            let created_from_configuration = self
+                .project
+                .read(cx)
+                .remote_client()
+                .and_then(|client| client.read(cx).remote_connection())
+                .and_then(|connection| connection.dev_container_origin())
+                .is_some();
+            return Some(
+                PopoverMenu::new("dev-container-menu")
+                    .menu(move |window, cx| {
+                        Some(dev_container_menu(created_from_configuration, window, cx))
+                    })
+                    .trigger_with_tooltip(trigger, move |_window, cx| {
+                        Tooltip::with_meta(tooltip_title, None, meta.clone(), cx)
+                    })
+                    .anchor(gpui::Anchor::TopLeft)
+                    .into_any_element(),
+            );
+        }
+
         Some(
             PopoverMenu::new("remote-project-menu")
                 .menu(move |window, cx| {
@@ -686,34 +729,14 @@ impl TitleBar {
                         cx,
                     ))
                 })
-                .trigger_with_tooltip(
-                    ButtonLike::new("remote_project")
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .max_w_32()
-                                .child(
-                                    IconWithIndicator::new(
-                                        Icon::new(icon).size(IconSize::Small).color(icon_color),
-                                        Some(Indicator::dot().color(indicator_color)),
-                                    )
-                                    .indicator_border_color(Some(
-                                        cx.theme().colors().title_bar_background,
-                                    ))
-                                    .into_any_element(),
-                                )
-                                .child(Label::new(host).size(LabelSize::Small).truncate()),
-                        ),
-                    move |_window, cx| {
-                        Tooltip::with_meta(
-                            tooltip_title,
-                            Some(&OpenRemote::default()),
-                            meta.clone(),
-                            cx,
-                        )
-                    },
-                )
+                .trigger_with_tooltip(trigger, move |_window, cx| {
+                    Tooltip::with_meta(
+                        tooltip_title,
+                        Some(&OpenRemote::default()),
+                        meta.clone(),
+                        cx,
+                    )
+                })
                 .anchor(gpui::Anchor::TopLeft)
                 .into_any_element(),
         )
@@ -1705,4 +1728,39 @@ mod tests {
         cx.debug_bounds("system-window-tabs")
             .is_some_and(|bounds| bounds.size.height > px(0.))
     }
+}
+
+fn dev_container_menu(
+    created_from_configuration: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    ContextMenu::build(window, cx, move |menu, _, _| {
+        menu.when(created_from_configuration, |menu| {
+            menu.action("Reopen Folder Locally", ReopenFolderLocally.boxed_clone())
+                .action("Rebuild Container", RebuildDevContainer.boxed_clone())
+                .action(
+                    "Rebuild Container Without Cache",
+                    RebuildDevContainerWithoutCache.boxed_clone(),
+                )
+                .separator()
+        })
+        .action("Forward Port…", ForwardPort.boxed_clone())
+        .map(|menu| {
+            if created_from_configuration {
+                menu.action(
+                    "Open Container Configuration",
+                    OpenDevContainerConfiguration.boxed_clone(),
+                )
+                .action("Show Container Log", ShowDevContainerLog.boxed_clone())
+            } else {
+                menu.action(
+                    "Configure Attached Container…",
+                    OpenAttachedContainerConfiguration.boxed_clone(),
+                )
+            }
+        })
+        .separator()
+        .action("Remote Projects…", OpenRemote::default().boxed_clone())
+    })
 }
