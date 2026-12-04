@@ -34,8 +34,8 @@ pub use attached_container::{
 };
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
-    attach_to_container, container_volumes, dev_containers, find_configs_in_snapshot,
-    find_devcontainer_configs, find_repository_configurations,
+    attach_to_container, container_volumes, dev_containers, explore_volume,
+    find_configs_in_snapshot, find_devcontainer_configs, find_repository_configurations,
     has_default_devcontainer_configuration, remove_container, running_containers,
     start_dev_container_with_config, stop_container,
 };

@@ -420,6 +420,47 @@ impl Docker {
         Ok(parse_volume_names(&String::from_utf8_lossy(&output.stdout)))
     }
 
+    fn create_docker_explore_volume(&self, volume: &str) -> Command {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["run", "-d", "--label"]);
+        command.arg(format!("{EXPLORED_VOLUME_LABEL}={volume}"));
+        command.arg("--mount");
+        command.arg(format!("type=volume,source={volume},target=/workspaces"));
+        command.args(["--workdir", "/workspaces", EXPLORED_VOLUME_IMAGE]);
+        command.args(["sleep", "infinity"]);
+        command
+    }
+
+    /// The container that mounts the volume to look into it, which is
+    /// started, or created when the volume was not explored yet.
+    pub(crate) async fn explore_volume(
+        &self,
+        volume: &str,
+    ) -> Result<RunningContainer, DevContainerError> {
+        let existing = self
+            .find_process_by_filters(vec![format!("label={EXPLORED_VOLUME_LABEL}={volume}")])
+            .await?;
+        let id = match existing {
+            Some(container) => {
+                self.start_container(&container.id).await?;
+                container.id
+            }
+            None => self
+                .run_listing_command(
+                    self.create_docker_explore_volume(volume),
+                    "the container to explore a volume",
+                )
+                .await?
+                .trim()
+                .to_string(),
+        };
+        Ok(RunningContainer {
+            id,
+            name: volume.to_string(),
+            image: EXPLORED_VOLUME_IMAGE.to_string(),
+        })
+    }
+
     fn create_docker_list_all_containers(&self) -> Command {
         let mut command = Command::new(&self.docker_cli);
         command.args(["ps", "-a", "-q"]);
@@ -1053,6 +1094,14 @@ fn parse_volume_names(output: &str) -> Vec<String> {
         .map(String::from)
         .collect()
 }
+
+/// Marks the container created to explore a volume, with the name of the
+/// volume.
+const EXPLORED_VOLUME_LABEL: &str = "zed.explored_volume";
+
+/// The image of the container a volume is explored in, which has the usual
+/// tools of a dev container.
+const EXPLORED_VOLUME_IMAGE: &str = "mcr.microsoft.com/devcontainers/base:debian";
 
 /// A running container, as the engine lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1820,6 +1869,35 @@ mod test {
         assert_eq!(
             parse_running_containers(EngineKind::Docker, "\n").unwrap(),
             []
+        );
+    }
+
+    #[test]
+    fn explores_a_volume_in_a_container_that_mounts_it() {
+        let docker = Docker {
+            kind: EngineKind::Docker,
+            standalone_compose: None,
+            docker_cli: "docker".to_string(),
+            has_buildx: false,
+        };
+        assert_eq!(
+            docker
+                .create_docker_explore_volume("my-volume")
+                .get_args()
+                .collect::<Vec<&OsStr>>(),
+            [
+                "run",
+                "-d",
+                "--label",
+                "zed.explored_volume=my-volume",
+                "--mount",
+                "type=volume,source=my-volume,target=/workspaces",
+                "--workdir",
+                "/workspaces",
+                "mcr.microsoft.com/devcontainers/base:debian",
+                "sleep",
+                "infinity",
+            ]
         );
     }
 
