@@ -191,14 +191,25 @@ impl DevContainerListDelegate {
     ) {
         let engine = self.engine.clone();
         self.pending_operation = Some(cx.spawn_in(window, async move |picker, cx| {
-            let confirmed = if operation == Operation::Remove && container.running {
+            let confirmed = if operation == Operation::Remove {
                 picker
                     .update(cx, |picker, _| picker.delegate.confirming = true)
                     .log_err();
+                let (message, detail) = if container.running {
+                    (
+                        format!("Remove the running dev container {}?", container.name),
+                        "The container will be stopped and removed. Changes made inside it, outside of the project folder and of its volumes, will be lost.",
+                    )
+                } else {
+                    (
+                        format!("Remove the dev container {}?", container.name),
+                        "Changes made inside it, outside of the project folder and of its volumes, will be lost.",
+                    )
+                };
                 let answer = cx.prompt(
                     PromptLevel::Warning,
-                    &format!("Remove the running dev container {}?", container.name),
-                    Some("The container will be stopped and removed. Changes made inside it will be lost."),
+                    &message,
+                    Some(detail),
                     &["Remove", "Cancel"],
                 );
                 let confirmed = answer.await == Ok(0);
