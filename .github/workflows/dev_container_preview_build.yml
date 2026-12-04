@@ -1,5 +1,6 @@
 # Builds the dev container preview of Zed for Windows together with the Linux
-# remote server it uploads to WSL distributions, SSH hosts and dev containers.
+# remote server it uploads to WSL distributions, SSH hosts and dev containers,
+# as an installer and as an archive.
 #
 # Runs on GitHub-hosted runners and needs no secrets. The binaries are unsigned.
 name: dev_container_preview_build
@@ -68,10 +69,44 @@ jobs:
         path: target/release/zed.exe
         if-no-files-found: error
     timeout-minutes: 240
+  installer:
+    needs:
+    - remote_server_linux
+    - zed_windows
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+    - name: checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+    - name: download_artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: artifacts
+    # Inno Setup is preinstalled on the windows-2022 runner image.
+    - name: build_installer
+      run: |
+        New-Item -ItemType Directory -Path installer-files | Out-Null
+        Copy-Item artifacts/zed-windows-x86_64/zed.exe installer-files/
+        Copy-Item artifacts/zed-remote-server-linux-x86_64/zed-remote-server-linux-x86_64.gz installer-files/
+        Copy-Item script/dev-container-preview/start-zed.cmd installer-files/
+        Copy-Item script/dev-container-preview/README.md installer-files/
+        Copy-Item docs/src/dev-containers.md installer-files/dev-containers.md
+        $version = "0.0.0-" + $env:GITHUB_SHA.Substring(0, 7)
+        iscc "/DAppVersion=$version" "/DSourceDir=$PWD\installer-files" "/DOutputDir=$PWD\installer" script\dev-container-preview\installer.iss
+      shell: pwsh
+    - name: upload_installer
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: zed-dev-container-preview-windows-x86_64-setup
+        path: installer/ZedDevContainerPreviewSetup-x64.exe
+        if-no-files-found: error
+    timeout-minutes: 15
   package:
     needs:
     - remote_server_linux
     - zed_windows
+    - installer
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -106,6 +141,7 @@ jobs:
           --title "Dev container preview $RELEASE_TAG" \
           --notes-file script/dev-container-preview/README.md \
           zed-dev-container-preview-windows-x86_64.zip \
+          artifacts/zed-dev-container-preview-windows-x86_64-setup/ZedDevContainerPreviewSetup-x64.exe \
           artifacts/zed-remote-server-linux-x86_64/zed-remote-server-linux-x86_64.gz
       env:
         GH_TOKEN: ${{ github.token }}
