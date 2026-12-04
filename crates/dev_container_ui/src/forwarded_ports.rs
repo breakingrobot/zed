@@ -52,7 +52,7 @@ fn local_url(forwarded: &ForwardedPort) -> String {
     format!(
         "{}://localhost:{}",
         forwarded.protocol.scheme(),
-        forwarded.port
+        forwarded.local_port
     )
 }
 
@@ -77,13 +77,14 @@ fn announce_detected_ports(workspace: &Workspace, cx: &mut Context<Workspace>) {
                 continue;
             }
             let port = detected.port.port;
+            let local_port = detected.port.local_port;
             let message = match &detected.port.label {
                 Some(label) => format!(
-                    "{label} (port {port}) of the dev container is available on localhost:{port}."
+                    "{label} (port {port}) of the dev container is available on localhost:{local_port}."
                 ),
-                None => {
-                    format!("Port {port} of the dev container is available on localhost:{port}.")
-                }
+                None => format!(
+                    "Port {port} of the dev container is available on localhost:{local_port}."
+                ),
             };
             struct PortDetected;
             workspace.update(cx, |workspace, cx| {
@@ -170,6 +171,7 @@ fn port_entries(query: &str, forwarded_ports: &[ForwardedPort]) -> Vec<PortEntry
                 .iter()
                 .filter(|forwarded| {
                     forwarded.port.to_string().contains(query)
+                        || forwarded.local_port.to_string().contains(query)
                         || forwarded.label.as_ref().is_some_and(|label| {
                             label.to_lowercase().contains(&query.to_lowercase())
                         })
@@ -310,13 +312,22 @@ impl PickerDelegate for ForwardedPortsDelegate {
                     h_flex()
                         .gap_2()
                         .map(|this| {
-                            let address = format!("localhost:{}", forwarded.port);
+                            let address = format!("localhost:{}", forwarded.local_port);
                             match forwarded.label.clone() {
                                 Some(label) => this
                                     .child(Label::new(label))
                                     .child(Label::new(address).color(Color::Muted)),
                                 None => this.child(Label::new(address)),
                             }
+                        })
+                        // Another program listens on the port of the
+                        // container here.
+                        .when(forwarded.local_port != forwarded.port, |this| {
+                            this.child(
+                                Label::new(format!("Port {} in the container", forwarded.port))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
                         })
                         .when(!forwarded.relayed, |this| {
                             this.child(

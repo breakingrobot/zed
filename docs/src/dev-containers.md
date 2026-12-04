@@ -168,7 +168,7 @@ The name of the container in the title bar opens a menu of its commands: reopen 
 ### Forwarded ports
 
 The ports listed in `forwardPorts` are reachable on `localhost` of the machine Zed runs on, wherever the container engine runs: on that machine, on a remote machine or in WSL.
-Zed listens on the same local port and relays each connection into the container, unless the port is already served locally, as it is when the container engine publishes it there.
+Zed listens on the same local port and relays each connection into the container. When another program of your machine already listens on that port, Zed listens on another free port instead, which the list of forwarded ports and the notifications show; set `requireLocalPort` to `true` for the port in `portsAttributes` to have it forwarded on its own port only. A port that the container engine publishes on the same port of your machine is left to the engine, as is a port of another Docker Compose service.
 Zed listens on `localhost` only and does not publish these ports with the container engine, so they are not reachable from other machines. To publish a port on every interface of the machine that runs the container engine, list it in `appPort` instead.
 A port of another Docker Compose service, written `"service:port"` (for example `"db:5432"`), is reached through the dev container and made available on the same port of `localhost`.
 
@@ -180,7 +180,7 @@ Zed also forwards the ports that programs start listening on in the container, s
 Zed tells you when it forwards such a port, and offers to open it in your browser. The `onAutoForward` of the port in `portsAttributes` (or `otherPortsAttributes`) changes this: `"openBrowser"` opens the port in your browser right away, `"silent"` forwards it without telling you, and `"ignore"` does not forward it at all.
 
 The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
-`"openBrowserOnce"` and `"openPreview"` behave as `"openBrowser"`. The other properties of `portsAttributes` are ignored.
+`"openBrowserOnce"` and `"openPreview"` behave as `"openBrowser"`. `elevateIfNeeded` is ignored.
 
 ### SSH keys
 

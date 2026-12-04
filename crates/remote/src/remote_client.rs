@@ -122,6 +122,9 @@ pub struct RemotePlatform {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardedPort {
     pub port: u16,
+    /// The port of this machine it is reachable on, which is `port` unless
+    /// another program already listens there.
+    pub local_port: u16,
     /// Whether the connection relays the port itself. Otherwise something
     /// else already serves it here, like a port published by a container
     /// engine, and the connection cannot stop it.
@@ -1649,13 +1652,14 @@ pub trait RemoteConnection: Send + Sync {
     fn close(&self) -> BoxFuture<'static, Result<()>> {
         futures::future::ready(Ok(())).boxed()
     }
-    /// The ports of the remote that are reachable on the same port of this
-    /// machine, in increasing order.
+    /// The ports of the remote that are reachable on this machine, in
+    /// increasing order.
     fn forwarded_ports(&self) -> Vec<ForwardedPort> {
         Vec::new()
     }
-    /// Makes `port` of the remote reachable on the same port of this machine.
-    fn forward_port(&self, _port: u16) -> BoxFuture<'static, Result<()>> {
+    /// Makes `port` of the remote reachable on this machine, and returns the
+    /// port of this machine it is reachable on.
+    fn forward_port(&self, _port: u16) -> BoxFuture<'static, Result<u16>> {
         futures::future::ready(Err(anyhow!(
             "this kind of connection cannot forward ports on demand"
         )))
