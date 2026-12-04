@@ -804,6 +804,13 @@ pub struct ReopenFolderLocally;
 #[serde(deny_unknown_fields)]
 pub struct OpenDevContainerConfiguration;
 
+/// Opens the project in the container of another of its dev container
+/// configurations.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchDevContainer;
+
 /// Replaces the project's dev container with a newly built one and opens it.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

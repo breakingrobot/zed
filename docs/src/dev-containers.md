@@ -217,6 +217,10 @@ On Windows, this works with [Gpg4win](https://www.gpg4win.org), whose `gpg` and 
 
 Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container. The project in the container is closed, so the container stops as its `shutdownAction` asks.
 
+### Switching to another configuration
+
+When the project has several dev container configurations, run {#action projects::SwitchDevContainer} from the command palette to open it in the container of another one. Zed reopens the project outside of its container, in the same window, then opens the configuration you select, building its container the first time.
+
 ### Closing the project
 
 When you close the last Zed window that uses a dev container, Zed stops the container, or all the services of its Docker Compose project.

@@ -370,7 +370,7 @@ impl PickerDelegate for DevContainerListDelegate {
                         show_dev_container_modal(
                             workspace,
                             DevContainerBuildMode::Reuse,
-                            config,
+                            config.map(|config| vec![config]),
                             window,
                             cx,
                         );
