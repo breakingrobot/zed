@@ -14,6 +14,7 @@ use serde::Deserialize;
 use settings::{RegisterSetting, Settings};
 use util::shell::Shell;
 
+mod attached_container;
 mod command_json;
 mod devcontainer_api;
 mod devcontainer_json;
@@ -26,6 +27,10 @@ use crate::oci::get_deserializable_oci_blob;
 use crate::oci::get_latest_oci_manifest;
 use crate::oci::get_oci_token;
 
+pub use attached_container::{
+    AttachedContainer, AttachedContainerConfigurationKind, attached_container,
+    attached_container_configuration_path,
+};
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
     attach_to_container, find_configs_in_snapshot, find_devcontainer_configs,
