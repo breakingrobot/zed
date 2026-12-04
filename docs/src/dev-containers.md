@@ -112,6 +112,8 @@ Run {#action projects::CloneRepositoryInContainerVolume} from the command palett
 
 Zed clones the repository with the git credentials of your machine, opens it and builds its dev container. The repository is copied into a new volume, mounted at `/workspaces` in the container, and is then edited there.
 
+To pick the volume, run {#action projects::CloneRepositoryInNamedContainerVolume} instead, then select one of the volumes of the engine or enter the name of a new one. A volume can hold several repositories, each in its own folder of `/workspaces`, named like the folder `git clone` creates.
+
 Zed keeps the clone in the `dev_containers/volumes` directory of its data directory, to build the container from and to open the project again from your recent projects. The volume is kept when the container is removed. Rebuilding the container first replaces the clone with the files of the volume, except the ones git ignores, so it is built from the configuration as it was changed in the container.
 
 ## Editing the dev container configuration
