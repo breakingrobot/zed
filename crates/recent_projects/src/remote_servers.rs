@@ -60,7 +60,9 @@ use util::{
 use workspace::{
     AppState, DismissDecision, ModalView, MultiWorkspace, OpenOptions, RemovalIntent, Toast,
     Workspace,
-    notifications::{DetachAndPromptErr, NotificationId},
+    notifications::{
+        DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
+    },
     open_remote_project_with_existing_connection,
 };
 use zed_actions::{OpenDevContainer, ShowDevContainerLog};
@@ -200,6 +202,9 @@ pub struct RemoteServerProjects {
     dev_container_build_mode: DevContainerBuildMode,
     _subscriptions: Vec<Subscription>,
     allow_dismissal: bool,
+    /// Whether the dev container is created without this modal, which was
+    /// dismissed while creating it.
+    creates_dev_container_in_background: bool,
 }
 
 struct CreateRemoteServer {
@@ -1694,6 +1699,7 @@ impl RemoteServerProjects {
             dev_container_build_mode: DevContainerBuildMode::default(),
             _subscriptions: vec![settings_subscription, dismiss_subscription],
             allow_dismissal: true,
+            creates_dev_container_in_background: false,
         }
     }
 
@@ -2099,7 +2105,8 @@ impl RemoteServerProjects {
                 cx.notify();
             }
             Mode::CreateRemoteDevContainer(CreateRemoteDevContainer {
-                progress: DevContainerCreationProgress::Error(_),
+                progress:
+                    DevContainerCreationProgress::Error(_) | DevContainerCreationProgress::Creating,
                 ..
             }) => {
                 cx.emit(DismissEvent);
@@ -2462,6 +2469,7 @@ impl RemoteServerProjects {
             None
         };
 
+        let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |entity, cx| {
             // Kept until the project is opened, so that it reuses the connection
             // the lifecycle commands got the credentials through.
@@ -2470,33 +2478,57 @@ impl RemoteServerProjects {
             let environment = context.environment(cx).await;
             let host = context.host.as_ref().map(|host| host.options.clone());
 
-            let (dev_container_connection, starting_dir) =
-                match start_dev_container_with_config(context, config, environment).await {
-                    Ok((c, s)) => (c, s),
-                    Err(e) => {
-                        log::error!("Failed to start dev container: {:?}", e);
-                        cx.prompt(
+            let creation = start_dev_container_with_config(context, config, environment).await;
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.dismiss_notification(&dev_container_creation_notification_id(), cx);
+                })
+                .ok();
+            let (dev_container_connection, starting_dir) = match creation {
+                Ok((c, s)) => (c, s),
+                Err(e) => {
+                    log::error!("Failed to start dev container: {:?}", e);
+                    let in_background = entity
+                        .read_with(cx, |this, _| this.creates_dev_container_in_background)
+                        .unwrap_or(true);
+                    // Without the modal, which shows the error and the log,
+                    // the prompt is what leads to the log.
+                    let answers: &[&str] = if in_background {
+                        &["Show Log", "OK"]
+                    } else {
+                        &["OK"]
+                    };
+                    let answer = cx
+                        .prompt(
                             gpui::PromptLevel::Critical,
                             "Failed to start Dev Container. See logs for details",
                             Some(&format!("{e}")),
-                            &["OK"],
+                            answers,
                         )
-                        .await
-                        .ok();
-                        entity
-                            .update_in(cx, |remote_server_projects, window, cx| {
-                                remote_server_projects.allow_dismissal = true;
-                                remote_server_projects.mode =
-                                    Mode::CreateRemoteDevContainer(CreateRemoteDevContainer::new(
-                                        DevContainerCreationProgress::Error(format!("{e}")),
-                                        cx,
-                                    ));
-                                remote_server_projects.focus_handle(cx).focus(window, cx);
+                        .await;
+                    if in_background {
+                        if answer.ok() == Some(0) {
+                            cx.update(|window, cx| {
+                                window.dispatch_action(Box::new(ShowDevContainerLog), cx);
                             })
-                            .ok();
+                            .log_err();
+                        }
                         return;
                     }
-                };
+                    entity
+                        .update_in(cx, |remote_server_projects, window, cx| {
+                            remote_server_projects.allow_dismissal = true;
+                            remote_server_projects.mode =
+                                Mode::CreateRemoteDevContainer(CreateRemoteDevContainer::new(
+                                    DevContainerCreationProgress::Error(format!("{e}")),
+                                    cx,
+                                ));
+                            remote_server_projects.focus_handle(cx).focus(window, cx);
+                        })
+                        .ok();
+                    return;
+                }
+            };
             cx.update(|_, cx| {
                 ExtensionStore::global(cx).update(cx, |this, cx| {
                     for extension in &dev_container_connection.extension_ids {
@@ -2507,12 +2539,13 @@ impl RemoteServerProjects {
             })
             .log_err();
 
+            // The modal is gone already when it was dismissed while creating.
             entity
                 .update(cx, |this, cx| {
                     this.allow_dismissal = true;
                     cx.emit(DismissEvent);
                 })
-                .log_err();
+                .ok();
 
             let Some(app_state) = app_state.upgrade() else {
                 return;
@@ -2717,14 +2750,16 @@ impl RemoteServerProjects {
                                         &self.focus_handle(cx),
                                         cx,
                                     ))
-                                    .on_click(|_, window, cx| {
+                                    .on_click(cx.listener(|_, _, window, cx| {
                                         window.dispatch_action(Box::new(ShowDevContainerLog), cx);
-                                    }),
+                                        cx.emit(DismissEvent);
+                                    })),
                             ),
                     )
-                    .on_action(|_: &menu::Confirm, window, cx| {
+                    .on_action(cx.listener(|_, _: &menu::Confirm, window, cx| {
                         window.dispatch_action(Box::new(ShowDevContainerLog), cx);
-                    })
+                        cx.emit(DismissEvent);
+                    }))
                     .into_any_element()
             }
         }
@@ -3320,12 +3355,50 @@ fn get_text(element: &Entity<Editor>, cx: &mut App) -> String {
     element.read(cx).text(cx).trim().to_string()
 }
 
+struct DevContainerCreationNotification;
+
+fn dev_container_creation_notification_id() -> NotificationId {
+    NotificationId::unique::<DevContainerCreationNotification>()
+}
+
+fn show_dev_container_creation_notification(workspace: &WeakEntity<Workspace>, cx: &mut App) {
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.show_notification(dev_container_creation_notification_id(), cx, |cx| {
+                cx.new(|cx| {
+                    MessageNotification::new("Creating the dev container…", cx)
+                        .primary_message("Show Log")
+                        .primary_icon(IconName::File)
+                        .primary_on_click(|window, cx| {
+                            window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                        })
+                        .show_suppress_button(false)
+                })
+            });
+        })
+        .ok();
+}
+
 impl ModalView for RemoteServerProjects {
     fn on_before_dismiss(
         &mut self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> DismissDecision {
+        let is_creating_dev_container = matches!(
+            &self.mode,
+            Mode::CreateRemoteDevContainer(CreateRemoteDevContainer {
+                progress: DevContainerCreationProgress::Creating,
+                ..
+            })
+        );
+        if is_creating_dev_container && !self.allow_dismissal {
+            // The creation goes on without the modal, which would otherwise
+            // hide its log for as long as it runs.
+            self.creates_dev_container_in_background = true;
+            show_dev_container_creation_notification(&self.workspace, cx);
+            return DismissDecision::Dismiss(true);
+        }
         DismissDecision::Dismiss(self.allow_dismissal)
     }
 }
