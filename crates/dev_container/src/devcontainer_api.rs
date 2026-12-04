@@ -624,6 +624,20 @@ pub async fn explore_volume(
         .await
 }
 
+/// Removes a volume of the engine of this machine, which fails while a
+/// container other than the one it was explored in uses it.
+pub async fn remove_volume(
+    engine: &ContainerEngine,
+    volume: &str,
+) -> Result<(), DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .remove_volume(volume)
+        .await
+}
+
 /// The named volumes of the engine of this machine.
 pub async fn container_volumes(engine: &ContainerEngine) -> Result<Vec<String>, DevContainerError> {
     let cli = engine.cli();

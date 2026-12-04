@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 
-use dev_container::{ContainerEngine, container_volumes, explore_volume};
+use dev_container::{ContainerEngine, container_volumes, explore_volume, remove_volume};
 use editor::Editor;
 use fs::{RemoveOptions, RenameOptions};
 use futures::StreamExt as _;
@@ -16,14 +16,14 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate};
 use ui::{
-    ActiveTheme as _, Button, Clickable as _, Color, Icon, IconName, IconSize,
-    InteractiveElement as _, IntoElement, Label, LabelCommon as _, LabelSize, ListItem,
-    ListItemSpacing, ParentElement as _, Styled as _, StyledExt as _, Toggleable as _, div, h_flex,
-    rems, v_flex,
+    ActiveTheme as _, Button, ButtonCommon as _, Clickable as _, Color, Disableable as _,
+    FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, IntoElement,
+    Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ParentElement as _, Styled as _,
+    StyledExt as _, Toggleable as _, Tooltip, div, h_flex, rems, v_flex,
 };
 use util::ResultExt as _;
 use workspace::{
-    AppState, ModalView, MultiWorkspace, OpenMode, OpenOptions, Workspace,
+    AppState, DismissDecision, ModalView, MultiWorkspace, OpenMode, OpenOptions, Workspace,
     notifications::DetachAndPromptErr as _, with_active_or_new_workspace,
 };
 use zed_actions::OpenDevContainer;
@@ -316,6 +316,8 @@ impl VolumePickerModal {
             purpose,
             engine,
             opens_in_new_window: default_open_in_new_window(cx),
+            pending_removal: None,
+            confirming_removal: false,
             matches: volumes.iter().cloned().map(VolumeMatch::Existing).collect(),
             volumes,
             selected_index: 0,
@@ -339,7 +341,17 @@ impl Focusable for VolumePickerModal {
 
 impl EventEmitter<DismissEvent> for VolumePickerModal {}
 
-impl ModalView for VolumePickerModal {}
+impl ModalView for VolumePickerModal {
+    fn on_before_dismiss(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DismissDecision {
+        // Asking to confirm a removal takes the focus from the picker, which
+        // would otherwise dismiss it along with the removal.
+        DismissDecision::Dismiss(!self.picker.read(cx).delegate.confirming_removal)
+    }
+}
 
 enum VolumeMatch {
     Existing(String),
@@ -352,9 +364,77 @@ struct VolumePickerDelegate {
     purpose: VolumePurpose,
     engine: ContainerEngine,
     opens_in_new_window: bool,
+    /// Removing a volume, after which the list is refreshed.
+    pending_removal: Option<Task<()>>,
+    confirming_removal: bool,
     volumes: Vec<String>,
     matches: Vec<VolumeMatch>,
     selected_index: usize,
+}
+
+impl VolumePickerDelegate {
+    fn remove_volume(
+        &mut self,
+        volume: String,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let engine = self.engine.clone();
+        self.confirming_removal = true;
+        self.pending_removal = Some(cx.spawn_in(window, async move |picker, cx| {
+            let answer = cx.prompt(
+                PromptLevel::Warning,
+                &format!("Remove the volume {volume}?"),
+                Some("The files it holds are deleted."),
+                &["Remove", "Cancel"],
+            );
+            let confirmed = answer.await == Ok(0);
+            picker
+                .update_in(cx, |picker, window, cx| {
+                    picker.delegate.confirming_removal = false;
+                    picker.focus(window, cx);
+                })
+                .log_err();
+            if confirmed {
+                let result = cx
+                    .background_spawn({
+                        let volume = volume.clone();
+                        async move {
+                            remove_volume(&engine, &volume).await?;
+                            container_volumes(&engine).await
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok(volumes) => {
+                        picker
+                            .update_in(cx, |picker, window, cx| {
+                                picker.delegate.volumes = volumes;
+                                picker.refresh(window, cx);
+                            })
+                            .log_err();
+                    }
+                    Err(error) => {
+                        cx.prompt(
+                            PromptLevel::Critical,
+                            &format!("Failed to remove the volume {volume}"),
+                            Some(&error.to_string()),
+                            &["OK"],
+                        )
+                        .await
+                        .ok();
+                    }
+                }
+            }
+            picker
+                .update(cx, |picker, cx| {
+                    picker.delegate.pending_removal = None;
+                    cx.notify();
+                })
+                .log_err();
+        }));
+        cx.notify();
+    }
 }
 
 impl PickerDelegate for VolumePickerDelegate {
@@ -498,8 +578,13 @@ impl PickerDelegate for VolumePickerDelegate {
         ix: usize,
         selected: bool,
         _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
+        let removable = match (&self.purpose, self.matches.get(ix)?) {
+            (VolumePurpose::Explore, VolumeMatch::Existing(volume)) => Some(volume.clone()),
+            _ => None,
+        };
+        let busy = self.pending_removal.is_some();
         let (icon, label) = match self.matches.get(ix)? {
             VolumeMatch::Existing(volume) => (IconName::Box, volume.clone()),
             VolumeMatch::New(volume) => (IconName::Plus, format!("Create Volume \"{volume}\"")),
@@ -510,7 +595,20 @@ impl PickerDelegate for VolumePickerDelegate {
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .start_slot(Icon::new(icon).color(Color::Muted))
-                .child(Label::new(label)),
+                .child(Label::new(label))
+                .when_some(removable, |this, volume| {
+                    this.end_slot(
+                        IconButton::new(("remove-volume", ix), IconName::Trash)
+                            .icon_size(IconSize::Small)
+                            .disabled(busy)
+                            .tooltip(Tooltip::text("Remove Volume"))
+                            .on_click(cx.listener(move |picker, _, window, cx| {
+                                cx.stop_propagation();
+                                picker.delegate.remove_volume(volume.clone(), window, cx);
+                            })),
+                    )
+                    .show_end_slot_on_hover()
+                }),
         )
     }
 }
