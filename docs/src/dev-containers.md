@@ -128,7 +128,7 @@ The file is written like `devcontainer.json`, comments included, and supports th
 - `remoteUser`: the user to connect as.
 - `remoteEnv`: the environment of the terminals, tasks and language servers.
 - `forwardPorts`: the ports to forward, as in [Forwarded ports](#forwarded-ports).
-- `postAttachCommand`: a command to run in the container once Zed is attached, as in [Lifecycle commands](#lifecycle-commands).
+- `postAttachCommand`: a command to run in the container once Zed is attached, as in [Lifecycle commands](#lifecycle-commands). Zed tells you when it fails, and its output is in the Zed log (`zed: open log`).
 - `customizations.zed.extensions`: the extensions to install, as in [Extensions](#extensions).
 
 Values can refer to the environment of Zed with `${localEnv:NAME}`, and to the environment the container was created with with `${containerEnv:NAME}`. Both take a default value after the name, as in `${localEnv:NAME:default}`.

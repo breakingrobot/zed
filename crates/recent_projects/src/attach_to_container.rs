@@ -23,7 +23,11 @@ use ui::{
 use util::ResultExt as _;
 use workspace::{
     ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, Workspace,
-    notifications::DetachAndPromptErr, with_active_or_new_workspace,
+    notifications::{
+        DetachAndPromptErr, NotificationId, show_app_notification,
+        simple_message_notification::MessageNotification,
+    },
+    with_active_or_new_workspace,
 };
 
 use crate::{default_open_in_new_window, open_remote_project};
@@ -443,31 +447,66 @@ pub(crate) async fn open_attached_container(
         // The project just opened, so this is its connection.
         let remote_connection = connect_in_background(connection_options, cx).await?;
         for port in forward_ports {
-            remote_connection.forward_port(port).await.log_err();
+            if let Err(error) = remote_connection.forward_port(port).await {
+                log::error!("Failed to forward port {port} of the attached container: {error:#}");
+                cx.update(|_, cx| {
+                    notify_of_attach_failure(
+                        format!("Failed to forward port {port} of the attached container."),
+                        cx,
+                    )
+                })?;
+            }
         }
-        cx.background_spawn(run_post_attach_commands(
+        let post_attach = cx.background_spawn(run_post_attach_commands(
             remote_connection,
             post_attach_commands,
             workspace_folder,
-        ))
+        ));
+        cx.spawn(async move |cx| {
+            let failed_commands = post_attach.await;
+            if failed_commands == 0 {
+                return;
+            }
+            cx.update(|_, cx| {
+                notify_of_attach_failure(
+                    "A postAttachCommand of the attached container failed. The Zed log has its output."
+                        .to_string(),
+                    cx,
+                )
+            })
+            .log_err();
+        })
         .detach();
     }
     anyhow::Ok(())
 }
 
+/// Tells about what the configuration of an attached container asked for and
+/// could not be done, once the project is open.
+fn notify_of_attach_failure(message: String, cx: &mut App) {
+    struct AttachedContainerFailure;
+
+    show_app_notification(
+        NotificationId::composite::<AttachedContainerFailure>(message.clone()),
+        cx,
+        move |cx| cx.new(|cx| MessageNotification::new(message.clone(), cx)),
+    );
+}
+
 /// Runs the `postAttachCommand` of the configuration of an attached
-/// container, whose named commands run in parallel.
+/// container, whose named commands run in parallel, and returns how many of
+/// them failed.
 async fn run_post_attach_commands(
     connection: Arc<dyn RemoteConnection>,
     commands: Vec<Vec<String>>,
     workspace_folder: Option<String>,
-) {
+) -> usize {
     let runs = commands.into_iter().map(|command| {
         let connection = connection.clone();
         let workspace_folder = workspace_folder.clone();
         async move {
             let Some((program, arguments)) = command.split_first() else {
-                return;
+                return true;
             };
             let template = match connection.build_command(
                 Some(program.clone()),
@@ -480,7 +519,7 @@ async fn run_post_attach_commands(
                 Ok(template) => template,
                 Err(error) => {
                     log::error!("Failed to run the postAttachCommand {command:?}: {error:#}");
-                    return;
+                    return false;
                 }
             };
             let output = util::command::new_command(&template.program)
@@ -489,18 +528,26 @@ async fn run_post_attach_commands(
                 .output()
                 .await;
             match output {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => log::error!(
-                    "The postAttachCommand {command:?} failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
+                Ok(output) if output.status.success() => true,
+                Ok(output) => {
+                    log::error!(
+                        "The postAttachCommand {command:?} failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    false
+                }
                 Err(error) => {
-                    log::error!("Failed to run the postAttachCommand {command:?}: {error}")
+                    log::error!("Failed to run the postAttachCommand {command:?}: {error}");
+                    false
                 }
             }
         }
     });
-    futures::future::join_all(runs).await;
+    futures::future::join_all(runs)
+        .await
+        .into_iter()
+        .filter(|succeeded| !succeeded)
+        .count()
 }
 
 const DEFAULT_ATTACHED_CONTAINER_CONFIGURATION: &str = r#"// Applied when Zed attaches to {target}.
