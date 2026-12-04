@@ -4831,6 +4831,79 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
 
 #[cfg(unix)]
 #[gpui::test]
+async fn test_a_dev_container_that_cannot_be_created_says_why(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".devcontainer": {
+                    "devcontainer.json": r#"{ "dockerComposeFile": "docker-compose.yml" }"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: path!("/code/project1").to_string(),
+            config_name: "default".to_string(),
+            config_path: path!("/code/project1/.devcontainer/devcontainer.json").to_string(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+
+    let mut log_output = Vec::new();
+    let mut outcome = None;
+    while let Some(response) = futures::StreamExt::next(&mut responses).await {
+        match response {
+            Ok(response) if !response.log_output.is_empty() => {
+                log_output.extend(response.log_output);
+            }
+            response => outcome = Some(response),
+        }
+    }
+
+    let reason = "must specify a connecting service for docker-compose";
+    let error = match outcome {
+        Some(Err(error)) => format!("{error:#}"),
+        outcome => panic!("the creation should fail: {outcome:?}"),
+    };
+    assert!(error.contains(reason), "{error}");
+    assert!(!error.contains("nested error"), "{error}");
+    // The log is what "Show Log" opens after a failure.
+    assert!(
+        String::from_utf8_lossy(&log_output).contains(reason),
+        "{}",
+        String::from_utf8_lossy(&log_output)
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
 async fn test_creating_two_dev_containers_at_once_streams_the_output_of_each(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

@@ -5,7 +5,7 @@ use collections::HashMap;
 use collections::HashSet;
 use dev_container::{
     ContainerEngine, DevContainerBuildMode, DevContainerConfig, DevContainerContext,
-    DevContainerError, DotfilesSettings, RunningContainer,
+    DotfilesSettings, RunningContainer,
 };
 use gpui::TasksIncluded;
 use language::File;
@@ -1514,14 +1514,7 @@ impl HeadlessProject {
         });
         let outcome = futures::stream::once(async move {
             let (connection, remote_workspace_folder) =
-                creation.await.map_err(|error| match error {
-                    // The nested failure is only logged here, on a machine whose
-                    // logs the user is unlikely to look at, so send it along.
-                    DevContainerError::DevContainerUpFailed(details) => {
-                        anyhow!("Dev container creation failed. {details}")
-                    }
-                    error => anyhow!("{error}"),
-                })?;
+                creation.await.map_err(|error| anyhow!("{error}"))?;
             Ok(proto::StartDevContainerResponse {
                 name: connection.name,
                 container_id: connection.container_id,

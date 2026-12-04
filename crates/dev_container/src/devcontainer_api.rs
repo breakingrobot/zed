@@ -78,7 +78,6 @@ pub enum DevContainerError {
     ContainerNotValid(String),
     DevContainerTemplateApplyFailed(String),
     DevContainerScriptsFailed,
-    DevContainerUpFailed(String),
     DevContainerNotFound,
     DevContainerParseFailed,
     DevContainerValidationFailed(String),
@@ -107,10 +106,8 @@ impl Display for DevContainerError {
                     "docker image {id} did not have expected configuration for a dev container"
                 ),
                 DevContainerError::DevContainerScriptsFailed =>
-                    "lifecycle scripts could not execute for dev container".to_string(),
-                DevContainerError::DevContainerUpFailed(_) => {
-                    "DevContainer creation failed".to_string()
-                }
+                    "A lifecycle command of the dev container failed. The log has its output."
+                        .to_string(),
                 DevContainerError::DevContainerTemplateApplyFailed(_) => {
                     "DevContainer template apply failed".to_string()
                 }
@@ -120,7 +117,7 @@ impl Display for DevContainerError {
                     "Failed to parse file .devcontainer/devcontainer.json".to_string(),
                 DevContainerError::NotInValidProject => "Not within a valid project".to_string(),
                 DevContainerError::CommandFailed(program) =>
-                    format!("Failure running external program {program}"),
+                    format!("Running {program} failed. The log has its output."),
                 DevContainerError::FilesystemError =>
                     "Error downloading resources locally".to_string(),
                 DevContainerError::ResourceFetchFailed =>
@@ -415,10 +412,13 @@ pub async fn start_dev_container_with_config(
 
             Ok((connection, remote_workspace_folder))
         }
-        Err(err @ DevContainerError::MultipleMatchingContainers(_)) => Err(err),
-        Err(err) => {
-            let message = format!("Failed with nested error: {:?}", err);
-            Err(DevContainerError::DevContainerUpFailed(message))
+        Err(error) => {
+            // The log is what the user is offered after a failure, and the
+            // commands that ran do not always say why the creation stopped.
+            context
+                .creation_log
+                .write(format!("\n{error}\n").as_bytes());
+            Err(error)
         }
     }
 }
