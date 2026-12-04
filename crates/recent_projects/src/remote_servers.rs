@@ -21,8 +21,8 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity, Window,
+    Action, AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Global, PromptLevel, Subscription, Task, TaskExt, WeakEntity, Window,
 };
 use log::{debug, info};
 use open_path_prompt::OpenPathDelegate;
@@ -2558,6 +2558,12 @@ impl RemoteServerProjects {
         };
 
         let workspace = self.workspace.clone();
+        // A creation that is still running for the workspace loses its
+        // sender, which cancels it as well.
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        cx.default_global::<DevContainerCreations>()
+            .0
+            .insert(workspace.entity_id(), cancel_tx);
         cx.spawn_in(window, async move |entity, cx| {
             // Kept until the project is opened, so that it reuses the connection
             // the lifecycle commands got the credentials through.
@@ -2566,13 +2572,39 @@ impl RemoteServerProjects {
             let environment = context.environment(cx).await;
             let host = context.host.as_ref().map(|host| host.options.clone());
 
-            let creation = start_dev_container_with_config(context, config, environment).await;
+            let creation = {
+                let start = start_dev_container_with_config(context, config, environment).fuse();
+                futures::pin_mut!(start);
+                // Abandoning the creation stops the command it is running.
+                futures::select_biased! {
+                    _ = cancel_rx.fuse() => None,
+                    creation = start => Some(creation),
+                }
+            };
+            if creation.is_none() {
+                creation_log.write("\nThe creation was cancelled.\n".as_bytes());
+            }
             creation_log.finish();
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.dismiss_notification(&dev_container_creation_notification_id(), cx);
                 })
                 .ok();
+            let Some(creation) = creation else {
+                entity
+                    .update(cx, |this, cx| {
+                        this.allow_dismissal = true;
+                        cx.emit(DismissEvent);
+                    })
+                    .ok();
+                return;
+            };
+            cx.update(|_, cx| {
+                cx.default_global::<DevContainerCreations>()
+                    .0
+                    .remove(&workspace.entity_id());
+            })
+            .log_err();
             let (dev_container_connection, starting_dir) = match creation {
                 Ok((c, s)) => (c, s),
                 Err(e) => {
@@ -2822,11 +2854,16 @@ impl RemoteServerProjects {
                 self.render_config_selection(window, cx).into_any_element()
             }
             DevContainerCreationProgress::Creating => {
-                self.focus_handle(cx).focus(window, cx);
-                div()
-                    .track_focus(&self.focus_handle(cx))
-                    .size_full()
-                    .child(
+                let entries = [&state.view_logs_entry, &state.back_entry];
+                if !entries
+                    .iter()
+                    .any(|entry| entry.focus_handle.contains_focused(window, cx))
+                {
+                    state.view_logs_entry.focus_handle.focus(window, cx);
+                }
+                let view = Navigable::new(
+                    div()
+                        .child(
                         v_flex()
                             .pb_1()
                             .child(
@@ -2863,32 +2900,35 @@ impl RemoteServerProjects {
                                             .child(LoadingLabel::new("")),
                                     ),
                             )
-                            .child(
-                                ListItem::new("show-creation-log")
-                                    .inset(true)
-                                    .spacing(ui::ListItemSpacing::Sparse)
-                                    .toggle_state(true)
-                                    .start_slot(
-                                        Icon::new(IconName::File)
-                                            .color(Color::Muted)
-                                            .size(IconSize::Small),
-                                    )
-                                    .child(Label::new("Show Log"))
-                                    .end_slot(KeyBinding::for_action_in(
-                                        &menu::Confirm,
-                                        &self.focus_handle(cx),
-                                        cx,
-                                    ))
-                                    .on_click(cx.listener(|_, _, window, cx| {
-                                        window.dispatch_action(Box::new(ShowDevContainerLog), cx);
-                                        cx.emit(DismissEvent);
-                                    })),
-                            ),
+                            .child(self.render_dev_container_error_action(
+                                "devcontainer-creation-log",
+                                &state.view_logs_entry,
+                                IconName::File,
+                                "Show Log",
+                                |_, window, cx| {
+                                    window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                                    cx.emit(DismissEvent);
+                                },
+                                window,
+                                cx,
+                            ))
+                            .child(self.render_dev_container_error_action(
+                                "devcontainer-creation-cancel",
+                                &state.back_entry,
+                                IconName::Close,
+                                "Cancel",
+                                |this, _, cx| {
+                                    cancel_dev_container_creation(&this.workspace, cx);
+                                },
+                                window,
+                                cx,
+                            )),
                     )
-                    .on_action(cx.listener(|_, _: &menu::Confirm, window, cx| {
-                        window.dispatch_action(Box::new(ShowDevContainerLog), cx);
-                        cx.emit(DismissEvent);
-                    }))
+                        .into_any_element(),
+                );
+                view.entry(state.view_logs_entry.clone())
+                    .entry(state.back_entry.clone())
+                    .render(window, cx)
                     .into_any_element()
             }
         }
@@ -3486,6 +3526,23 @@ fn get_text(element: &Entity<Editor>, cx: &mut App) -> String {
 
 struct DevContainerCreationNotification;
 
+/// The creations of dev containers that can be cancelled, by workspace.
+#[derive(Default)]
+struct DevContainerCreations(std::collections::HashMap<EntityId, oneshot::Sender<()>>);
+
+impl Global for DevContainerCreations {}
+
+fn cancel_dev_container_creation(workspace: &WeakEntity<Workspace>, cx: &mut App) {
+    let cancel = cx
+        .default_global::<DevContainerCreations>()
+        .0
+        .remove(&workspace.entity_id());
+    if let Some(cancel) = cancel {
+        // The creation is over when nothing listens anymore.
+        cancel.send(()).ok();
+    }
+}
+
 fn dev_container_creation_notification_id() -> NotificationId {
     NotificationId::unique::<DevContainerCreationNotification>()
 }
@@ -3501,6 +3558,7 @@ fn show_dev_container_creation_notification(
             "Rebuilding the dev container…"
         }
     };
+    let creating_workspace = workspace.clone();
     workspace
         .update(cx, |workspace, cx| {
             workspace.show_notification(dev_container_creation_notification_id(), cx, |cx| {
@@ -3510,6 +3568,11 @@ fn show_dev_container_creation_notification(
                         .primary_icon(IconName::File)
                         .primary_on_click(|window, cx| {
                             window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                        })
+                        .secondary_message("Cancel")
+                        .secondary_icon(IconName::Close)
+                        .secondary_on_click(move |_, cx| {
+                            cancel_dev_container_creation(&creating_workspace, cx);
                         })
                         .show_suppress_button(false)
                 })
