@@ -8,7 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use util::{ResultExt as _, command::Command};
 
 use crate::{
-    command_json::{evaluate_json_command, evaluate_yaml_command, run_logged_command},
+    command_json::{
+        describe_command, evaluate_json_command, evaluate_yaml_command, run_logged_command,
+    },
     devcontainer_api::DevContainerError,
     devcontainer_json::{MountDefinition, UserEnvProbe},
     devcontainer_manifest::command_to_shell_string,
@@ -317,10 +319,14 @@ impl Docker {
         let mut command = Command::new(&self.docker_cli);
         command.args(&["pull", "--", image]);
 
-        let output = command.output().await.map_err(|e| {
-            log::error!("Error pulling image: {e}");
-            DevContainerError::ResourceFetchFailed
-        })?;
+        // Pulling a large image takes a while, which the log shows the progress of.
+        let description = describe_command(&command);
+        let output = run_logged_command(&mut command, &description, None)
+            .await
+            .map_err(|e| {
+                log::error!("Error pulling image: {e}");
+                DevContainerError::ResourceFetchFailed
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -497,10 +503,13 @@ impl DockerClient for Docker {
             command.args(services);
         }
 
-        let output = command.output().await.map_err(|e| {
-            log::error!("Error running docker compose up: {e}");
-            DevContainerError::CommandFailed(command.get_program().display().to_string())
-        })?;
+        let description = describe_command(&command);
+        let output = run_logged_command(&mut command, &description, None)
+            .await
+            .map_err(|e| {
+                log::error!("Error running docker compose up: {e}");
+                DevContainerError::CommandFailed(command.get_program().display().to_string())
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
