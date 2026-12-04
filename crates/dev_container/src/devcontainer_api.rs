@@ -5,6 +5,7 @@ use std::{
     sync::Arc,
 };
 
+use fs::Fs;
 use futures::{StreamExt as _, TryFutureExt};
 use gpui::{AsyncWindowContext, Entity};
 use project::{Project, Worktree};
@@ -255,6 +256,11 @@ pub fn find_configs_in_snapshot(snapshot: &Snapshot) -> Vec<DevContainerConfig> 
         configs.len()
     );
 
+    sort_configs(&mut configs);
+    configs
+}
+
+fn sort_configs(configs: &mut [DevContainerConfig]) {
     configs.sort_by(|a, b| {
         let a_is_primary = a.name == "default" || a.name == "root";
         let b_is_primary = b.name == "default" || b.name == "root";
@@ -264,8 +270,99 @@ pub fn find_configs_in_snapshot(snapshot: &Snapshot) -> Vec<DevContainerConfig> 
             _ => a.name.cmp(&b.name),
         }
     });
+}
 
+/// Finds the configurations kept outside of a repository for it, in the
+/// subfolder of one of `configuration_paths` named after one of its git
+/// remotes, such as `github.com/devcontainers/templates`.
+///
+/// The configurations of the first remote and folder that have any are
+/// returned, with absolute paths.
+pub async fn find_repository_configurations(
+    fs: &dyn Fs,
+    configuration_paths: &[PathBuf],
+    remote_urls: &[String],
+) -> Vec<DevContainerConfig> {
+    for remote_url in remote_urls {
+        let Some(repository_folder) = repository_folder(remote_url) else {
+            log::debug!("No dev container configuration folder for the remote {remote_url}");
+            continue;
+        };
+        for configuration_path in configuration_paths {
+            let folder = configuration_path.join(&repository_folder);
+            log::info!("Looking for a dev container configuration of the repository in {folder:?}");
+            let configs = find_configs_in_folder(fs, &folder).await;
+            if !configs.is_empty() {
+                return configs;
+            }
+        }
+    }
+    Vec::new()
+}
+
+async fn find_configs_in_folder(fs: &dyn Fs, folder: &Path) -> Vec<DevContainerConfig> {
+    let mut configs = Vec::new();
+    let devcontainer_folder = folder.join(".devcontainer");
+    let default_config_path = devcontainer_folder.join("devcontainer.json");
+    if fs.is_file(&default_config_path).await {
+        configs.push(DevContainerConfig {
+            config_path: default_config_path,
+            ..DevContainerConfig::default_config()
+        });
+    }
+    if let Ok(mut entries) = fs.read_dir(&devcontainer_folder).await {
+        while let Some(entry) = entries.next().await {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let config_path = entry.join("devcontainer.json");
+            let Some(name) = entry.file_name() else {
+                continue;
+            };
+            if fs.is_dir(&entry).await && fs.is_file(&config_path).await {
+                configs.push(DevContainerConfig {
+                    name: name.to_string_lossy().into_owned(),
+                    config_path,
+                });
+            }
+        }
+    }
+    let root_config_path = folder.join(".devcontainer.json");
+    if fs.is_file(&root_config_path).await {
+        configs.push(DevContainerConfig {
+            config_path: root_config_path,
+            ..DevContainerConfig::root_config()
+        });
+    }
+    sort_configs(&mut configs);
     configs
+}
+
+/// The folder named after a git remote, such as `github.com/owner/repository`
+/// for both `git@github.com:owner/repository.git` and
+/// `https://github.com/owner/repository`.
+fn repository_folder(remote_url: &str) -> Option<PathBuf> {
+    let remote_url = remote_url.trim().trim_end_matches('/');
+    let remote_url = remote_url.strip_suffix(".git").unwrap_or(remote_url);
+    let (host, path) = match remote_url.split_once("://") {
+        Some((_, address)) => address.split_once('/')?,
+        // The scp-like syntax of ssh remotes: `[user@]host:path`.
+        None => remote_url.split_once(':')?,
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split_once(':').map_or(host, |(host, _)| host);
+    let segments = std::iter::once(host)
+        .chain(path.split('/').filter(|segment| !segment.is_empty()))
+        .collect::<Vec<_>>();
+    // A remote names a folder below the configuration paths, never one
+    // elsewhere on the machine.
+    let is_plain_name = |segment: &&str| {
+        !segment.is_empty() && *segment != "." && *segment != ".." && !segment.contains(['\\', ':'])
+    };
+    if segments.len() < 2 || !segments.iter().all(is_plain_name) {
+        return None;
+    }
+    Some(segments.iter().collect())
 }
 
 pub async fn start_dev_container_with_config(
@@ -673,7 +770,9 @@ pub(crate) fn get_backup_project_name(remote_workspace_folder: &str, container_i
 mod tests {
     use std::path::PathBuf;
 
-    use crate::devcontainer_api::{DevContainerConfig, find_configs_in_snapshot};
+    use crate::devcontainer_api::{
+        DevContainerConfig, find_configs_in_snapshot, find_repository_configurations,
+    };
     use fs::FakeFs;
     use gpui::TestAppContext;
     use project::Project;
@@ -937,5 +1036,108 @@ mod tests {
 
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0], DevContainerConfig::root_config());
+    }
+
+    #[gpui::test]
+    async fn test_find_repository_configurations_by_git_remote(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/configs"),
+            json!({
+                "github.com": {
+                    "devcontainers": {
+                        "templates": {
+                            ".devcontainer": { "devcontainer.json": "{}" }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/team-configs"),
+            json!({
+                "gitlab.example.com": {
+                    "team": {
+                        "service": {
+                            ".devcontainer.json": "{}",
+                            ".devcontainer": {
+                                "python": { "devcontainer.json": "{}" },
+                                "notes": { "README.md": "" }
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+        let configuration_paths = [
+            PathBuf::from(path!("/configs")),
+            PathBuf::from(path!("/team-configs")),
+        ];
+        let configurations_for = async |remote_urls: &[&str]| {
+            let remote_urls = remote_urls
+                .iter()
+                .map(|remote_url| remote_url.to_string())
+                .collect::<Vec<_>>();
+            find_repository_configurations(fs.as_ref(), &configuration_paths, &remote_urls).await
+        };
+
+        let templates_configuration = vec![DevContainerConfig {
+            name: "default".to_string(),
+            config_path: PathBuf::from(path!(
+                "/configs/github.com/devcontainers/templates/.devcontainer/devcontainer.json"
+            )),
+        }];
+        assert_eq!(
+            configurations_for(&["git@github.com:devcontainers/templates.git"]).await,
+            templates_configuration
+        );
+        assert_eq!(
+            configurations_for(&["https://github.com/devcontainers/templates"]).await,
+            templates_configuration
+        );
+        assert_eq!(
+            configurations_for(&[
+                "https://github.com/me/fork-without-configuration.git",
+                "ssh://git@github.com:22/devcontainers/templates.git/",
+            ])
+            .await,
+            templates_configuration
+        );
+
+        assert_eq!(
+            configurations_for(&["https://me@gitlab.example.com:8443/team/service.git"]).await,
+            vec![
+                DevContainerConfig {
+                    name: "root".to_string(),
+                    config_path: PathBuf::from(path!(
+                        "/team-configs/gitlab.example.com/team/service/.devcontainer.json"
+                    )),
+                },
+                DevContainerConfig {
+                    name: "python".to_string(),
+                    config_path: PathBuf::from(path!(
+                        "/team-configs/gitlab.example.com/team/service/.devcontainer/python/devcontainer.json"
+                    )),
+                },
+            ]
+        );
+
+        assert!(
+            configurations_for(&["git@github.com:me/other.git"])
+                .await
+                .is_empty()
+        );
+        assert!(
+            configurations_for(&["https://github.com/devcontainers/templates/../../../github.com/devcontainers/templates"])
+                .await
+                .is_empty()
+        );
+        assert!(
+            configurations_for(&["file:///home/me/repository"])
+                .await
+                .is_empty()
+        );
     }
 }
