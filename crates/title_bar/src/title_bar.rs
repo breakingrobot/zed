@@ -1738,9 +1738,9 @@ fn dev_container_menu(
     ContextMenu::build(window, cx, move |menu, _, _| {
         menu.when(created_from_configuration, |menu| {
             menu.action("Reopen Folder Locally", ReopenFolderLocally.boxed_clone())
-                .action("Rebuild Container", RebuildDevContainer.boxed_clone())
+                .action("Rebuild Dev Container", RebuildDevContainer.boxed_clone())
                 .action(
-                    "Rebuild Container Without Cache",
+                    "Rebuild Dev Container Without Cache",
                     RebuildDevContainerWithoutCache.boxed_clone(),
                 )
                 .separator()
@@ -1749,10 +1749,10 @@ fn dev_container_menu(
         .map(|menu| {
             if created_from_configuration {
                 menu.action(
-                    "Open Container Configuration",
+                    "Open Dev Container Configuration",
                     OpenDevContainerConfiguration.boxed_clone(),
                 )
-                .action("Show Container Log", ShowDevContainerLog.boxed_clone())
+                .action("Show Dev Container Log", ShowDevContainerLog.boxed_clone())
             } else {
                 menu.action(
                     "Configure Attached Container…",

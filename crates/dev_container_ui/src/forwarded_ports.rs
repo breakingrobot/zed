@@ -80,11 +80,11 @@ fn announce_detected_ports(workspace: &Workspace, cx: &mut Context<Workspace>) {
             let local_port = detected.port.local_port;
             let message = match &detected.port.label {
                 Some(label) => format!(
-                    "{label} (port {port}) of the dev container is available on localhost:{local_port}."
+                    "{label} (container port {port}) is now available on localhost:{local_port}."
                 ),
-                None => format!(
-                    "Port {port} of the dev container is available on localhost:{local_port}."
-                ),
+                None => {
+                    format!("Container port {port} is now available on localhost:{local_port}.")
+                }
             };
             struct PortDetected;
             workspace.update(cx, |workspace, cx| {
@@ -224,11 +224,18 @@ impl PickerDelegate for ForwardedPortsDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Enter a port to forward, or search the forwarded ports…".into()
+        "Enter a port to forward or search forwarded ports…".into()
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some("No forwarded ports. Enter a port between 1 and 65535 to forward it.".into())
+        Some(
+            if self.connection.forwarded_ports().is_empty() {
+                "No forwarded ports. Enter a port between 1 and 65535 to forward it."
+            } else {
+                "No matching ports. Enter a port between 1 and 65535 to forward it."
+            }
+            .into(),
+        )
     }
 
     fn match_count(&self) -> usize {

@@ -730,55 +730,53 @@ pub struct OpenRemote {
 #[serde(deny_unknown_fields)]
 pub struct OpenDevContainer;
 
-/// Opens a folder of a running container, whether or not it was created as
-/// a dev container.
+/// Attaches to a running container and opens a folder in it.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct AttachToRunningContainer;
 
-/// Opens the configuration that Zed applies when attaching to the containers
-/// of an image, or to one container, such as the folder to open.
+/// Opens the settings Zed applies when attaching to a container, or to any
+/// container of an image.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct OpenAttachedContainerConfiguration;
 
-/// Opens a folder of this machine in its dev container.
+/// Opens a local folder in its dev container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct OpenFolderInDevContainer;
 
-/// Clones a repository into a container volume and opens it in its dev
+/// Clones a repository into a container volume and opens it in a dev
 /// container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct CloneRepositoryInContainerVolume;
 
-/// Clones a repository into a container volume picked among the existing
-/// ones or named, and opens it in its dev container.
+/// Clones a repository into an existing or newly named container volume and
+/// opens it in a dev container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct CloneRepositoryInNamedContainerVolume;
 
-/// Lists the dev containers of the machine of the project, to open, stop or
-/// remove one.
+/// Lists the dev containers on this project's machine so you can open, stop,
+/// or remove them.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct ShowDevContainers;
 
-/// Opens a container volume in a container that mounts it, to look into
-/// the volume.
+/// Opens a container volume in a container to browse its contents.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct ExploreVolumeInDevContainer;
 
-/// Opens the output of the commands run to create the last dev container.
+/// Opens the log of the most recent dev container creation.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
@@ -790,22 +788,20 @@ pub struct ShowDevContainerLog;
 #[serde(deny_unknown_fields)]
 pub struct ForwardPort;
 
-/// Reopens the project of this dev container outside of the container.
+/// Reopens this project outside of its dev container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct ReopenFolderLocally;
 
-/// Opens the dev container configuration of the project: the
-/// `devcontainer.json` its container was created from, in the window of a
-/// dev container.
+/// Opens the `devcontainer.json` of this project, or the one this dev
+/// container was created from.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
 pub struct OpenDevContainerConfiguration;
 
-/// Opens the project in the container of another of its dev container
-/// configurations.
+/// Reopens the project using a different dev container configuration.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]
