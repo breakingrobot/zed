@@ -87,6 +87,8 @@ message StartDevContainer {
   // The options of each default Feature, as JSON.
   map<string, string> default_features = 11;
   optional string compose = 12;
+  // Unset by the versions that always copied it.
+  optional bool copy_git_config = 13;
 }
 
 message DevContainerDotfiles {

@@ -1458,6 +1458,7 @@ impl HeadlessProject {
             },
             use_buildkit: request.use_buildkit,
             compose: request.compose,
+            copy_git_config: request.copy_git_config.unwrap_or(true),
             dotfiles: request.dotfiles.map(|dotfiles| DotfilesSettings {
                 repository: dotfiles.repository,
                 install_command: dotfiles.install_command,

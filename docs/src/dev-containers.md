@@ -266,7 +266,7 @@ Zed fetches the Features of a private registry with the credentials that `docker
 
 ## Git
 
-When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own.
+When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own. Set `dev_container_copy_git_config` to `false` in your settings to keep yours out of the containers.
 
 ## Host requirements
 
