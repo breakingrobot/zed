@@ -3007,6 +3007,7 @@ When set to `expanded`, symbolic links are only scanned after you explicitly exp
       "**/.zed/*.json",
       "**/.vscode/**/*.json",
       "**/{zed,Zed}/{settings,keymap,tasks,debug}.json",
+      "**/{zed,Zed}/dev_containers/{images,containers}/*.json",
       "tsconfig*.json"
     ],
     "Markdown": [".rules", ".cursorrules", ".windsurfrules", ".clinerules"],
