@@ -185,7 +185,7 @@ On Windows, this works with [Gpg4win](https://www.gpg4win.org), whose `gpg` and 
 
 ### Leaving the container
 
-Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container.
+Run {#action projects::ReopenFolderLocally} from the command palette to reopen the project outside of its container, in the same window: on your machine, or on the SSH host or WSL distribution that runs the container. The project in the container is closed, so the container stops as its `shutdownAction` asks.
 
 ### Closing the project
 

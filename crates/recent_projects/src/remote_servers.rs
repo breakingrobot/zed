@@ -58,7 +58,8 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    AppState, DismissDecision, ModalView, MultiWorkspace, OpenOptions, Toast, Workspace,
+    AppState, DismissDecision, ModalView, MultiWorkspace, OpenOptions, RemovalIntent, Toast,
+    Workspace,
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
@@ -108,6 +109,44 @@ pub(crate) fn project_is_trusted(project: &Entity<Project>, cx: &mut App) -> boo
             .into_iter()
             .all(|worktree_id| trusted_worktrees.can_trust(&worktree_store, worktree_id, cx))
     })
+}
+
+/// The workspaces of the window in containers that the container of
+/// `workspace` replaced, as a rebuild does: they would only fail to connect
+/// to a container that no longer exists.
+fn replaced_dev_container_workspaces(
+    multi_workspace: &MultiWorkspace,
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Vec<Entity<Workspace>> {
+    let container_and_folders = |workspace: &Entity<Workspace>| {
+        let project = workspace.read(cx).project().read(cx);
+        let Some(RemoteConnectionOptions::Docker(container)) =
+            project.remote_connection_options(cx)
+        else {
+            return None;
+        };
+        let folders = project
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).abs_path())
+            .collect::<Vec<_>>();
+        Some((container, folders))
+    };
+    let Some((container, folders)) = container_and_folders(workspace) else {
+        return Vec::new();
+    };
+    multi_workspace
+        .workspaces()
+        .filter(|other| {
+            container_and_folders(other).is_some_and(|(other_container, other_folders)| {
+                other_container.container_id != container.container_id
+                    && other_container.name == container.name
+                    && other_container.host == container.host
+                    && other_folders == folders
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn trust_project_directory(project: &Entity<Project>, directory: PathBuf, cx: &mut App) {
@@ -2502,9 +2541,18 @@ impl RemoteServerProjects {
             // container holds that project.
             if let Ok(window) = &result {
                 window
-                    .update(cx, |multi_workspace, _, cx| {
-                        let project = multi_workspace.workspace().read(cx).project().clone();
+                    .update(cx, |multi_workspace, window, cx| {
+                        let workspace = multi_workspace.workspace().clone();
+                        let project = workspace.read(cx).project().clone();
                         trust_project_directory(&project, PathBuf::from(&starting_dir), cx);
+
+                        let replaced =
+                            replaced_dev_container_workspaces(multi_workspace, &workspace, cx);
+                        if !replaced.is_empty() {
+                            multi_workspace
+                                .remove(replaced, RemovalIntent::CloseProject, window, cx)
+                                .detach_and_log_err(cx);
+                        }
                     })
                     .log_err();
             }

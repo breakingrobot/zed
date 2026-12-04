@@ -53,7 +53,7 @@ use util::{
 };
 use workspace::{
     HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
-    SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
+    RemovalIntent, SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
     notifications::{
         DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
     },
@@ -233,7 +233,25 @@ fn register_container_actions(
     }
     suggest_rebuild_when_configuration_changes(workspace, cx);
     workspace.register_action(|workspace, _: &ReopenFolderLocally, window, cx| {
-        reopen_folder_locally(workspace, window, cx).detach_and_prompt_err(
+        let container_workspace = cx.entity();
+        let reopen = reopen_folder_locally(workspace, window, cx);
+        cx.spawn_in(window, async move |_, cx| {
+            let (window, _) = reopen.await?;
+            // Leaving the container closes its project in the window, which
+            // stops the container as its shutdown action asks.
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.remove(
+                        [container_workspace],
+                        RemovalIntent::CloseProject,
+                        window,
+                        cx,
+                    )
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
             "Failed to reopen the folder",
             window,
             cx,
