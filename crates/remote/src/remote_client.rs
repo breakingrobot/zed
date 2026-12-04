@@ -1583,6 +1583,19 @@ pub trait RemoteConnection: Send + Sync {
         port_forward: Option<(u16, String, u16)>,
         interactive: Interactive,
     ) -> Result<CommandTemplate>;
+    /// Builds the command that runs `program` on the remote for a caller
+    /// that reads its output or exchanges data with it, so that nothing but
+    /// the program may write to that output.
+    fn build_piped_command(&self, program: String, args: &[String]) -> Result<CommandTemplate> {
+        self.build_command(
+            Some(program),
+            args,
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )
+    }
     fn build_stdio_command(&self, _command: RemoteCommand) -> Result<(CommandTemplate, Vec<u8>)> {
         Err(anyhow!(
             "stdio commands are not supported by this remote connection"

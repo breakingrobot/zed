@@ -63,6 +63,76 @@ pub(crate) struct WslRemoteConnection {
 }
 
 impl WslRemoteConnection {
+    /// Builds the invocation of `wsl.exe` that runs a program, or a login
+    /// shell without one, in the shell that `shell_builder` starts.
+    fn build_shell_command(
+        &self,
+        shell_builder: ShellBuilder,
+        program: Option<String>,
+        args: &[String],
+        env: &HashMap<String, String>,
+        working_dir: Option<String>,
+    ) -> Result<CommandTemplate> {
+        let shell_kind = self.shell_kind;
+        let working_dir = working_dir
+            .map(|working_dir| RemotePathBuf::new(working_dir, PathStyle::Unix).to_string())
+            .unwrap_or("~".to_string());
+
+        let mut exec = String::from("exec env ");
+
+        for (key, value) in env.iter() {
+            let assignment = format!("{key}={value}");
+            let assignment = shell_kind.try_quote(&assignment).context("shell quoting")?;
+            write!(exec, "{assignment} ")?;
+        }
+
+        if let Some(program) = program {
+            write!(
+                exec,
+                "{}",
+                shell_kind
+                    .try_quote_prefix_aware(&program)
+                    .context("shell quoting")?
+            )?;
+            for arg in args {
+                let arg = shell_kind.try_quote(&arg).context("shell quoting")?;
+                write!(exec, " {arg}")?;
+            }
+        } else {
+            write!(&mut exec, "{} -l", self.shell)?;
+        }
+        let (command, args) = shell_builder.build(Some(exec), &[]);
+
+        let mut wsl_args = if let Some(user) = &self.connection_options.user {
+            vec![
+                "--distribution".to_string(),
+                self.connection_options.distro_name.clone(),
+                "--user".to_string(),
+                user.clone(),
+                "--cd".to_string(),
+                working_dir,
+                "--".to_string(),
+                command,
+            ]
+        } else {
+            vec![
+                "--distribution".to_string(),
+                self.connection_options.distro_name.clone(),
+                "--cd".to_string(),
+                working_dir,
+                "--".to_string(),
+                command,
+            ]
+        };
+        wsl_args.extend(args);
+
+        Ok(CommandTemplate {
+            program: "wsl.exe".to_string(),
+            args: wsl_args,
+            env: HashMap::default(),
+        })
+    }
+
     pub(crate) async fn new(
         connection_options: WslConnectionOptions,
         delegate: Arc<dyn RemoteClientDelegate>,
@@ -562,65 +632,25 @@ impl RemoteConnection for WslRemoteConnection {
             bail!("WSL shares the network interface with the host system");
         }
 
-        let shell_kind = self.shell_kind;
-        let working_dir = working_dir
-            .map(|working_dir| RemotePathBuf::new(working_dir, PathStyle::Unix).to_string())
-            .unwrap_or("~".to_string());
+        self.build_shell_command(
+            ShellBuilder::new(&Shell::Program(self.shell.clone()), false),
+            program,
+            args,
+            env,
+            working_dir,
+        )
+    }
 
-        let mut exec = String::from("exec env ");
-
-        for (key, value) in env.iter() {
-            let assignment = format!("{key}={value}");
-            let assignment = shell_kind.try_quote(&assignment).context("shell quoting")?;
-            write!(exec, "{assignment} ")?;
-        }
-
-        if let Some(program) = program {
-            write!(
-                exec,
-                "{}",
-                shell_kind
-                    .try_quote_prefix_aware(&program)
-                    .context("shell quoting")?
-            )?;
-            for arg in args {
-                let arg = shell_kind.try_quote(&arg).context("shell quoting")?;
-                write!(exec, " {arg}")?;
-            }
-        } else {
-            write!(&mut exec, "{} -l", self.shell)?;
-        }
-        let (command, args) =
-            ShellBuilder::new(&Shell::Program(self.shell.clone()), false).build(Some(exec), &[]);
-
-        let mut wsl_args = if let Some(user) = &self.connection_options.user {
-            vec![
-                "--distribution".to_string(),
-                self.connection_options.distro_name.clone(),
-                "--user".to_string(),
-                user.clone(),
-                "--cd".to_string(),
-                working_dir,
-                "--".to_string(),
-                command,
-            ]
-        } else {
-            vec![
-                "--distribution".to_string(),
-                self.connection_options.distro_name.clone(),
-                "--cd".to_string(),
-                working_dir,
-                "--".to_string(),
-                command,
-            ]
-        };
-        wsl_args.extend(args);
-
-        Ok(CommandTemplate {
-            program: "wsl.exe".to_string(),
-            args: wsl_args,
-            env: HashMap::default(),
-        })
+    fn build_piped_command(&self, program: String, args: &[String]) -> Result<CommandTemplate> {
+        // An interactive shell runs the startup files of the user, and what
+        // they print would come before the output of the program.
+        self.build_shell_command(
+            ShellBuilder::new(&Shell::Program(self.shell.clone()), false).non_interactive(),
+            Some(program),
+            args,
+            &HashMap::default(),
+            None,
+        )
     }
 
     fn build_stdio_command(
@@ -825,6 +855,55 @@ fn wsl_command_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_piped_command_keeps_the_shell_startup_out_of_the_output() -> Result<()> {
+        let connection = WslRemoteConnection {
+            remote_binary_path: None,
+            platform: RemotePlatform {
+                os: RemoteOs::Linux,
+                arch: RemoteArch::X86_64,
+            },
+            os_version: None,
+            shell: String::from("/bin/bash"),
+            shell_kind: ShellKind::Posix,
+            default_system_shell: String::from("/bin/sh"),
+            has_wsl_interop: false,
+            home_dir: None,
+            connection_options: WslConnectionOptions {
+                distro_name: String::from("Ubuntu"),
+                user: Some(String::from("me")),
+            },
+        };
+
+        let command = connection.build_piped_command(
+            String::from("podman"),
+            &[
+                String::from("inspect"),
+                String::from("--format"),
+                String::from("{{json .}}"),
+                String::from("abc123"),
+            ],
+        )?;
+
+        assert_eq!(command.program, "wsl.exe");
+        assert_eq!(
+            command.args,
+            [
+                "--distribution",
+                "Ubuntu",
+                "--user",
+                "me",
+                "--cd",
+                "~",
+                "--",
+                "/bin/bash",
+                "-c",
+                "exec env podman inspect --format '{{json .}}' abc123",
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_build_stdio_command() -> Result<()> {
