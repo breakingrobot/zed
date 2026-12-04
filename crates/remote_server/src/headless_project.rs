@@ -1457,6 +1457,7 @@ impl HeadlessProject {
                 DevContainerBuildMode::Reuse
             },
             use_buildkit: request.use_buildkit,
+            compose: request.compose,
             dotfiles: request.dotfiles.map(|dotfiles| DotfilesSettings {
                 repository: dotfiles.repository,
                 install_command: dotfiles.install_command,

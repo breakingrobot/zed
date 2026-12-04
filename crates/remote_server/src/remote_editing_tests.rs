@@ -4934,6 +4934,73 @@ async fn test_a_repository_that_fails_to_clone_leaves_no_volume_directory_on_the
 
 #[cfg(unix)]
 #[gpui::test]
+async fn test_creating_a_dev_container_runs_the_chosen_compose_program(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".devcontainer": {
+                    "devcontainer.json": r#"{ "dockerComposeFile": "compose.yml", "service": "app" }"#,
+                    "compose.yml": "services:\n  app:\n    image: debian\n",
+                },
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    let compose = engine_directory.path().join("my-compose");
+    let compose_calls = engine_directory.path().join("compose-calls");
+    std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
+    // Reading the Compose configuration fails, which ends the creation.
+    std::fs::write(
+        &compose,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
+            compose_calls.display()
+        ),
+    )
+    .unwrap();
+    for program in [&engine, &compose] {
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: path!("/code/project1").to_string(),
+            config_name: "default".to_string(),
+            config_path: path!("/code/project1/.devcontainer/devcontainer.json").to_string(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            compose: Some(compose.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+    while futures::StreamExt::next(&mut responses).await.is_some() {}
+
+    let compose_calls = std::fs::read_to_string(&compose_calls).unwrap_or_default();
+    assert!(compose_calls.contains("config"), "{compose_calls}");
+}
+
+#[cfg(unix)]
+#[gpui::test]
 async fn test_listing_stopping_and_removing_the_dev_containers_of_the_host(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

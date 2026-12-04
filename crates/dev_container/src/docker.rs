@@ -258,8 +258,8 @@ async fn standalone_compose(docker_cli: &str, kind: EngineKind) -> Option<String
 pub(crate) struct Docker {
     docker_cli: String,
     kind: EngineKind,
-    /// The standalone Docker Compose program, when the engine has no
-    /// `compose` command of its own.
+    /// The standalone Docker Compose program, when the user chose one or the
+    /// engine has no `compose` command of its own.
     standalone_compose: Option<String>,
     has_buildx: bool,
 }
@@ -309,6 +309,15 @@ impl Docker {
             standalone_compose: standalone_compose(docker_cli, kind).await,
             has_buildx,
         }
+    }
+
+    /// Runs Docker Compose through the program the user chose, when there
+    /// is one, instead of the `compose` command of the engine.
+    pub(crate) fn with_compose_program(mut self, program: Option<String>) -> Self {
+        if program.is_some() {
+            self.standalone_compose = program;
+        }
+        self
     }
 
     fn is_podman(&self) -> bool {
@@ -1697,6 +1706,18 @@ mod test {
                 "{cli}: {version_output}"
             );
         }
+    }
+
+    #[test]
+    fn the_chosen_compose_program_replaces_the_compose_command_of_the_engine() {
+        let podman = futures::executor::block_on(Docker::new("podman", Some(false)));
+        assert_eq!(podman.compose_command(), ["podman", "compose"]);
+
+        let podman = podman.with_compose_program(None);
+        assert_eq!(podman.compose_command(), ["podman", "compose"]);
+
+        let podman = podman.with_compose_program(Some("/opt/bin/podman-compose".to_string()));
+        assert_eq!(podman.compose_command(), ["/opt/bin/podman-compose"]);
     }
 
     #[test]

@@ -88,10 +88,18 @@ Zed runs `docker` by default. To use another engine, set `dev_container_engine` 
 
 Zed asks the tool which engine it is (through `<engine> -v`), so a Podman installed under another name or path behaves as Podman.
 
+Docker Compose configurations run through the `compose` command of the engine. To run them through another program, such as `docker-compose` or `podman-compose`, set `dev_container_compose` to its name or to its full path:
+
+```json [settings]
+{
+  "dev_container_compose": "podman-compose"
+}
+```
+
 ### Podman
 
 - Zed passes `--userns=keep-id` when the container runs as a non-root user, so files in the workspace keep your ownership with rootless Podman. Set your own `--userns`, `--uidmap` or `--gidmap` in `runArgs` to override this.
-- Docker Compose configurations run through `podman compose`.
+- Docker Compose configurations run through `podman compose`, unless `dev_container_compose` names another program.
 
 ### wslc
 

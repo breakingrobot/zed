@@ -1432,6 +1432,15 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: null
     pub dev_container_engine: Option<String>,
+    /// The name or path of the program that runs Docker Compose for dev
+    /// containers, such as `docker-compose`, `podman-compose` or an absolute
+    /// path.
+    ///
+    /// When unset, Zed runs the `compose` command of the container engine,
+    /// or `docker-compose` when Docker has none.
+    ///
+    /// Default: null
+    pub dev_container_compose: Option<String>,
     /// Whether to build dev container images with BuildKit.
     ///
     /// When unset, Zed auto-detects BuildKit by probing for the `buildx` CLI
