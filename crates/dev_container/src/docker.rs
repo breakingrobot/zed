@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use util::{ResultExt as _, command::Command};
 
 use crate::{
-    command_json::{evaluate_json_command, evaluate_yaml_command},
+    command_json::{evaluate_json_command, evaluate_yaml_command, run_logged_command},
     devcontainer_api::DevContainerError,
     devcontainer_json::{MountDefinition, UserEnvProbe},
     devcontainer_manifest::command_to_shell_string,
@@ -541,10 +541,12 @@ impl DockerClient for Docker {
         };
         command.args(&["-c", &inner_program_script]);
 
-        let output = command.output().await.map_err(|e| {
-            log::error!("Error running command {e} in container exec");
-            DevContainerError::ContainerNotValid(container_id.to_string())
-        })?;
+        let output = run_logged_command(&mut command, &inner_program_script, None)
+            .await
+            .map_err(|e| {
+                log::error!("Error running command {e} in container exec");
+                DevContainerError::ContainerNotValid(container_id.to_string())
+            })?;
         let std_out = String::from_utf8_lossy(&output.stdout);
         log::debug!("Command output:\n {std_out}");
         if !output.status.success() {

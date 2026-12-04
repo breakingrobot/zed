@@ -55,10 +55,11 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    AppState, DismissDecision, ModalView, MultiWorkspace, OpenLog, OpenOptions, Toast, Workspace,
+    AppState, DismissDecision, ModalView, MultiWorkspace, OpenOptions, Toast, Workspace,
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
+use zed_actions::ShowDevContainerLog;
 
 type CredentialsRequest = (
     DockerConnectionOptions,
@@ -2324,6 +2325,19 @@ impl RemoteServerProjects {
         let replace_window = window.window_handle().downcast::<MultiWorkspace>();
         let app_state = Arc::downgrade(&app_state);
 
+        let log_header = match &context.host {
+            None => format!(
+                "Creating the dev container of {}",
+                context.project_directory.display()
+            ),
+            Some(host) => format!(
+                "Creating the dev container of {} on {}. The output of its commands is in the log of Zed on that machine.",
+                context.project_directory.display(),
+                host.options.connection_options().display_name()
+            ),
+        };
+        dev_container::start_creation_log(&log_header).log_err();
+
         // The lifecycle commands run on a container whose engine is on this
         // machine; for one on a remote host, that host runs them.
         let lifecycle_connections = Rc::new(RefCell::new(Vec::new()));
@@ -2461,7 +2475,7 @@ impl RemoteServerProjects {
                                 .id("devcontainer-see-log")
                                 .track_focus(&state.view_logs_entry.focus_handle)
                                 .on_action(cx.listener(|_, _: &menu::Confirm, window, cx| {
-                                    window.dispatch_action(Box::new(OpenLog), cx);
+                                    window.dispatch_action(Box::new(ShowDevContainerLog), cx);
                                     cx.emit(DismissEvent);
                                     cx.notify();
                                 }))
@@ -2480,9 +2494,10 @@ impl RemoteServerProjects {
                                                 .color(Color::Muted)
                                                 .size(IconSize::Small),
                                         )
-                                        .child(Label::new("Open Zed Log"))
+                                        .child(Label::new("Show Log"))
                                         .on_click(cx.listener(|_, _, window, cx| {
-                                            window.dispatch_action(Box::new(OpenLog), cx);
+                                            window
+                                                .dispatch_action(Box::new(ShowDevContainerLog), cx);
                                             cx.emit(DismissEvent);
                                             cx.notify();
                                         })),
@@ -2558,8 +2573,31 @@ impl RemoteServerProjects {
                                             .child(Label::new("Creating Dev Container"))
                                             .child(LoadingLabel::new("")),
                                     ),
+                            )
+                            .child(
+                                ListItem::new("show-creation-log")
+                                    .inset(true)
+                                    .spacing(ui::ListItemSpacing::Sparse)
+                                    .toggle_state(true)
+                                    .start_slot(
+                                        Icon::new(IconName::File)
+                                            .color(Color::Muted)
+                                            .size(IconSize::Small),
+                                    )
+                                    .child(Label::new("Show Log"))
+                                    .end_slot(KeyBinding::for_action_in(
+                                        &menu::Confirm,
+                                        &self.focus_handle(cx),
+                                        cx,
+                                    ))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                                    }),
                             ),
                     )
+                    .on_action(|_: &menu::Confirm, window, cx| {
+                        window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                    })
                     .into_any_element()
             }
         }

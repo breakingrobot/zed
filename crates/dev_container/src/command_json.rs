@@ -1,11 +1,113 @@
-use std::process::Output;
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::Output,
+    sync::Mutex,
+};
 
 use async_trait::async_trait;
-use futures::AsyncWriteExt as _;
+use futures::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use serde::Deserialize;
-use util::command::{Command, Stdio};
+use util::{
+    ResultExt as _,
+    command::{Command, Stdio},
+};
 
 use crate::devcontainer_api::DevContainerError;
+
+/// Where the output of the commands run to create the last dev container of
+/// this machine is written.
+pub fn creation_log_path() -> PathBuf {
+    paths::logs_dir().join("dev_container.log")
+}
+
+static CREATION_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Starts writing the output of the commands run to create a dev container
+/// to the creation log, after `header`, in place of the log of the previous
+/// creation.
+pub fn start_creation_log(header: &str) -> std::io::Result<()> {
+    let path = creation_log_path();
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    let mut file = std::fs::File::create(&path)?;
+    writeln!(file, "{header}")?;
+    if let Ok(mut log) = CREATION_LOG.lock() {
+        *log = Some(file);
+    }
+    Ok(())
+}
+
+pub(crate) fn write_to_creation_log(bytes: &[u8]) {
+    if let Ok(mut log) = CREATION_LOG.lock()
+        && let Some(file) = log.as_mut()
+    {
+        file.write_all(bytes).log_err();
+    }
+}
+
+/// Runs a command like `Command::output`, while writing its output to the
+/// creation log as it comes. Only `description` is written of the command
+/// itself, as its arguments can hold the values of secrets.
+pub(crate) async fn run_logged_command(
+    command: &mut Command,
+    description: &str,
+    input: Option<&[u8]>,
+) -> Result<Output, std::io::Error> {
+    write_to_creation_log(format!("\n$ {description}\n").as_bytes());
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin.write_all(input).await?;
+        stdin.flush().await?;
+    }
+    let (stdout, stderr) = futures::join!(
+        read_logged(child.stdout.take()),
+        read_logged(child.stderr.take())
+    );
+    let status = child.status().await?;
+    Ok(Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
+}
+
+async fn read_logged(stream: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, std::io::Error> {
+    let Some(mut stream) = stream else {
+        return Ok(Vec::new());
+    };
+    let mut collected = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            return Ok(collected);
+        };
+        write_to_creation_log(chunk);
+        collected.extend_from_slice(chunk);
+    }
+}
+
+/// The program of `command` and its first argument, such as `docker build`.
+fn describe_command(command: &Command) -> String {
+    let program = Path::new(command.get_program())
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match command.get_args().next() {
+        Some(argument) => format!("{program} {}", argument.to_string_lossy()),
+        None => program,
+    }
+}
 
 pub(crate) struct DefaultCommandRunner;
 
@@ -18,7 +120,8 @@ impl DefaultCommandRunner {
 #[async_trait]
 impl CommandRunner for DefaultCommandRunner {
     async fn run_command(&self, command: &mut Command) -> Result<Output, std::io::Error> {
-        command.output().await
+        let description = describe_command(command);
+        run_logged_command(command, &description, None).await
     }
 
     async fn run_command_with_input(
@@ -26,16 +129,8 @@ impl CommandRunner for DefaultCommandRunner {
         command: &mut Command,
         input: &[u8],
     ) -> Result<Output, std::io::Error> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input).await?;
-            stdin.flush().await?;
-        }
-        child.output().await
+        let description = describe_command(command);
+        run_logged_command(command, &description, Some(input)).await
     }
 }
 
