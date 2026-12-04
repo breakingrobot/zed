@@ -76,6 +76,7 @@ pub(crate) struct DevContainerManifest {
     lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
     workspace_volume: Option<String>,
     copy_git_config: bool,
+    gpu_available: Option<bool>,
     creation_log: CreationLog,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
@@ -230,6 +231,7 @@ impl DevContainerManifest {
             lifecycle_credentials: context.lifecycle_credentials.clone(),
             workspace_volume: context.workspace_volume.clone(),
             copy_git_config: context.copy_git_config,
+            gpu_available: context.gpu_available,
             creation_log: context.creation_log.clone(),
         })
     }
@@ -1332,7 +1334,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         match requirement {
             None | Some(serde_json_lenient::Value::Bool(false)) => false,
             Some(requirement) => {
-                let supported = self.docker_client.supports_gpu().await;
+                let supported = match self.gpu_available {
+                    Some(available) => available,
+                    None => self.docker_client.supports_gpu().await,
+                };
                 if !supported && requirement.as_str() != Some("optional") {
                     log::warn!(
                         "The dev container requires a GPU, but the container engine has no GPU support. Mark it as \"optional\" if the container works without one"
@@ -4344,6 +4349,7 @@ mod test {
             use_buildkit: None,
             compose: None,
             copy_git_config: true,
+            gpu_available: None,
             creation_log: Default::default(),
             dotfiles: None,
             default_features: HashMap::new(),
@@ -9452,7 +9458,10 @@ chmod +x ./install.sh
         cx: &mut TestAppContext,
     ) {
         cx.executor().allow_parking();
-        let gpu_arguments_for = async |gpu: &str, gpu_support: bool, cx: &mut TestAppContext| {
+        let gpu_arguments_for = async |gpu: &str,
+                                       gpu_support: bool,
+                                       gpu_available: Option<bool>,
+                                       cx: &mut TestAppContext| {
             let mut fake_docker = FakeDocker::new();
             fake_docker.gpu_support = gpu_support;
             let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
@@ -9472,6 +9481,7 @@ chmod +x ./install.sh
             )
             .await
             .unwrap();
+            devcontainer_manifest.gpu_available = gpu_available;
             devcontainer_manifest.parse_nonremote_vars().unwrap();
             devcontainer_manifest.build_and_run().await.unwrap();
             cx.run_until_parked();
@@ -9496,24 +9506,36 @@ chmod +x ./install.sh
         };
 
         assert_eq!(
-            gpu_arguments_for("true", true, cx).await.as_deref(),
+            gpu_arguments_for("true", true, None, cx).await.as_deref(),
             Some("all")
         );
         assert_eq!(
-            gpu_arguments_for(r#""optional""#, true, cx)
+            gpu_arguments_for(r#""optional""#, true, None, cx)
                 .await
                 .as_deref(),
             Some("all")
         );
         assert_eq!(
-            gpu_arguments_for(r#"{ "cores": 2, "memory": "8gb" }"#, true, cx)
+            gpu_arguments_for(r#"{ "cores": 2, "memory": "8gb" }"#, true, None, cx)
                 .await
                 .as_deref(),
             Some("all")
         );
-        assert_eq!(gpu_arguments_for("false", true, cx).await, None);
-        assert_eq!(gpu_arguments_for("true", false, cx).await, None);
-        assert_eq!(gpu_arguments_for(r#""optional""#, false, cx).await, None);
+        assert_eq!(gpu_arguments_for("false", true, None, cx).await, None);
+        assert_eq!(gpu_arguments_for("true", false, None, cx).await, None);
+        assert_eq!(
+            gpu_arguments_for(r#""optional""#, false, None, cx).await,
+            None
+        );
+        // The user knows better than the engine whether the machine has GPUs.
+        assert_eq!(
+            gpu_arguments_for("true", false, Some(true), cx)
+                .await
+                .as_deref(),
+            Some("all")
+        );
+        assert_eq!(gpu_arguments_for("true", true, Some(false), cx).await, None);
+        assert_eq!(gpu_arguments_for("false", true, Some(true), cx).await, None);
     }
 
     #[cfg(not(target_os = "windows"))]

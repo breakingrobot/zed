@@ -272,6 +272,18 @@ When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the
 
 When `hostRequirements` asks for a GPU (`"gpu": true`, `"gpu": "optional"`, or the cores and memory it needs), Zed gives the container all the GPUs of the machine, provided that the container engine can: Docker needs the NVIDIA Container Toolkit for that. Without it the container is created without a GPU, and Zed says so in its log when the GPU is not optional.
 
+Zed asks the engine whether it can give GPUs to containers. Set `dev_container_gpu_availability` to tell it yourself:
+
+```json [settings]
+{
+  "dev_container_gpu_availability": "all"
+}
+```
+
+- `"detect"` (the default) asks the engine.
+- `"all"` gives the GPUs to the containers that ask for one without asking the engine.
+- `"none"` never gives them a GPU.
+
 The `cpus`, `memory` and `storage` requirements are not checked.
 
 ## Dotfiles
