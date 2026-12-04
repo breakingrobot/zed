@@ -1,5 +1,6 @@
 mod attach_to_container;
 mod clone_in_volume;
+mod dev_container_list;
 mod dev_container_suggest;
 pub mod disconnected_overlay;
 mod remote_connections;
@@ -64,6 +65,7 @@ use zed_actions::{
     CloneRepositoryInNamedContainerVolume, OpenAttachedContainerConfiguration, OpenDevContainer,
     OpenDevContainerConfiguration, OpenFolderInDevContainer, OpenRecent, OpenRemote,
     RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
+    ShowDevContainers,
 };
 
 actions!(
@@ -386,6 +388,34 @@ fn reopen_folder_locally(
     })
 }
 
+/// The configuration of a dev container from the path of its
+/// `devcontainer.json`, relative to the project or absolute.
+pub(crate) fn dev_container_config_of_file(config_path: PathBuf) -> DevContainerConfig {
+    let named_folder = config_path
+        .parent()
+        .filter(|folder| {
+            folder.parent().and_then(|parent| parent.file_name())
+                == Some(OsStr::new(".devcontainer"))
+        })
+        .and_then(|folder| folder.file_name());
+    match named_folder {
+        Some(name) => DevContainerConfig {
+            name: name.to_string_lossy().into_owned(),
+            config_path,
+        },
+        None if config_path.file_name() == Some(OsStr::new(".devcontainer.json")) => {
+            DevContainerConfig {
+                config_path,
+                ..DevContainerConfig::root_config()
+            }
+        }
+        None => DevContainerConfig {
+            config_path,
+            ..DevContainerConfig::default_config()
+        },
+    }
+}
+
 /// Leaves the container for the project it was created from, and replaces
 /// the container from there.
 fn rebuild_from_container(
@@ -402,31 +432,7 @@ fn rebuild_from_container(
             .map(PathBuf::from)
             // A configuration kept outside of the project, for its repository.
             .or_else(|| origin.config_file.as_ref().map(PathBuf::from))
-            .map(|config_path| {
-                let named_folder = config_path
-                    .parent()
-                    .filter(|folder| {
-                        folder.parent().and_then(|parent| parent.file_name())
-                            == Some(OsStr::new(".devcontainer"))
-                    })
-                    .and_then(|folder| folder.file_name());
-                match named_folder {
-                    Some(name) => DevContainerConfig {
-                        name: name.to_string_lossy().into_owned(),
-                        config_path,
-                    },
-                    None if config_path.file_name() == Some(OsStr::new(".devcontainer.json")) => {
-                        DevContainerConfig {
-                            config_path,
-                            ..DevContainerConfig::root_config()
-                        }
-                    }
-                    None => DevContainerConfig {
-                        config_path,
-                        ..DevContainerConfig::default_config()
-                    },
-                }
-            });
+            .map(dev_container_config_of_file);
         window.update(cx, |multi_workspace, window, cx| {
             multi_workspace
                 .workspace()
@@ -553,7 +559,7 @@ fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
 
 /// Opens `config` in a dev container, or lets the user choose among the
 /// configurations of the project when there are several.
-fn show_dev_container_modal(
+pub(crate) fn show_dev_container_modal(
     workspace: &mut Workspace,
     build_mode: DevContainerBuildMode,
     config: Option<DevContainerConfig>,
@@ -896,6 +902,7 @@ pub fn init(cx: &mut App) {
         clone_in_volume::open_clone_in_volume_modal(clone_in_volume::TargetVolume::Named, cx)
     });
     cx.on_action(|_: &ShowDevContainerLog, cx| show_dev_container_log(cx));
+    cx.on_action(|_: &ShowDevContainers, cx| dev_container_list::open_dev_container_list_modal(cx));
     cx.on_action(|_: &OpenFolderInDevContainer, cx| open_folder_in_dev_container(cx));
     cx.on_action(|_: &OpenAttachedContainerConfiguration, cx| {
         attach_to_container::open_attach_to_container_modal(

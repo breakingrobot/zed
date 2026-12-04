@@ -420,6 +420,75 @@ impl Docker {
         Ok(parse_volume_names(&String::from_utf8_lossy(&output.stdout)))
     }
 
+    fn create_docker_list_all_containers(&self) -> Command {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["ps", "-a", "-q"]);
+        command
+    }
+
+    fn create_docker_inspect_containers(&self, ids: &[String]) -> Command {
+        let mut command = Command::new(&self.docker_cli);
+        if self.kind == EngineKind::Wslc {
+            command.args(["inspect", "--format", "json"]);
+        } else {
+            command.args(["inspect", "--format={{json . }}"]);
+        }
+        command.args(ids);
+        command
+    }
+
+    /// The dev containers of the engine, running or not.
+    pub(crate) async fn dev_containers(
+        &self,
+    ) -> Result<Vec<DevContainerSummary>, DevContainerError> {
+        let ids = self
+            .run_listing_command(self.create_docker_list_all_containers(), "the containers")
+            .await?;
+        let ids = ids
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inspected = self
+            .run_listing_command(
+                self.create_docker_inspect_containers(&ids),
+                "the containers",
+            )
+            .await?;
+        parse_dev_containers(&inspected)
+    }
+
+    pub(crate) async fn stop_container(&self, id: &str) -> Result<(), DevContainerError> {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["stop", id]);
+        self.run_listing_command(command, "the container to stop")
+            .await
+            .map(|_| ())
+    }
+
+    async fn run_listing_command(
+        &self,
+        mut command: Command,
+        description: &str,
+    ) -> Result<String, DevContainerError> {
+        let output = command.output().await.map_err(|error| {
+            log::error!("Error running command {command:?}: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        })?;
+        if !output.status.success() {
+            log::error!(
+                "Running {command:?} for {description} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     fn create_docker_inspect(&self, id: &str) -> Command {
         let mut command = Command::new(&self.docker_cli);
         if self.kind == EngineKind::Wslc {
@@ -993,6 +1062,81 @@ pub struct RunningContainer {
     pub image: String,
 }
 
+/// A container that was created from a dev container configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevContainerSummary {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub running: bool,
+    /// The folder of the project the container was created for, on the
+    /// machine that runs it.
+    pub local_folder: String,
+    pub config_file: Option<String>,
+}
+
+/// The dev containers among the containers that `inspect` reports, one JSON
+/// object per line or all of them in an array.
+fn parse_dev_containers(raw: &str) -> Result<Vec<DevContainerSummary>, DevContainerError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Inspected {
+        id: String,
+        #[serde(default)]
+        name: String,
+        state: Option<InspectedState>,
+        config: InspectedConfig,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct InspectedState {
+        #[serde(default)]
+        running: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct InspectedConfig {
+        #[serde(default)]
+        image: String,
+        #[serde(default)]
+        labels: Option<HashMap<String, String>>,
+    }
+
+    let raw = raw.trim();
+    let inspected: Vec<Inspected> = if raw.starts_with('[') {
+        serde_json_lenient::from_str(raw).map_err(|error| {
+            log::error!("Unable to read the inspected containers: {error}");
+            DevContainerError::CommandFailed("inspect".to_string())
+        })?
+    } else {
+        raw.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                serde_json_lenient::from_str(line).map_err(|error| {
+                    log::error!("Unable to read an inspected container: {error}");
+                    DevContainerError::CommandFailed("inspect".to_string())
+                })
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(inspected
+        .into_iter()
+        .filter_map(|container| {
+            let mut labels = container.config.labels.unwrap_or_default();
+            let local_folder = labels.remove("devcontainer.local_folder")?;
+            Some(DevContainerSummary {
+                id: container.id,
+                name: container.name.trim_start_matches('/').to_string(),
+                image: container.config.image,
+                running: container.state.is_some_and(|state| state.running),
+                local_folder,
+                config_file: labels.remove("devcontainer.config_file"),
+            })
+        })
+        .collect())
+}
+
 fn parse_running_containers(
     kind: EngineKind,
     raw: &str,
@@ -1437,10 +1581,11 @@ mod test {
         devcontainer_api::DevContainerError,
         devcontainer_json::MountDefinition,
         docker::{
-            AttachTarget, Docker, DockerClient, DockerComposeConfig, DockerComposeService,
-            DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
-            InspectOutput, RunningContainer, parse_attach_target, parse_find_process_output,
-            parse_running_containers, parse_volume_names,
+            AttachTarget, DevContainerSummary, Docker, DockerClient, DockerComposeConfig,
+            DockerComposeService, DockerComposeServicePort, DockerComposeVolume, DockerInspect,
+            DockerPs, EngineKind, InspectOutput, RunningContainer, parse_attach_target,
+            parse_dev_containers, parse_find_process_output, parse_running_containers,
+            parse_volume_names,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -1676,6 +1821,62 @@ mod test {
             parse_running_containers(EngineKind::Docker, "\n").unwrap(),
             []
         );
+    }
+
+    #[test]
+    fn lists_the_dev_containers_of_the_engine() {
+        let docker = Docker {
+            kind: EngineKind::Docker,
+            standalone_compose: None,
+            docker_cli: "docker".to_string(),
+            has_buildx: false,
+        };
+        assert_eq!(
+            docker
+                .create_docker_list_all_containers()
+                .get_args()
+                .collect::<Vec<&OsStr>>(),
+            ["ps", "-a", "-q"]
+        );
+        assert_eq!(
+            docker
+                .create_docker_inspect_containers(&["abc123".to_string(), "def456".to_string()])
+                .get_args()
+                .collect::<Vec<&OsStr>>(),
+            ["inspect", "--format={{json . }}", "abc123", "def456"]
+        );
+
+        let dev_container =
+            |id: &str, name: &str, running: bool, local_folder: &str| DevContainerSummary {
+                id: id.to_string(),
+                name: name.to_string(),
+                image: "vsc-project-1a2b".to_string(),
+                running,
+                local_folder: local_folder.to_string(),
+                config_file: Some(format!("{local_folder}/.devcontainer/devcontainer.json")),
+            };
+        let running = r#"{"Id":"abc123","Name":"/vigilant_turing","State":{"Running":true},"Config":{"Image":"vsc-project-1a2b","Labels":{"devcontainer.local_folder":"/home/me/project","devcontainer.config_file":"/home/me/project/.devcontainer/devcontainer.json"}}}"#;
+        let not_a_dev_container = r#"{"Id":"def456","Name":"/db","State":{"Running":true},"Config":{"Image":"postgres:16","Labels":null}}"#;
+        let stopped = r#"{"Id":"0123","Name":"/eager_lamport","State":{"Running":false},"Config":{"Image":"vsc-project-1a2b","Labels":{"devcontainer.local_folder":"/home/me/other","devcontainer.config_file":"/home/me/other/.devcontainer/devcontainer.json"}}}"#;
+        assert_eq!(
+            parse_dev_containers(&format!("{running}\n{not_a_dev_container}\n{stopped}\n"))
+                .unwrap(),
+            [
+                dev_container("abc123", "vigilant_turing", true, "/home/me/project"),
+                dev_container("0123", "eager_lamport", false, "/home/me/other"),
+            ]
+        );
+        // As wslc reports them.
+        assert_eq!(
+            parse_dev_containers(&format!("[{running}, {not_a_dev_container}]")).unwrap(),
+            [dev_container(
+                "abc123",
+                "vigilant_turing",
+                true,
+                "/home/me/project"
+            )]
+        );
+        assert_eq!(parse_dev_containers("").unwrap(), []);
     }
 
     #[test]

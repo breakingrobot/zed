@@ -145,6 +145,12 @@ To pick the volume, run {#action projects::CloneRepositoryInNamedContainerVolume
 
 Zed keeps the clone in the `dev_containers/volumes` directory of its data directory, to build the container from and to open the project again from your recent projects. The volume is kept when the container is removed. Rebuilding the container first replaces the clone with the files of the volume, except the ones git ignores, so it is built from the configuration as it was changed in the container.
 
+## Managing dev containers
+
+Run {#action projects::ShowDevContainers} from the command palette to list the dev containers of your machine, running or stopped, with the folder each one was created for. Select one to open its folder in it again, starting it if it is stopped. Hover over a container to stop it, or to remove it with the changes made in it; Zed asks before removing a running container.
+
+The list holds the containers of the engine of your machine, even in the window of a dev container on an SSH host or in a WSL distribution.
+
 ## Editing the dev container configuration
 
 Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.

@@ -34,11 +34,12 @@ pub use attached_container::{
 };
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
-    attach_to_container, container_volumes, find_configs_in_snapshot, find_devcontainer_configs,
-    find_repository_configurations, has_default_devcontainer_configuration, running_containers,
-    start_dev_container_with_config,
+    attach_to_container, container_volumes, dev_containers, find_configs_in_snapshot,
+    find_devcontainer_configs, find_repository_configurations,
+    has_default_devcontainer_configuration, remove_container, running_containers,
+    start_dev_container_with_config, stop_container,
 };
-pub use docker::RunningContainer;
+pub use docker::{DevContainerSummary, RunningContainer};
 
 /// Converts a string to a safe environment variable name.
 ///
