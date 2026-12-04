@@ -713,7 +713,7 @@ impl PickerDelegate for VolumePickerDelegate {
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .start_slot(Icon::new(icon).color(Color::Muted))
-                .child(Label::new(label))
+                .child(Label::new(label).truncate())
                 .when_some(removable, |this, volume| {
                     this.end_slot(
                         IconButton::new(("remove-volume", ix), IconName::Trash)

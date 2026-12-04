@@ -379,9 +379,15 @@ impl PickerDelegate for AttachToContainerDelegate {
                 .start_slot(Icon::new(IconName::Box).color(Color::Muted))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
-                        .child(Label::new(container.name.clone()))
-                        .child(Label::new(container.image.clone()).color(Color::Muted)),
+                        .child(Label::new(container.name.clone()).truncate())
+                        .child(
+                            Label::new(container.image.clone())
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
                 ),
         )
     }

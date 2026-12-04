@@ -13,7 +13,7 @@ use dev_container::{
 };
 use gpui::{
     Action as _, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, PromptLevel, SharedString, Task, WeakEntity, Window,
+    FocusHandle, Focusable, PromptLevel, SharedString, Task, WeakEntity, Window, div,
 };
 use picker::{Picker, PickerDelegate};
 use remote::RemoteClient;
@@ -456,13 +456,21 @@ impl PickerDelegate for DevContainerListDelegate {
                 .start_slot(Icon::new(IconName::Box).color(Color::Muted))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
-                        .child(Label::new(folder_name(&container)))
-                        .child(Label::new(container.name.clone()).color(Color::Muted))
+                        .child(Label::new(folder_name(&container)).truncate())
                         .child(
-                            Label::new(status)
-                                .size(LabelSize::Small)
-                                .color(status_color),
+                            Label::new(container.name.clone())
+                                .color(Color::Muted)
+                                .truncate(),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Label::new(status)
+                                    .size(LabelSize::Small)
+                                    .color(status_color),
+                            ),
                         ),
                 )
                 .end_slot(
