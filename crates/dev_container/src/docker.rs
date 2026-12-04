@@ -894,7 +894,8 @@ impl InspectOutput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AttachTarget {
     pub(crate) remote_user: String,
-    pub(crate) workspace_folder: String,
+    /// None when the container has no folder worth opening, like its root.
+    pub(crate) workspace_folder: Option<String>,
     pub(crate) container_environment: HashMap<String, String>,
 }
 
@@ -953,8 +954,7 @@ fn parse_attach_target(inspect_output: &str) -> Result<AttachTarget, DevContaine
             .or(image_user)
             .unwrap_or_else(|| "root".to_string()),
         workspace_folder: project_mount
-            .or_else(|| text(&config["WorkingDir"]))
-            .unwrap_or_else(|| "/".to_string()),
+            .or_else(|| text(&config["WorkingDir"]).filter(|working_dir| working_dir != "/")),
         container_environment: config["Env"]
             .as_array()
             .into_iter()
@@ -1671,9 +1671,9 @@ mod test {
 
     #[test]
     fn attaches_as_the_user_and_in_the_workspace_of_a_container() {
-        let target = |remote_user: &str, workspace_folder: &str| AttachTarget {
+        let target = |remote_user: &str, workspace_folder: Option<&str>| AttachTarget {
             remote_user: remote_user.to_string(),
-            workspace_folder: workspace_folder.to_string(),
+            workspace_folder: workspace_folder.map(String::from),
             container_environment: HashMap::new(),
         };
 
@@ -1694,7 +1694,7 @@ mod test {
         }"#;
         assert_eq!(
             parse_attach_target(dev_container).unwrap(),
-            target("vscode", "/workspaces/project")
+            target("vscode", Some("/workspaces/project"))
         );
 
         let listed_container = r#"[{
@@ -1703,13 +1703,19 @@ mod test {
         }]"#;
         assert_eq!(
             parse_attach_target(listed_container).unwrap(),
-            target("app", "/srv/app")
+            target("app", Some("/srv/app"))
         );
 
         let bare_container = r#"{ "Id": "0123", "Config": { "User": "", "WorkingDir": "" } }"#;
         assert_eq!(
             parse_attach_target(bare_container).unwrap(),
-            target("root", "/")
+            target("root", None)
+        );
+
+        let container_in_root = r#"{ "Id": "4567", "Config": { "User": "", "WorkingDir": "/" } }"#;
+        assert_eq!(
+            parse_attach_target(container_in_root).unwrap(),
+            target("root", None)
         );
 
         assert!(parse_attach_target("[]").is_err());

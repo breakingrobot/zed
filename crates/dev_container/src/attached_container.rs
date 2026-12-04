@@ -60,7 +60,7 @@ pub fn attached_container_configuration_path(
 #[derive(Debug, PartialEq, Eq)]
 pub struct ContainerAttachTarget {
     pub connection: DevContainerConnection,
-    pub workspace_folder: String,
+    pub workspace_folder: Option<String>,
     /// The environment the container was created with.
     pub container_environment: HashMap<String, String>,
 }
@@ -69,7 +69,7 @@ pub struct ContainerAttachTarget {
 #[derive(Debug, PartialEq, Eq)]
 pub struct AttachedContainer {
     pub connection: DevContainerConnection,
-    pub workspace_folder: String,
+    pub workspace_folder: Option<String>,
     pub forward_ports: Vec<u16>,
     /// The program and arguments of each command to run once attached.
     pub post_attach_commands: Vec<Vec<String>>,
@@ -121,7 +121,7 @@ pub async fn attached_container(
         connection.remote_user = remote_user;
     }
     if let Some(folder) = configuration.workspace_folder {
-        workspace_folder = folder;
+        workspace_folder = Some(folder);
     }
     connection
         .remote_env
@@ -211,7 +211,7 @@ mod tests {
     fn attach_target() -> ContainerAttachTarget {
         ContainerAttachTarget {
             connection: attached_connection(),
-            workspace_folder: "/".to_string(),
+            workspace_folder: None,
             container_environment: HashMap::from_iter([
                 ("PATH".to_string(), "/usr/bin:/bin".to_string()),
                 ("HOME".to_string(), "/home/app".to_string()),
@@ -266,7 +266,7 @@ mod tests {
                     extension_ids: vec!["toml".to_string()],
                     ..attached_connection()
                 },
-                workspace_folder: "/srv/api".to_string(),
+                workspace_folder: Some("/srv/api".to_string()),
                 forward_ports: vec![8080, 9229],
                 post_attach_commands: vec![vec![
                     "/bin/sh".to_string(),
@@ -306,7 +306,10 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(attached.workspace_folder, "/srv/api-server");
+        assert_eq!(
+            attached.workspace_folder.as_deref(),
+            Some("/srv/api-server")
+        );
         assert_eq!(
             attached.connection.remote_user, "root",
             "the configuration of the image is not merged in"
@@ -346,7 +349,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(attached.workspace_folder, "/home/app/src");
+        assert_eq!(attached.workspace_folder.as_deref(), Some("/home/app/src"));
         assert_eq!(
             attached.connection.remote_env,
             [
