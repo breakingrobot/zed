@@ -251,6 +251,9 @@ pub struct RemoteServerProjects {
     /// Whether the dev container is created without this modal, which was
     /// dismissed while creating it.
     creates_dev_container_in_background: bool,
+    /// The configuration the last dev container was created from, to try
+    /// again with when that fails.
+    last_dev_container_config: Option<DevContainerConfig>,
 }
 
 struct CreateRemoteServer {
@@ -284,6 +287,8 @@ enum DevContainerCreationProgress {
 
 #[derive(Clone)]
 struct CreateRemoteDevContainer {
+    retry_entry: NavigableEntry,
+    edit_configuration_entry: NavigableEntry,
     view_logs_entry: NavigableEntry,
     back_entry: NavigableEntry,
     progress: DevContainerCreationProgress,
@@ -291,11 +296,11 @@ struct CreateRemoteDevContainer {
 
 impl CreateRemoteDevContainer {
     fn new(progress: DevContainerCreationProgress, cx: &mut Context<RemoteServerProjects>) -> Self {
-        let view_logs_entry = NavigableEntry::focusable(cx);
-        let back_entry = NavigableEntry::focusable(cx);
         Self {
-            view_logs_entry,
-            back_entry,
+            retry_entry: NavigableEntry::focusable(cx),
+            edit_configuration_entry: NavigableEntry::focusable(cx),
+            view_logs_entry: NavigableEntry::focusable(cx),
+            back_entry: NavigableEntry::focusable(cx),
             progress,
         }
     }
@@ -445,22 +450,8 @@ impl PickerDelegate for DevContainerPickerDelegate {
             .update(cx, move |modal, cx| {
                 if secondary {
                     modal.edit_in_dev_container_json(selected_config.clone(), window, cx);
-                } else if let Some((app_state, mut context)) = modal
-                    .workspace
-                    .read_with(cx, |workspace, cx| {
-                        let app_state = workspace.app_state().clone();
-                        let context =
-                            DevContainerContext::from_project(workspace.project().read(cx), cx)?;
-                        Some((app_state, context))
-                    })
-                    .ok()
-                    .flatten()
-                {
-                    context.build_mode = modal.dev_container_build_mode;
-                    modal.open_dev_container(selected_config, app_state, context, window, cx);
-                    modal.view_in_progress_dev_container(window, cx);
                 } else {
-                    modal.view_dev_container_without_project_directory(window, cx);
+                    modal.create_dev_container_of_project(selected_config, window, cx);
                 }
             })
             .ok();
@@ -1743,6 +1734,7 @@ impl RemoteServerProjects {
             create_new_window,
             dev_container_picker: None,
             dev_container_build_mode: DevContainerBuildMode::default(),
+            last_dev_container_config: None,
             _subscriptions: vec![settings_subscription, dismiss_subscription],
             allow_dismissal: true,
             creates_dev_container_in_background: false,
@@ -2484,7 +2476,20 @@ impl RemoteServerProjects {
                 CreateRemoteDevContainer::new(DevContainerCreationProgress::SelectingConfig, cx);
             self.mode = Mode::CreateRemoteDevContainer(state);
             cx.notify();
-        } else if let Some((app_state, context)) = self
+        } else {
+            self.create_dev_container_of_project(configs.into_iter().next(), window, cx);
+        }
+    }
+
+    /// Creates the dev container of the project of the workspace from
+    /// `config`, in the build mode of this modal.
+    fn create_dev_container_of_project(
+        &mut self,
+        config: Option<DevContainerConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let app_state_and_context = self
             .workspace
             .read_with(cx, |workspace, cx| {
                 let app_state = workspace.app_state().clone();
@@ -2492,9 +2497,9 @@ impl RemoteServerProjects {
                 Some((app_state, context))
             })
             .ok()
-            .flatten()
-        {
-            let config = configs.into_iter().next();
+            .flatten();
+        if let Some((app_state, mut context)) = app_state_and_context {
+            context.build_mode = self.dev_container_build_mode;
             self.open_dev_container(config, app_state, context, window, cx);
             self.view_in_progress_dev_container(window, cx);
         } else {
@@ -2503,13 +2508,14 @@ impl RemoteServerProjects {
     }
 
     fn open_dev_container(
-        &self,
+        &mut self,
         config: Option<DevContainerConfig>,
         app_state: Arc<AppState>,
         mut context: DevContainerContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.last_dev_container_config = config.clone();
         let replace_window = window.window_handle().downcast::<MultiWorkspace>();
         let app_state = Arc::downgrade(&app_state);
 
@@ -2565,28 +2571,23 @@ impl RemoteServerProjects {
                     let in_background = entity
                         .read_with(cx, |this, _| this.creates_dev_container_in_background)
                         .unwrap_or(true);
-                    // Without the modal, which shows the error and the log,
-                    // the prompt is what leads to the log.
-                    let answers: &[&str] = if in_background {
-                        &["Show Log", "OK"]
-                    } else {
-                        &["OK"]
-                    };
-                    let answer = cx
-                        .prompt(
-                            gpui::PromptLevel::Critical,
-                            "Failed to start Dev Container. See logs for details",
-                            Some(&format!("{e}")),
-                            answers,
-                        )
-                        .await;
+                    // Without the modal, which shows the error, the prompt is
+                    // what leads to the log and to another attempt.
                     if in_background {
-                        if answer.ok() == Some(0) {
-                            cx.update(|window, cx| {
-                                window.dispatch_action(Box::new(ShowDevContainerLog), cx);
-                            })
-                            .log_err();
-                        }
+                        let answer = cx
+                            .prompt(
+                                gpui::PromptLevel::Critical,
+                                "Failed to create the dev container",
+                                Some(&format!("{e}")),
+                                &["Retry", "Show Log", "Close"],
+                            )
+                            .await;
+                        cx.update(|window, cx| match answer {
+                            Ok(0) => window.dispatch_action(Box::new(OpenDevContainer), cx),
+                            Ok(1) => window.dispatch_action(Box::new(ShowDevContainerLog), cx),
+                            _ => {}
+                        })
+                        .log_err();
                         return;
                     }
                     entity
@@ -2678,6 +2679,36 @@ impl RemoteServerProjects {
         .detach();
     }
 
+    fn render_dev_container_error_action(
+        &self,
+        id: &'static str,
+        entry: &NavigableEntry,
+        icon: IconName,
+        label: &'static str,
+        on_confirm: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on_click = on_confirm.clone();
+        div()
+            .id(id)
+            .track_focus(&entry.focus_handle)
+            .on_action(
+                cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                    on_confirm(this, window, cx)
+                }),
+            )
+            .child(
+                ListItem::new(SharedString::from(format!("li-{id}")))
+                    .toggle_state(entry.focus_handle.contains_focused(window, cx))
+                    .inset(true)
+                    .spacing(ui::ListItemSpacing::Sparse)
+                    .start_slot(Icon::new(icon).color(Color::Muted).size(IconSize::Small))
+                    .child(Label::new(label))
+                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx))),
+            )
+    }
+
     fn render_create_dev_container(
         &self,
         state: &CreateRemoteDevContainer,
@@ -2686,7 +2717,8 @@ impl RemoteServerProjects {
     ) -> impl IntoElement {
         match &state.progress {
             DevContainerCreationProgress::Error(message) => {
-                let view = Navigable::new(
+                let can_edit_configuration = self.last_dev_container_config.is_some();
+                let mut view = Navigable::new(
                     div()
                         .child(
                             div().track_focus(&self.focus_handle(cx)).size_full().child(
@@ -2704,74 +2736,67 @@ impl RemoteServerProjects {
                             ),
                         )
                         .child(ListSeparator)
-                        .child(
-                            div()
-                                .id("devcontainer-see-log")
-                                .track_focus(&state.view_logs_entry.focus_handle)
-                                .on_action(cx.listener(|_, _: &menu::Confirm, window, cx| {
-                                    window.dispatch_action(Box::new(ShowDevContainerLog), cx);
-                                    cx.emit(DismissEvent);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    ListItem::new("li-devcontainer-see-log")
-                                        .toggle_state(
-                                            state
-                                                .view_logs_entry
-                                                .focus_handle
-                                                .contains_focused(window, cx),
-                                        )
-                                        .inset(true)
-                                        .spacing(ui::ListItemSpacing::Sparse)
-                                        .start_slot(
-                                            Icon::new(IconName::File)
-                                                .color(Color::Muted)
-                                                .size(IconSize::Small),
-                                        )
-                                        .child(Label::new("Show Log"))
-                                        .on_click(cx.listener(|_, _, window, cx| {
-                                            window
-                                                .dispatch_action(Box::new(ShowDevContainerLog), cx);
-                                            cx.emit(DismissEvent);
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("devcontainer-go-back")
-                                .track_focus(&state.back_entry.focus_handle)
-                                .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                                    this.cancel(&menu::Cancel, window, cx);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    ListItem::new("li-devcontainer-go-back")
-                                        .toggle_state(
-                                            state
-                                                .back_entry
-                                                .focus_handle
-                                                .contains_focused(window, cx),
-                                        )
-                                        .inset(true)
-                                        .spacing(ui::ListItemSpacing::Sparse)
-                                        .start_slot(
-                                            Icon::new(IconName::Exit)
-                                                .color(Color::Muted)
-                                                .size(IconSize::Small),
-                                        )
-                                        .child(Label::new("Exit"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.cancel(&menu::Cancel, window, cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                        .child(self.render_dev_container_error_action(
+                            "devcontainer-retry",
+                            &state.retry_entry,
+                            IconName::RotateCw,
+                            "Retry",
+                            |this, window, cx| {
+                                let config = this.last_dev_container_config.clone();
+                                this.create_dev_container_of_project(config, window, cx);
+                            },
+                            window,
+                            cx,
+                        ))
+                        .when(can_edit_configuration, |this| {
+                            this.child(self.render_dev_container_error_action(
+                                "devcontainer-edit-configuration",
+                                &state.edit_configuration_entry,
+                                IconName::Pencil,
+                                "Edit Configuration",
+                                |this, window, cx| {
+                                    let config = this.last_dev_container_config.clone();
+                                    this.edit_in_dev_container_json(config, window, cx);
+                                },
+                                window,
+                                cx,
+                            ))
+                        })
+                        .child(self.render_dev_container_error_action(
+                            "devcontainer-see-log",
+                            &state.view_logs_entry,
+                            IconName::File,
+                            "Show Log",
+                            |_, window, cx| {
+                                window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                                cx.emit(DismissEvent);
+                                cx.notify();
+                            },
+                            window,
+                            cx,
+                        ))
+                        .child(self.render_dev_container_error_action(
+                            "devcontainer-go-back",
+                            &state.back_entry,
+                            IconName::Exit,
+                            "Exit",
+                            |this, window, cx| {
+                                this.cancel(&menu::Cancel, window, cx);
+                                cx.notify();
+                            },
+                            window,
+                            cx,
+                        ))
                         .into_any_element(),
                 )
-                .entry(state.view_logs_entry.clone())
-                .entry(state.back_entry.clone());
-                view.render(window, cx).into_any_element()
+                .entry(state.retry_entry.clone());
+                if can_edit_configuration {
+                    view = view.entry(state.edit_configuration_entry.clone());
+                }
+                view.entry(state.view_logs_entry.clone())
+                    .entry(state.back_entry.clone())
+                    .render(window, cx)
+                    .into_any_element()
             }
             DevContainerCreationProgress::SelectingConfig => {
                 self.render_config_selection(window, cx).into_any_element()
