@@ -273,7 +273,7 @@ impl PickerDelegate for DevContainerPickerDelegate {
                     modal.open_dev_container(selected_config, app_state, context, window, cx);
                     modal.view_in_progress_dev_container(window, cx);
                 } else {
-                    log::error!("No active project directory for Dev Container");
+                    modal.view_dev_container_without_project_directory(window, cx);
                 }
             })
             .ok();
@@ -1462,7 +1462,7 @@ impl RemoteServerProjects {
             this.open_dev_container(config, app_state, context, window, cx);
             this.view_in_progress_dev_container(window, cx);
         } else {
-            log::error!("No active project directory for Dev Container");
+            this.view_dev_container_without_project_directory(window, cx);
         }
 
         this
@@ -1768,6 +1768,25 @@ impl RemoteServerProjects {
                 return;
             }
         });
+        self.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Without a project directory, there is nothing to open in a container,
+    /// so the modal says so instead of showing a creation that never starts.
+    fn view_dev_container_without_project_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        log::error!("No active project directory for Dev Container");
+        self.allow_dismissal = true;
+        self.mode = Mode::CreateRemoteDevContainer(CreateRemoteDevContainer::new(
+            DevContainerCreationProgress::Error(
+                "Open a folder to open it in a dev container.".to_string(),
+            ),
+            cx,
+        ));
         self.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -2237,7 +2256,7 @@ impl RemoteServerProjects {
             self.open_dev_container(config, app_state, context, window, cx);
             self.view_in_progress_dev_container(window, cx);
         } else {
-            log::error!("No active project directory for Dev Container");
+            self.view_dev_container_without_project_directory(window, cx);
         }
     }
 
