@@ -696,6 +696,7 @@ impl InspectOutput {
 pub(crate) struct AttachTarget {
     pub(crate) remote_user: String,
     pub(crate) workspace_folder: String,
+    pub(crate) container_environment: HashMap<String, String>,
 }
 
 fn parse_attach_target(inspect_output: &str) -> Result<AttachTarget, DevContainerError> {
@@ -755,6 +756,13 @@ fn parse_attach_target(inspect_output: &str) -> Result<AttachTarget, DevContaine
         workspace_folder: project_mount
             .or_else(|| text(&config["WorkingDir"]))
             .unwrap_or_else(|| "/".to_string()),
+        container_environment: config["Env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|variable| variable.as_str()?.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
     })
 }
 
@@ -1424,6 +1432,7 @@ mod test {
         let target = |remote_user: &str, workspace_folder: &str| AttachTarget {
             remote_user: remote_user.to_string(),
             workspace_folder: workspace_folder.to_string(),
+            container_environment: HashMap::new(),
         };
 
         let dev_container = r#"{
@@ -1462,6 +1471,29 @@ mod test {
         );
 
         assert!(parse_attach_target("[]").is_err());
+    }
+
+    #[test]
+    fn reads_the_environment_of_the_container_to_attach_to() {
+        let container = r#"{
+            "Id": "abc123",
+            "Config": {
+                "User": "app",
+                "WorkingDir": "/srv/app",
+                "Env": ["PATH=/usr/local/bin:/usr/bin", "EMPTY=", "QUERY=a=b"]
+            }
+        }"#;
+
+        assert_eq!(
+            parse_attach_target(container)
+                .unwrap()
+                .container_environment,
+            HashMap::from_iter([
+                ("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string()),
+                ("EMPTY".to_string(), String::new()),
+                ("QUERY".to_string(), "a=b".to_string()),
+            ])
+        );
     }
 
     #[test]

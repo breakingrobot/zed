@@ -1526,7 +1526,7 @@ impl HeadlessProject {
             host: None,
         };
         let container = request.container.context("missing container")?;
-        let (connection, workspace_folder) = dev_container::attach_to_container(
+        let target = dev_container::attach_to_container(
             &engine,
             &RunningContainer {
                 id: container.id,
@@ -1537,8 +1537,9 @@ impl HeadlessProject {
         .await
         .map_err(|error| anyhow!("{error}"))?;
         Ok(proto::GetContainerAttachTargetResponse {
-            remote_user: connection.remote_user,
-            workspace_folder,
+            remote_user: target.connection.remote_user,
+            workspace_folder: target.workspace_folder,
+            container_environment: target.container_environment.into_iter().collect(),
         })
     }
 

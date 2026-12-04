@@ -97,10 +97,13 @@ The file is written like `devcontainer.json`, comments included, and supports th
 - `postAttachCommand`: a command to run in the container once Zed is attached, as in [Lifecycle commands](#lifecycle-commands).
 - `customizations.zed.extensions`: the extensions to install, as in [Extensions](#extensions).
 
+Values can refer to the environment of Zed with `${localEnv:NAME}`, and to the environment the container was created with with `${containerEnv:NAME}`. Both take a default value after the name, as in `${localEnv:NAME:default}`.
+
 ```json
 {
   "workspaceFolder": "/srv/api",
   "remoteUser": "app",
+  "remoteEnv": { "PATH": "${containerEnv:PATH}:/srv/api/bin" },
   "forwardPorts": [8080],
   "postAttachCommand": "make watch"
 }

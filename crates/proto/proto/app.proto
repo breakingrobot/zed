@@ -129,6 +129,7 @@ message GetContainerAttachTarget {
 message GetContainerAttachTargetResponse {
   string remote_user = 1;
   string workspace_folder = 2;
+  map<string, string> container_environment = 3;
 }
 
 message GetRemoteProfilingData {
