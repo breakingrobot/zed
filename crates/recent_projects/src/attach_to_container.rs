@@ -52,17 +52,43 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
             let Some((engine, host_client)) = engine.await else {
                 return;
             };
-            let containers = cx
-                .background_spawn({
-                    let engine = engine.clone();
-                    async move { running_containers(&engine).await }
+            // The list opens before the engine answers, which takes a while
+            // on a slow machine or over a connection.
+            let modal = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.toggle_modal(window, cx, {
+                        let engine = engine.clone();
+                        move |window, cx| {
+                            AttachToContainerModal::new(purpose, engine, host_client, window, cx)
+                        }
+                    });
+                    workspace
+                        .active_modal::<AttachToContainerModal>(cx)
+                        .map(|modal| modal.downgrade())
                 })
+                .log_err()
+                .flatten();
+            let Some(modal) = modal else {
+                return;
+            };
+            let containers = cx
+                .background_spawn(async move { running_containers(&engine).await })
                 .await;
-            let containers = match containers {
-                Ok(containers) => containers,
+            match containers {
+                Ok(containers) => {
+                    modal
+                        .update_in(cx, |modal, window, cx| {
+                            modal.picker.update(cx, |picker, cx| {
+                                picker.delegate.containers = containers;
+                                picker.delegate.loading = false;
+                                picker.refresh(window, cx);
+                            });
+                        })
+                        .ok();
+                }
                 Err(error) => {
-                    if let Some(workspace) = workspace.upgrade() {
-                        dismiss_connection_modal(&workspace, cx);
+                    if modal.update(cx, |_, cx| cx.emit(DismissEvent)).is_err() {
+                        return;
                     }
                     cx.prompt(
                         PromptLevel::Critical,
@@ -72,23 +98,8 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
                     )
                     .await
                     .ok();
-                    return;
                 }
-            };
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        AttachToContainerModal::new(
-                            purpose,
-                            engine,
-                            host_client,
-                            containers,
-                            window,
-                            cx,
-                        )
-                    });
-                })
-                .log_err();
+            }
         })
         .detach();
     });
@@ -156,7 +167,6 @@ impl AttachToContainerModal {
         purpose: Purpose,
         engine: ContainerEngine,
         host_client: Option<Entity<RemoteClient>>,
-        containers: Vec<RunningContainer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -165,8 +175,9 @@ impl AttachToContainerModal {
             modal: cx.weak_entity(),
             engine,
             _host_client: host_client,
-            matches: containers.clone(),
-            containers,
+            containers: Vec::new(),
+            matches: Vec::new(),
+            loading: true,
             selected_index: 0,
             opens_in_new_window: default_open_in_new_window(cx),
             focus_handle: None,
@@ -204,6 +215,8 @@ struct AttachToContainerDelegate {
     _host_client: Option<Entity<RemoteClient>>,
     containers: Vec<RunningContainer>,
     matches: Vec<RunningContainer>,
+    /// Whether the engine has not answered with the containers yet.
+    loading: bool,
     selected_index: usize,
     /// Whether confirming opens a new window, and the secondary confirm
     /// reuses this one, or the other way around.
@@ -228,7 +241,9 @@ impl PickerDelegate for AttachToContainerDelegate {
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some(if self.containers.is_empty() {
+        Some(if self.loading {
+            "Listing running containers…".into()
+        } else if self.containers.is_empty() {
             "No running containers".into()
         } else {
             "No matching containers".into()

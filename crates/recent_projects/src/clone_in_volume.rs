@@ -15,7 +15,6 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate};
 use remote::RemoteClient;
-use remote_connection::dismiss_connection_modal;
 use ui::{
     ActiveTheme as _, Button, ButtonCommon as _, Clickable as _, Color, Disableable as _,
     FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, IntoElement,
@@ -302,17 +301,51 @@ fn open_volume_picker(
 ) {
     window
         .spawn(cx, async move |cx| {
-            let volumes = cx
-                .background_spawn({
-                    let engine = engine.clone();
-                    async move { container_volumes(&engine).await }
+            // The list opens before the engine answers, which takes a while
+            // on a slow machine or over a connection.
+            let modal = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let workspace_handle = cx.weak_entity();
+                    workspace.toggle_modal(window, cx, {
+                        let engine = engine.clone();
+                        move |window, cx| {
+                            VolumePickerModal::new(
+                                workspace_handle,
+                                purpose,
+                                engine,
+                                host_client,
+                                window,
+                                cx,
+                            )
+                        }
+                    });
+                    workspace
+                        .active_modal::<VolumePickerModal>(cx)
+                        .map(|modal| modal.downgrade())
                 })
+                .log_err()
+                .flatten();
+            let Some(modal) = modal else {
+                return;
+            };
+            let volumes = cx
+                .background_spawn(async move { container_volumes(&engine).await })
                 .await;
-            let volumes = match volumes {
-                Ok(volumes) => volumes,
+            match volumes {
+                Ok(volumes) => {
+                    modal
+                        .update_in(cx, |modal, window, cx| {
+                            modal.picker.update(cx, |picker, cx| {
+                                picker.delegate.volumes = volumes;
+                                picker.delegate.loading = false;
+                                picker.refresh(window, cx);
+                            });
+                        })
+                        .ok();
+                }
                 Err(error) => {
-                    if let Some(workspace) = workspace.upgrade() {
-                        dismiss_connection_modal(&workspace, cx);
+                    if modal.update(cx, |_, cx| cx.emit(DismissEvent)).is_err() {
+                        return;
                     }
                     cx.prompt(
                         PromptLevel::Critical,
@@ -322,25 +355,8 @@ fn open_volume_picker(
                     )
                     .await
                     .ok();
-                    return;
                 }
-            };
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    let workspace_handle = cx.weak_entity();
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        VolumePickerModal::new(
-                            workspace_handle,
-                            purpose,
-                            engine,
-                            host_client,
-                            volumes,
-                            window,
-                            cx,
-                        )
-                    });
-                })
-                .ok();
+            }
         })
         .detach();
 }
@@ -355,7 +371,6 @@ impl VolumePickerModal {
         purpose: VolumePurpose,
         engine: ContainerEngine,
         host_client: Option<Entity<RemoteClient>>,
-        volumes: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -368,8 +383,9 @@ impl VolumePickerModal {
             opens_in_new_window: default_open_in_new_window(cx),
             pending_removal: None,
             confirming_removal: false,
-            matches: volumes.iter().cloned().map(VolumeMatch::Existing).collect(),
-            volumes,
+            volumes: Vec::new(),
+            matches: Vec::new(),
+            loading: true,
             selected_index: 0,
             focus_handle: None,
         };
@@ -426,6 +442,8 @@ struct VolumePickerDelegate {
     confirming_removal: bool,
     volumes: Vec<String>,
     matches: Vec<VolumeMatch>,
+    /// Whether the engine has not answered with the volumes yet.
+    loading: bool,
     selected_index: usize,
     /// The focus handle of the picker, which the footer cannot read from the
     /// picker while it renders.
@@ -514,6 +532,9 @@ impl PickerDelegate for VolumePickerDelegate {
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        if self.loading {
+            return Some("Listing volumes…".into());
+        }
         Some(match self.purpose {
             VolumePurpose::CloneRepository(_) if self.volumes.is_empty() => {
                 "No volumes. Enter the name of a new one.".into()
@@ -606,6 +627,10 @@ impl PickerDelegate for VolumePickerDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
+        // Until the volumes are known, a name cannot be told to be a new one.
+        if self.loading {
+            return Task::ready(());
+        }
         let query = query.trim();
         let lowercase_query = query.to_lowercase();
         self.matches = self
