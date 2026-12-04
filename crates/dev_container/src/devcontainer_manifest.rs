@@ -3066,6 +3066,18 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                     _ => self.docker_client.start_container(&docker_ps.id).await?,
                 }
                 docker_inspect = self.docker_client.inspect(&docker_ps.id).await?;
+                let is_compose_service =
+                    self.dev_container().build_type() == DevContainerBuildType::DockerCompose;
+                if !is_compose_service && !docker_inspect.is_running() {
+                    // The engine would otherwise only say that it cannot run
+                    // a command in a container that does not run.
+                    return Err(DevContainerError::DevContainerValidationFailed(format!(
+                        "The container {id} stopped right after it was started. Run `{cli} logs \
+                         {id}` to see why, or rebuild the dev container.",
+                        id = docker_ps.id,
+                        cli = self.docker_client.docker_cli(),
+                    )));
+                }
             }
 
             let remote_user = get_remote_user_from_config(&docker_inspect, self)?;
@@ -7842,6 +7854,47 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         assert_eq!(commands.len(), 1);
     }
 
+    #[gpui::test]
+    async fn test_reports_a_container_that_stops_right_after_it_is_started(
+        cx: &mut TestAppContext,
+    ) {
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_engine("podman", EngineKind::Podman);
+        fake_docker.starts_containers_that_stop = true;
+        let (dependencies, mut manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{"image": "image", "postStartCommand": "true"}"#,
+        )
+        .await
+        .unwrap();
+        manifest.parse_nonremote_vars().unwrap();
+
+        let result = manifest.check_for_existing_devcontainer().await;
+
+        let Err(DevContainerError::DevContainerValidationFailed(failure)) = result else {
+            panic!("the container should be reported as stopped: {result:?}");
+        };
+        assert!(
+            failure.contains("stopped right after it was started"),
+            "{failure}"
+        );
+        assert!(failure.contains("podman logs"), "{failure}");
+        // Nothing is run in a container that does not run.
+        assert!(
+            dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
     async fn test_spawns_devcontainer_with_docker_compose_and_podman(cx: &mut TestAppContext) {
@@ -10566,6 +10619,9 @@ RUN echo $RUBY_VERSION2
         compose_build_services: Mutex<Vec<Option<Vec<String>>>>,
         removed_container_ids: Mutex<Vec<String>>,
         compose_builds_without_cache: Mutex<Vec<bool>>,
+        /// Whether the engine accepts to start a container, which then
+        /// stops right away. It refuses otherwise.
+        starts_containers_that_stop: bool,
     }
 
     impl FakeDocker {
@@ -10590,6 +10646,7 @@ RUN echo $RUBY_VERSION2
                 compose_build_services: Mutex::new(Vec::new()),
                 removed_container_ids: Mutex::new(Vec::new()),
                 compose_builds_without_cache: Mutex::new(Vec::new()),
+                starts_containers_that_stop: false,
             }
         }
 
@@ -11076,6 +11133,9 @@ RUN echo $RUBY_VERSION2
             Ok(self.user_environment.lock().unwrap().clone())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
+            if self.starts_containers_that_stop {
+                return Ok(());
+            }
             Err(DevContainerError::DockerNotAvailable)
         }
         async fn remove_container(&self, id: &str) -> Result<(), DevContainerError> {
