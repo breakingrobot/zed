@@ -140,6 +140,23 @@ pub struct DetectedPort {
     pub open_in_browser: bool,
 }
 
+/// Credentials of this machine, such as its SSH agent, that programs of the
+/// remote can use while this is held.
+pub struct ForwardedCredentials {
+    /// The environment that points the programs at the credentials.
+    pub environment: Vec<(String, String)>,
+    _forwarding: Vec<Task<()>>,
+}
+
+impl ForwardedCredentials {
+    pub(crate) fn new(environment: Vec<(String, String)>, forwarding: Vec<Task<()>>) -> Self {
+        Self {
+            environment,
+            _forwarding: forwarding,
+        }
+    }
+}
+
 /// The project a dev container was created from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevContainerOrigin {
@@ -1649,6 +1666,12 @@ pub trait RemoteConnection: Send + Sync {
     /// listening on them, as this happens. They can be taken once.
     fn detected_ports(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<DetectedPort>> {
         None
+    }
+    /// Makes the credentials of this machine available to programs that are
+    /// run on the remote without its server, such as the lifecycle commands
+    /// of a dev container.
+    fn forward_credentials(&self, _unique_identifier: &str) -> Result<ForwardedCredentials> {
+        Ok(ForwardedCredentials::new(Vec::new(), Vec::new()))
     }
     /// The project the remote was created from, when it is a dev container.
     fn dev_container_origin(&self) -> Option<DevContainerOrigin> {

@@ -1460,6 +1460,7 @@ impl HeadlessProject {
             http_client: this.http_client.clone(),
             environment: this.environment.downgrade(),
             host: None,
+            lifecycle_credentials: None,
         });
         let config = DevContainerConfig {
             name: request.config_name,

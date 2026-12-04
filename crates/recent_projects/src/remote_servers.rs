@@ -8,13 +8,17 @@ use crate::{
 mod filter;
 
 use dev_container::{
-    DevContainerBuildMode, DevContainerConfig, DevContainerContext, find_devcontainer_configs,
-    start_dev_container_with_config,
+    DevContainerBuildMode, DevContainerConfig, DevContainerContext, ForwardedCredentials,
+    LifecycleCredentials, find_devcontainer_configs, start_dev_container_with_config,
 };
 use editor::Editor;
 use extension_host::ExtensionStore;
 use filter::{FilterData, FilteredServer};
-use futures::{FutureExt, StreamExt as _, channel::oneshot, future::Shared};
+use futures::{
+    FutureExt, StreamExt as _,
+    channel::{mpsc, oneshot},
+    future::{BoxFuture, Shared},
+};
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity, Window,
@@ -25,8 +29,8 @@ use paths::{global_ssh_config_file, user_ssh_config_file};
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::{Fs, Project};
 use remote::{
-    DockerConnectionOptions, RemoteClient, RemoteConnectionOptions, SshConnectionOptions,
-    WslConnectionOptions, remote_client::ConnectionIdentifier,
+    DockerConnectionOptions, RemoteClient, RemoteConnection, RemoteConnectionOptions,
+    SshConnectionOptions, WslConnectionOptions, remote_client::ConnectionIdentifier,
 };
 use settings::{
     RemoteProject, RemoteSettingsContent, Settings as _, SettingsStore, update_settings_file,
@@ -34,8 +38,10 @@ use settings::{
 };
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::BTreeSet,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -53,6 +59,56 @@ use workspace::{
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
+
+type CredentialsRequest = (
+    DockerConnectionOptions,
+    oneshot::Sender<anyhow::Result<ForwardedCredentials>>,
+);
+
+/// Gives the lifecycle commands of a dev container the credentials of this
+/// machine through a connection to the container, made on the foreground.
+struct ConnectionCredentials {
+    requests: mpsc::UnboundedSender<CredentialsRequest>,
+}
+
+impl LifecycleCredentials for ConnectionCredentials {
+    fn forward(
+        &self,
+        container: DockerConnectionOptions,
+    ) -> BoxFuture<'static, anyhow::Result<ForwardedCredentials>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        let sent = self.requests.unbounded_send((container, response_tx));
+        async move {
+            sent.map_err(|_| anyhow::anyhow!("the dev container is no longer being opened"))?;
+            response_rx.await?
+        }
+        .boxed()
+    }
+}
+
+async fn serve_lifecycle_credentials(
+    mut requests: mpsc::UnboundedReceiver<CredentialsRequest>,
+    connections: Rc<RefCell<Vec<Arc<dyn RemoteConnection>>>>,
+    cx: &mut gpui::AsyncApp,
+) {
+    while let Some((container, response_tx)) = requests.next().await {
+        let connection = remote_connection::connect_in_background(
+            RemoteConnectionOptions::Docker(container),
+            cx,
+        )
+        .await;
+        let credentials = connection.and_then(|connection| {
+            let credentials =
+                connection.forward_credentials(&format!("lifecycle {}", std::process::id()))?;
+            connections.borrow_mut().push(connection.clone());
+            Ok(ForwardedCredentials {
+                environment: credentials.environment.iter().cloned().collect(),
+                forwarding: Box::new((credentials, connection)),
+            })
+        });
+        response_tx.send(credentials).ok();
+    }
+}
 
 pub struct RemoteServerProjects {
     mode: Mode,
@@ -2261,14 +2317,34 @@ impl RemoteServerProjects {
         &self,
         config: Option<DevContainerConfig>,
         app_state: Arc<AppState>,
-        context: DevContainerContext,
+        mut context: DevContainerContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let replace_window = window.window_handle().downcast::<MultiWorkspace>();
         let app_state = Arc::downgrade(&app_state);
 
+        // The lifecycle commands run on a container whose engine is on this
+        // machine; for one on a remote host, that host runs them.
+        let lifecycle_connections = Rc::new(RefCell::new(Vec::new()));
+        let _serve_lifecycle_credentials = if context.host.is_none() {
+            let (requests_tx, requests_rx) = mpsc::unbounded();
+            context.lifecycle_credentials = Some(Arc::new(ConnectionCredentials {
+                requests: requests_tx,
+            }));
+            let connections = lifecycle_connections.clone();
+            Some(cx.spawn(async move |_, cx| {
+                serve_lifecycle_credentials(requests_rx, connections, cx).await
+            }))
+        } else {
+            None
+        };
+
         cx.spawn_in(window, async move |entity, cx| {
+            // Kept until the project is opened, so that it reuses the connection
+            // the lifecycle commands got the credentials through.
+            let _lifecycle_connections = lifecycle_connections;
+            let _serve_lifecycle_credentials = _serve_lifecycle_credentials;
             let environment = context.environment(cx).await;
             let host = context.host.as_ref().map(|host| host.options.clone());
 
