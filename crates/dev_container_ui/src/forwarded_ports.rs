@@ -3,7 +3,7 @@ use std::sync::Arc;
 use futures::StreamExt as _;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, SharedString, Task, TaskExt as _, WeakEntity, Window,
+    FocusHandle, Focusable, SharedString, Task, TaskExt as _, WeakEntity, Window, div,
 };
 use picker::{Picker, PickerDelegate};
 use remote::{ForwardedPort, RemoteConnection, RemoteConnectionOptions};
@@ -317,13 +317,19 @@ impl PickerDelegate for ForwardedPortsDelegate {
                 )
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
                         .map(|this| {
                             let address = format!("localhost:{}", forwarded.local_port);
                             match forwarded.label.clone() {
-                                Some(label) => this
-                                    .child(Label::new(label))
-                                    .child(Label::new(address).color(Color::Muted)),
+                                // Only the label, which the configuration
+                                // chooses, can be too long for the row.
+                                Some(label) => this.child(Label::new(label).truncate()).child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(Label::new(address).color(Color::Muted)),
+                                ),
                                 None => this.child(Label::new(address)),
                             }
                         })
@@ -331,16 +337,20 @@ impl PickerDelegate for ForwardedPortsDelegate {
                         // container here.
                         .when(forwarded.local_port != forwarded.port, |this| {
                             this.child(
-                                Label::new(format!("Port {} in the container", forwarded.port))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                div().flex_shrink_0().child(
+                                    Label::new(format!("Port {} in the container", forwarded.port))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
                             )
                         })
                         .when(!forwarded.relayed, |this| {
                             this.child(
-                                Label::new("Published by the container engine")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                div().flex_shrink_0().child(
+                                    Label::new("Published by the container engine")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
                             )
                         }),
                 )
