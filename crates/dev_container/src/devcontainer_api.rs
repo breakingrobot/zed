@@ -23,7 +23,7 @@ use crate::{
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository,
-    docker::{Docker, RunningContainer},
+    docker::{DevContainerSummary, Docker, DockerClient, RunningContainer},
     get_latest_oci_manifest, get_oci_token, ghcr_registry,
     oci::download_oci_tarball,
 };
@@ -528,6 +528,36 @@ pub async fn running_containers(
         .await
         .running_containers()
         .await
+}
+
+/// The dev containers of the engine of this machine, running or not.
+pub async fn dev_containers(
+    engine: &ContainerEngine,
+) -> Result<Vec<DevContainerSummary>, DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .dev_containers()
+        .await
+}
+
+/// Stops a container of the engine of this machine.
+pub async fn stop_container(engine: &ContainerEngine, id: &str) -> Result<(), DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .stop_container(id)
+        .await
+}
+
+/// Removes a container of the engine of this machine, stopping it first if
+/// it runs.
+pub async fn remove_container(engine: &ContainerEngine, id: &str) -> Result<(), DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    DockerClient::remove_container(&Docker::new(&cli, SKIP_BUILDKIT_PROBE).await, id).await
 }
 
 /// The named volumes of the engine of this machine.
