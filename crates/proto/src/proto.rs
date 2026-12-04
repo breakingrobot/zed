@@ -452,6 +452,8 @@ messages!(
     (ExploreVolume, Background),
     (ExploreVolumeResponse, Background),
     (RemoveVolume, Background),
+    (CloneRepositoryForVolume, Background),
+    (CloneRepositoryForVolumeResponse, Background),
 );
 
 request_messages!(
@@ -702,6 +704,7 @@ request_messages!(
     (ListContainerVolumes, ListContainerVolumesResponse),
     (ExploreVolume, ExploreVolumeResponse),
     (RemoveVolume, Ack),
+    (CloneRepositoryForVolume, CloneRepositoryForVolumeResponse),
 );
 
 lsp_messages!(
@@ -947,7 +950,8 @@ entity_messages!(
     RemoveContainer,
     ListContainerVolumes,
     ExploreVolume,
-    RemoveVolume
+    RemoveVolume,
+    CloneRepositoryForVolume
 );
 
 entity_messages!(

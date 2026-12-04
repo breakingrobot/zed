@@ -34,10 +34,10 @@ pub use attached_container::{
 };
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
-    attach_to_container, container_volumes, dev_containers, explore_volume,
-    find_configs_in_snapshot, find_devcontainer_configs, find_repository_configurations,
-    has_default_devcontainer_configuration, remove_container, remove_volume, running_containers,
-    start_dev_container_with_config, stop_container,
+    attach_to_container, clone_repository_for_volume, container_volumes, dev_containers,
+    explore_volume, find_configs_in_snapshot, find_devcontainer_configs,
+    find_repository_configurations, has_default_devcontainer_configuration, remove_container,
+    remove_volume, running_containers, start_dev_container_with_config, stop_container,
 };
 pub use docker::{DevContainerSummary, RunningContainer};
 
@@ -153,7 +153,7 @@ pub fn cloned_repositories_directory() -> PathBuf {
 
 /// The volume that a project directory is the copy of a cloned repository
 /// of, if it is one.
-fn workspace_volume_of(project_directory: &Path) -> Option<String> {
+pub fn workspace_volume_of(project_directory: &Path) -> Option<String> {
     let relative_path = project_directory
         .strip_prefix(cloned_repositories_directory())
         .ok()?;
