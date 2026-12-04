@@ -33,7 +33,7 @@ pub use attached_container::{
 };
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
-    attach_to_container, find_configs_in_snapshot, find_devcontainer_configs,
+    attach_to_container, container_volumes, find_configs_in_snapshot, find_devcontainer_configs,
     has_default_devcontainer_configuration, running_containers, start_dev_container_with_config,
 };
 pub use docker::RunningContainer;
