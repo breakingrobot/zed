@@ -541,7 +541,14 @@ impl DockerClient for Docker {
         };
         command.args(&["-c", &inner_program_script]);
 
-        let output = run_logged_command(&mut command, &inner_program_script, None)
+        // A lifecycle command written as a string is run by a shell, and is
+        // logged as it is written.
+        let inner_arguments: Vec<_> = inner_command.get_args().collect();
+        let description = match inner_arguments.as_slice() {
+            [flag, script] if *flag == "-c" => script.to_string_lossy().into_owned(),
+            _ => inner_program_script.clone(),
+        };
+        let output = run_logged_command(&mut command, &description, None)
             .await
             .map_err(|e| {
                 log::error!("Error running command {e} in container exec");
