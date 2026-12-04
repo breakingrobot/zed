@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use futures::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, channel::mpsc::UnboundedSender};
 use serde::Deserialize;
 use util::{
     ResultExt as _,
@@ -21,12 +21,23 @@ pub fn creation_log_path() -> PathBuf {
     paths::logs_dir().join("dev_container.log")
 }
 
-static CREATION_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+struct CreationLog {
+    file: std::fs::File,
+    /// Where the output is sent as well, when the container is created for
+    /// another machine, whose user follows the creation there.
+    forward: Option<UnboundedSender<Vec<u8>>>,
+}
+
+static CREATION_LOG: Mutex<Option<CreationLog>> = Mutex::new(None);
 
 /// Starts writing the output of the commands run to create a dev container
 /// to the creation log, after `header`, in place of the log of the previous
-/// creation.
-pub fn start_creation_log(header: &str) -> std::io::Result<()> {
+/// creation. The output is also sent to `forward` until
+/// [`finish_creation_log`].
+pub fn start_creation_log(
+    header: &str,
+    forward: Option<UnboundedSender<Vec<u8>>>,
+) -> std::io::Result<()> {
     let path = creation_log_path();
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
@@ -34,16 +45,27 @@ pub fn start_creation_log(header: &str) -> std::io::Result<()> {
     let mut file = std::fs::File::create(&path)?;
     writeln!(file, "{header}")?;
     if let Ok(mut log) = CREATION_LOG.lock() {
-        *log = Some(file);
+        *log = Some(CreationLog { file, forward });
     }
     Ok(())
 }
 
+/// Stops writing to the creation log, which closes the channel its output is
+/// sent to.
+pub fn finish_creation_log() {
+    if let Ok(mut log) = CREATION_LOG.lock() {
+        log.take();
+    }
+}
+
 pub(crate) fn write_to_creation_log(bytes: &[u8]) {
     if let Ok(mut log) = CREATION_LOG.lock()
-        && let Some(file) = log.as_mut()
+        && let Some(log) = log.as_mut()
     {
-        file.write_all(bytes).log_err();
+        log.file.write_all(bytes).log_err();
+        if let Some(forward) = &log.forward {
+            forward.unbounded_send(bytes.to_vec()).ok();
+        }
     }
 }
 

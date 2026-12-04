@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use futures::TryFutureExt;
+use futures::{StreamExt as _, TryFutureExt};
 use gpui::{AsyncWindowContext, Entity};
 use project::{Project, Worktree};
 use rpc::proto;
@@ -18,6 +18,7 @@ use worktree::Snapshot;
 use crate::{
     ContainerAttachTarget, ContainerEngine, DevContainerBuildMode, DevContainerContext,
     DevContainerFeature, DevContainerHost, DevContainerTemplate,
+    command_json::write_to_creation_log,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository,
@@ -326,16 +327,22 @@ pub async fn start_dev_container_with_config(
     }
 }
 
+fn remote_host_failed(error: anyhow::Error) -> DevContainerError {
+    log::error!("Failed to start dev container on remote host: {error:#}");
+    DevContainerError::RemoteHostFailed(format!("{error:#}"))
+}
+
 /// Asks the remote server of the machine the project lives on to build and
-/// start the dev container with that machine's container engine.
+/// start the dev container with that machine's container engine, while
+/// writing the output of the commands it runs to the creation log.
 async fn start_dev_container_on_host(
     host: &DevContainerHost,
     context: &DevContainerContext,
     config: DevContainerConfig,
 ) -> Result<(DevContainerConnection, String), DevContainerError> {
-    let response = host
+    let mut responses = host
         .client
-        .request(proto::StartDevContainer {
+        .request_stream(proto::StartDevContainer {
             project_id: proto::REMOTE_SERVER_PROJECT_ID,
             project_directory: context.project_directory.to_string_lossy().into_owned(),
             config_name: config.name,
@@ -360,10 +367,22 @@ async fn start_dev_container_on_host(
                 .collect(),
         })
         .await
-        .map_err(|error| {
-            log::error!("Failed to start dev container on remote host: {error:#}");
-            DevContainerError::RemoteHostFailed(format!("{error:#}"))
-        })?;
+        .map_err(remote_host_failed)?;
+    let response = loop {
+        let response = responses
+            .next()
+            .await
+            .ok_or_else(|| {
+                DevContainerError::RemoteHostFailed(
+                    "the remote host did not describe the container".to_string(),
+                )
+            })?
+            .map_err(remote_host_failed)?;
+        if response.log_output.is_empty() {
+            break response;
+        }
+        write_to_creation_log(&response.log_output);
+    };
 
     let connection = DevContainerConnection {
         name: response.name,
