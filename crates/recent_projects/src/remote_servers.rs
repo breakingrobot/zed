@@ -9,7 +9,8 @@ mod filter;
 
 use dev_container::{
     DevContainerBuildMode, DevContainerConfig, DevContainerContext, ForwardedCredentials,
-    LifecycleCredentials, find_devcontainer_configs, start_dev_container_with_config,
+    LifecycleCredentials, find_devcontainer_configs, find_repository_configurations,
+    repository_configuration_paths, start_dev_container_with_config,
 };
 use editor::Editor;
 use extension_host::ExtensionStore;
@@ -91,6 +92,51 @@ impl LifecycleCredentials for ConnectionCredentials {
         }
         .boxed()
     }
+}
+
+/// The dev container configurations of a project: its own, or else the ones
+/// kept for its repository in the folders of
+/// `dev_container_repository_configuration_paths`.
+pub(crate) fn dev_container_configs(
+    project: &Entity<Project>,
+    cx: &App,
+) -> Task<Vec<DevContainerConfig>> {
+    let project = project.read(cx);
+    let configs = find_devcontainer_configs(project, cx);
+    // The configuration folders are on this machine, where the container of
+    // a project of another machine is not created.
+    if !configs.is_empty() || !project.is_local() {
+        return Task::ready(configs);
+    }
+    let configuration_paths = repository_configuration_paths(cx);
+    let project_directory = project
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path());
+    let (Some(project_directory), false) = (project_directory, configuration_paths.is_empty())
+    else {
+        return Task::ready(configs);
+    };
+    let repository = project
+        .repositories(cx)
+        .values()
+        .map(|repository| repository.read(cx))
+        .filter(|repository| project_directory.starts_with(&repository.work_directory_abs_path))
+        .max_by_key(|repository| repository.work_directory_abs_path.components().count());
+    let remote_urls = repository
+        .into_iter()
+        .flat_map(|repository| {
+            [
+                repository.remote_origin_url.clone(),
+                repository.remote_upstream_url.clone(),
+            ]
+        })
+        .flatten()
+        .collect::<Vec<_>>();
+    let fs = project.fs().clone();
+    cx.background_spawn(async move {
+        find_repository_configurations(fs.as_ref(), &configuration_paths, &remote_urls).await
+    })
 }
 
 /// Creating a dev container runs commands of the project on this machine,
@@ -2337,6 +2383,18 @@ impl RemoteServerProjects {
             .map(|c| c.config_path)
             .unwrap_or_else(|| PathBuf::from(".devcontainer/devcontainer.json"));
 
+        // A configuration kept outside of the project, for its repository.
+        if config_path.is_absolute() {
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .open_abs_path(config_path, OpenOptions::default(), window, cx)
+                    .detach_and_log_err(cx);
+            });
+            cx.emit(DismissEvent);
+            cx.notify();
+            return;
+        }
+
         workspace.update(cx, |workspace, cx| {
             let project = workspace.project().clone();
 
@@ -2398,10 +2456,25 @@ impl RemoteServerProjects {
         let configs = self
             .workspace
             .read_with(cx, |workspace, cx| {
-                find_devcontainer_configs(workspace.project().read(cx), cx)
+                dev_container_configs(workspace.project(), cx)
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|_| Task::ready(Vec::new()));
+        cx.spawn_in(window, async move |this, cx| {
+            let configs = configs.await;
+            this.update_in(cx, |this, window, cx| {
+                this.open_dev_container_with_configs(configs, window, cx)
+            })
+            .log_err();
+        })
+        .detach();
+    }
 
+    fn open_dev_container_with_configs(
+        &mut self,
+        configs: Vec<DevContainerConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if configs.len() > 1 {
             let delegate = DevContainerPickerDelegate::new(configs, cx.weak_entity());
             self.dev_container_picker =

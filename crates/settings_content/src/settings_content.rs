@@ -1451,6 +1451,15 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: {}
     pub dev_container_default_features: Option<HashMap<String, serde_json::Value>>,
+    /// Folders that hold dev container configurations for repositories that
+    /// have none of their own.
+    ///
+    /// The configuration of a repository is looked up in the subfolder named
+    /// after the URL of one of its git remotes, such as
+    /// `github.com/devcontainers/templates/.devcontainer/devcontainer.json`.
+    ///
+    /// Default: []
+    pub dev_container_repository_configuration_paths: Option<Vec<String>>,
 }
 
 #[with_fallible_options]

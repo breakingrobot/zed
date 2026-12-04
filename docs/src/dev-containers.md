@@ -35,6 +35,20 @@ Alternatively, you can reach for the Remote Projects modal (through the {#kb pro
 
 To open another folder of your machine in its dev container, run {#action projects::OpenFolderInDevContainer} and select the folder.
 
+### Configurations kept outside of the repository
+
+To use a dev container with a repository that has no configuration of its own, such as one you do not maintain, keep its configuration in a folder of your machine and name that folder in your settings.json:
+
+```json [settings]
+{
+  "dev_container_repository_configuration_paths": ["~/dev-container-configs"]
+}
+```
+
+Place the configuration in the subfolder named after the URL of the repository's `origin` or `upstream` git remote. For `https://github.com/devcontainers/templates` or `git@github.com:devcontainers/templates.git`, that is `~/dev-container-configs/github.com/devcontainers/templates/.devcontainer/devcontainer.json`, or `.devcontainer.json` in the same folder. The folders the configuration was looked up in are listed in the Zed log (`zed: open log`).
+
+Opening the repository in a dev container, as described in [Manual open](#manual-open), then creates the container from that configuration, and {#action projects::OpenDevContainerConfiguration} opens it. Zed does not suggest opening such a repository in a dev container by itself. A configuration in the repository itself is used rather than this one. This applies to the projects on your machine, not to those on an SSH host or in a WSL distribution.
+
 ### Trust
 
 Creating a dev container runs commands of the project on your machine, such as its `initializeCommand` and the build of its image. When the project is in [Restricted Mode](./worktree-trust.md), Zed asks you to trust it first, then opens it in the dev container. The project in the container is trusted as well.

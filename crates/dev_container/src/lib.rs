@@ -35,7 +35,8 @@ pub use attached_container::{
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
     attach_to_container, container_volumes, find_configs_in_snapshot, find_devcontainer_configs,
-    has_default_devcontainer_configuration, running_containers, start_dev_container_with_config,
+    find_repository_configurations, has_default_devcontainer_configuration, running_containers,
+    start_dev_container_with_config,
 };
 pub use docker::RunningContainer;
 
@@ -324,10 +325,17 @@ struct DevContainerSettings {
     use_buildkit: Option<bool>,
     dotfiles: Option<DotfilesSettings>,
     default_features: HashMap<String, serde_json::Value>,
+    repository_configuration_paths: Vec<PathBuf>,
 }
 
 pub fn use_podman(cx: &App) -> bool {
     DevContainerSettings::get_global(cx).use_podman
+}
+
+pub fn repository_configuration_paths(cx: &App) -> Vec<PathBuf> {
+    DevContainerSettings::get_global(cx)
+        .repository_configuration_paths
+        .clone()
 }
 
 impl Settings for DevContainerSettings {
@@ -347,6 +355,18 @@ impl Settings for DevContainerSettings {
                 .clone()
                 .unwrap_or_default()
                 .into_iter()
+                .collect(),
+            repository_configuration_paths: content
+                .remote
+                .dev_container_repository_configuration_paths
+                .iter()
+                .flatten()
+                .map(|path| path.trim())
+                .filter(|path| !path.is_empty())
+                .map(|path| match path.strip_prefix("~/") {
+                    Some(relative_path) => util::paths::home_dir().join(relative_path),
+                    None => PathBuf::from(path),
+                })
                 .collect(),
         }
     }
@@ -534,7 +554,10 @@ pub async fn get_ghcr_features(
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, sync::Arc};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     use anyhow::anyhow;
     use fs::FakeFs;
@@ -690,6 +713,42 @@ mod tests {
                     serde_json::json!({ "version": "lts" })
                 ),
             ])
+        );
+    }
+
+    #[gpui::test]
+    fn test_repository_configuration_paths_follow_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let paths_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerSettings::get_global(cx)
+                    .repository_configuration_paths
+                    .clone()
+            })
+        };
+
+        assert!(paths_for("{}", cx).is_empty());
+        assert_eq!(
+            paths_for(
+                r#"{
+                    "dev_container_repository_configuration_paths": [
+                        "/opt/dev-container-configs",
+                        "",
+                        "~/dev-container-configs"
+                    ]
+                }"#,
+                cx
+            ),
+            vec![
+                PathBuf::from("/opt/dev-container-configs"),
+                util::paths::home_dir().join("dev-container-configs"),
+            ]
         );
     }
 
