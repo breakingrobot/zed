@@ -534,7 +534,11 @@ message Envelope {
     ListRunningContainers list_running_containers = 507;
     ListRunningContainersResponse list_running_containers_response = 508;
     GetContainerAttachTarget get_container_attach_target = 509;
-    GetContainerAttachTargetResponse get_container_attach_target_response = 510; // current max
+    GetContainerAttachTargetResponse get_container_attach_target_response = 510;
+    ListDevContainers list_dev_containers = 511;
+    ListDevContainersResponse list_dev_containers_response = 512;
+    StopContainer stop_container = 513;
+    RemoveContainer remove_container = 514; // current max
   }
 
   reserved 87 to 88;

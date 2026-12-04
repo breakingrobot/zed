@@ -764,7 +764,8 @@ pub struct CloneRepositoryInContainerVolume;
 #[serde(deny_unknown_fields)]
 pub struct CloneRepositoryInNamedContainerVolume;
 
-/// Lists the dev containers of this machine, to open, stop or remove one.
+/// Lists the dev containers of the machine of the project, to open, stop or
+/// remove one.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
 #[serde(deny_unknown_fields)]

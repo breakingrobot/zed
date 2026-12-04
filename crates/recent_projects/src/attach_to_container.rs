@@ -38,49 +38,16 @@ pub(crate) enum Purpose {
 
 pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
     with_active_or_new_workspace(cx, move |workspace, window, cx| {
-        let project = workspace.project().read(cx);
-        let engine = ContainerEngine::from_project(project, cx);
-        // The window of a container whose engine runs on another machine has
-        // no connection to that machine's remote server, which is what lists
-        // its containers.
-        let engine_host = match project.remote_connection_options(cx) {
-            Some(RemoteConnectionOptions::Docker(options)) => options.host.clone(),
-            _ => None,
-        };
-        let workspace_entity = cx.entity();
+        let engine = connect_to_container_engine(
+            workspace,
+            "Failed to list the running containers",
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |workspace, cx| {
-            let mut engine = engine;
-            let mut host_client = None;
-            if let Some(options) = engine_host {
-                let connecting = cx.update(|window, cx| {
-                    connect_with_modal(&workspace_entity, options.connection_options(), window, cx)
-                });
-                let client = match connecting {
-                    Ok(connecting) => connecting.await,
-                    Err(error) => Err(error),
-                };
-                let client = match client {
-                    Ok(Some(client)) => client,
-                    Ok(None) => return,
-                    Err(error) => {
-                        dismiss_connection_modal(&workspace_entity, cx);
-                        cx.prompt(
-                            PromptLevel::Critical,
-                            "Failed to list the running containers",
-                            Some(&format!("{error:#}")),
-                            &["OK"],
-                        )
-                        .await
-                        .ok();
-                        return;
-                    }
-                };
-                engine.host = Some(DevContainerHost {
-                    options,
-                    client: client.read_with(cx, |client, _| client.proto_client()),
-                });
-                host_client = Some(client);
-            }
+            let Some((engine, host_client)) = engine.await else {
+                return;
+            };
             let containers = cx
                 .background_spawn({
                     let engine = engine.clone();
@@ -90,7 +57,9 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
             let containers = match containers {
                 Ok(containers) => containers,
                 Err(error) => {
-                    dismiss_connection_modal(&workspace_entity, cx);
+                    if let Some(workspace) = workspace.upgrade() {
+                        dismiss_connection_modal(&workspace, cx);
+                    }
                     cx.prompt(
                         PromptLevel::Critical,
                         "Failed to list the running containers",
@@ -119,6 +88,59 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
         })
         .detach();
     });
+}
+
+/// The engine of the machine the project of the workspace lives on, with
+/// the connection to that machine that the window of a container whose
+/// engine runs there opens, as it has no connection to the remote server of
+/// that machine. Resolves to `None` when the connection is canceled or
+/// fails, which is reported with `failure_title`.
+pub(crate) fn connect_to_container_engine(
+    workspace: &Workspace,
+    failure_title: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<Option<(ContainerEngine, Option<Entity<RemoteClient>>)>> {
+    let project = workspace.project().read(cx);
+    let mut engine = ContainerEngine::from_project(project, cx);
+    let engine_host = match project.remote_connection_options(cx) {
+        Some(RemoteConnectionOptions::Docker(options)) => options.host.clone(),
+        _ => None,
+    };
+    let workspace_entity = cx.entity();
+    cx.spawn_in(window, async move |_, cx| {
+        let Some(options) = engine_host else {
+            return Some((engine, None));
+        };
+        let connecting = cx.update(|window, cx| {
+            connect_with_modal(&workspace_entity, options.connection_options(), window, cx)
+        });
+        let client = match connecting {
+            Ok(connecting) => connecting.await,
+            Err(error) => Err(error),
+        };
+        let client = match client {
+            Ok(Some(client)) => client,
+            Ok(None) => return None,
+            Err(error) => {
+                dismiss_connection_modal(&workspace_entity, cx);
+                cx.prompt(
+                    PromptLevel::Critical,
+                    failure_title,
+                    Some(&format!("{error:#}")),
+                    &["OK"],
+                )
+                .await
+                .ok();
+                return None;
+            }
+        };
+        engine.host = Some(DevContainerHost {
+            options,
+            client: client.read_with(cx, |client, _| client.proto_client()),
+        });
+        Some((engine, Some(client)))
+    })
 }
 
 struct AttachToContainerModal {

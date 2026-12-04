@@ -329,6 +329,9 @@ impl HeadlessProject {
         session.add_entity_stream_request_handler(Self::handle_start_dev_container);
         session.add_request_handler(cx.weak_entity(), Self::handle_list_running_containers);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_container_attach_target);
+        session.add_request_handler(cx.weak_entity(), Self::handle_list_dev_containers);
+        session.add_request_handler(cx.weak_entity(), Self::handle_stop_container);
+        session.add_request_handler(cx.weak_entity(), Self::handle_remove_container);
 
         session.add_entity_request_handler(Self::handle_add_worktree);
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
@@ -1544,6 +1547,66 @@ impl HeadlessProject {
                 })
                 .collect(),
         })
+    }
+
+    async fn handle_list_dev_containers(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ListDevContainers>,
+        _cx: AsyncApp,
+    ) -> Result<proto::ListDevContainersResponse> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        let containers = dev_container::dev_containers(&engine)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::ListDevContainersResponse {
+            containers: containers
+                .into_iter()
+                .map(|container| proto::DevContainerSummary {
+                    id: container.id,
+                    name: container.name,
+                    image: container.image,
+                    running: container.running,
+                    local_folder: container.local_folder,
+                    config_file: container.config_file,
+                })
+                .collect(),
+        })
+    }
+
+    async fn handle_stop_container(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::StopContainer>,
+        _cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        dev_container::stop_container(&engine, &envelope.payload.container_id)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::Ack {})
+    }
+
+    async fn handle_remove_container(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::RemoveContainer>,
+        _cx: AsyncApp,
+    ) -> Result<proto::Ack> {
+        let engine = ContainerEngine {
+            use_podman: envelope.payload.use_podman,
+            engine: envelope.payload.engine,
+            host: None,
+        };
+        dev_container::remove_container(&engine, &envelope.payload.container_id)
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        Ok(proto::Ack {})
     }
 
     async fn handle_get_container_attach_target(

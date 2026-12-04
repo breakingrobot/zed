@@ -122,6 +122,39 @@ message RunningContainer {
   string image = 3;
 }
 
+message ListDevContainers {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+}
+
+message ListDevContainersResponse {
+  repeated DevContainerSummary containers = 1;
+}
+
+message DevContainerSummary {
+  string id = 1;
+  string name = 2;
+  string image = 3;
+  bool running = 4;
+  string local_folder = 5;
+  optional string config_file = 6;
+}
+
+message StopContainer {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+  string container_id = 4;
+}
+
+message RemoveContainer {
+  uint64 project_id = 1;
+  bool use_podman = 2;
+  optional string engine = 3;
+  string container_id = 4;
+}
+
 message GetContainerAttachTarget {
   uint64 project_id = 1;
   bool use_podman = 2;

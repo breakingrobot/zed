@@ -3,7 +3,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{default_open_in_new_window, dev_container_config_of_file, show_dev_container_modal};
+use crate::{
+    attach_to_container::connect_to_container_engine, default_open_in_new_window,
+    dev_container_config_of_file, open_remote_project, show_dev_container_modal,
+};
 use dev_container::{
     ContainerEngine, DevContainerBuildMode, DevContainerSummary, dev_containers, remove_container,
     stop_container,
@@ -13,6 +16,8 @@ use gpui::{
     FocusHandle, Focusable, PromptLevel, SharedString, Task, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
+use remote::RemoteClient;
+use remote_connection::dismiss_connection_modal;
 use ui::{
     ActiveTheme as _, Button, ButtonCommon as _, Clickable as _, Color, Disableable as _,
     FluentBuilder as _, Icon, IconButton, IconName, IconSize, IntoElement, KeyBinding, Label,
@@ -27,13 +32,12 @@ use workspace::{
 
 pub(crate) fn open_dev_container_list_modal(cx: &mut App) {
     with_active_or_new_workspace(cx, |workspace, window, cx| {
-        // The folders the containers were created for are on this machine,
-        // so they are the containers of the engine of this machine.
-        let engine = ContainerEngine {
-            host: None,
-            ..ContainerEngine::from_project(workspace.project().read(cx), cx)
-        };
+        let engine =
+            connect_to_container_engine(workspace, "Failed to list the dev containers", window, cx);
         cx.spawn_in(window, async move |workspace, cx| {
+            let Some((engine, host_client)) = engine.await else {
+                return;
+            };
             let containers = cx
                 .background_spawn({
                     let engine = engine.clone();
@@ -43,6 +47,9 @@ pub(crate) fn open_dev_container_list_modal(cx: &mut App) {
             let containers = match containers {
                 Ok(containers) => containers,
                 Err(error) => {
+                    if let Some(workspace) = workspace.upgrade() {
+                        dismiss_connection_modal(&workspace, cx);
+                    }
                     cx.prompt(
                         PromptLevel::Critical,
                         "Failed to list the dev containers",
@@ -57,7 +64,7 @@ pub(crate) fn open_dev_container_list_modal(cx: &mut App) {
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        DevContainerListModal::new(engine, containers, window, cx)
+                        DevContainerListModal::new(engine, host_client, containers, window, cx)
                     });
                 })
                 .log_err();
@@ -73,6 +80,7 @@ struct DevContainerListModal {
 impl DevContainerListModal {
     fn new(
         engine: ContainerEngine,
+        host_client: Option<Entity<RemoteClient>>,
         containers: Vec<DevContainerSummary>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -80,6 +88,7 @@ impl DevContainerListModal {
         let delegate = DevContainerListDelegate {
             modal: cx.weak_entity(),
             engine,
+            _host_client: host_client,
             matches: containers.clone(),
             containers,
             selected_index: 0,
@@ -131,6 +140,9 @@ enum Operation {
 struct DevContainerListDelegate {
     modal: WeakEntity<DevContainerListModal>,
     engine: ContainerEngine,
+    /// Keeps the connection to the machine of the engine open while its dev
+    /// containers are listed, when the window is not connected to it.
+    _host_client: Option<Entity<RemoteClient>>,
     containers: Vec<DevContainerSummary>,
     matches: Vec<DevContainerSummary>,
     selected_index: usize,
@@ -309,24 +321,37 @@ impl PickerDelegate for DevContainerListDelegate {
             ..OpenOptions::default()
         };
         let folder = PathBuf::from(&container.local_folder);
+        let host = self
+            .engine
+            .host
+            .as_ref()
+            .map(|host| host.options.connection_options());
         let failure_message = format!("Failed to open {}", container.name);
         cx.spawn_in(window, async move |_, cx| {
-            if !app_state.fs.is_dir(&folder).await {
-                anyhow::bail!(
-                    "The folder {} that the container was created for no longer exists.",
-                    folder.display()
-                );
-            }
-            let opened = cx
-                .update(|_, cx| {
-                    workspace::open_paths(
-                        std::slice::from_ref(&folder),
-                        app_state,
-                        open_options,
-                        cx,
-                    )
-                })?
-                .await?;
+            let opened = match host {
+                Some(host) => {
+                    open_remote_project(host, vec![folder.clone()], app_state, open_options, cx)
+                        .await?
+                }
+                None => {
+                    if !app_state.fs.is_dir(&folder).await {
+                        anyhow::bail!(
+                            "The folder {} that the container was created for no longer exists.",
+                            folder.display()
+                        );
+                    }
+                    cx.update(|_, cx| {
+                        workspace::open_paths(
+                            std::slice::from_ref(&folder),
+                            app_state,
+                            open_options,
+                            cx,
+                        )
+                    })?
+                    .await?
+                    .window
+                }
+            };
             // Reopening the dev container of the folder with the configuration
             // this container was created from finds this container.
             let config = container.config_file.map(|config_file| {
@@ -337,7 +362,7 @@ impl PickerDelegate for DevContainerListDelegate {
                     .unwrap_or(config_file);
                 dev_container_config_of_file(config_path)
             });
-            opened.window.update(cx, |multi_workspace, window, cx| {
+            opened.update(cx, |multi_workspace, window, cx| {
                 multi_workspace
                     .workspace()
                     .clone()
