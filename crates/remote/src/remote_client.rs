@@ -571,7 +571,7 @@ impl RemoteClient {
                                 Ok(exit_code) => {
                                     error.push_str(&format!(", exit_code={exit_code:?}"))
                                 }
-                                Err(e) => error.push_str(&format!(", error={e:?}")),
+                                Err(e) => error.push_str(&format!(", error={e:#}")),
                             }
                         }
                         let error = anyhow::anyhow!("{error}");
@@ -586,7 +586,7 @@ impl RemoteClient {
                                 Ok(exit_code) => {
                                     error.push_str(&format!("exit_code {exit_code:?}"))
                                 }
-                                Err(e) => error.push_str(&format!("error {e:?}")),
+                                Err(e) => error.push_str(&format!("error {e:#}")),
                             }
                         } else {
                             error.push_str("client did not become ready within the timeout");
