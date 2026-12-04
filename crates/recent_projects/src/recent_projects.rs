@@ -931,6 +931,19 @@ pub fn init(cx: &mut App) {
             } else {
                 dev_container_suggest::suggest_after_initial_scans(workspace, window, cx);
             }
+            let git_store = workspace.project().read(cx).git_store().clone();
+            cx.subscribe_in(&git_store, window, {
+                let mut checked_remote_urls = Vec::new();
+                move |workspace, _, _: &project::git_store::GitStoreEvent, window, cx| {
+                    dev_container_suggest::suggest_for_repository_configuration(
+                        workspace,
+                        &mut checked_remote_urls,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .detach();
             cx.subscribe_in(
                 workspace.project(),
                 window,
