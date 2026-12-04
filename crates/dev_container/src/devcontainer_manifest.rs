@@ -2194,6 +2194,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
 
     #[cfg(not(target_os = "windows"))]
     fn generate_update_uid_dockerfile(&self) -> String {
+        // The lookups are anchored to the start of the line: otherwise the
+        // UID of root also matches the users whose group is root, which
+        // garbles what is evaluated and has the remote user become root.
         let mut dockerfile = r#"ARG BASE_IMAGE
 FROM $BASE_IMAGE
 
@@ -2203,9 +2206,9 @@ ARG REMOTE_USER
 ARG NEW_UID
 ARG NEW_GID
 SHELL ["/bin/sh", "-c"]
-RUN eval $(sed -n "s/${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
+RUN eval $(sed -n "s/^${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
 	if [ -z "$OLD_UID" ]; then \
 		echo "Remote user not found in /etc/passwd ($REMOTE_USER)."; \
 	elif [ "$OLD_UID" = "$NEW_UID" -a "$OLD_GID" = "$NEW_GID" ]; then \
@@ -4322,6 +4325,49 @@ mod test {
         Ok((test_dependencies, manifest))
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_keeps_the_uid_of_the_remote_user_when_another_user_has_the_host_uid(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (_, devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, "{}").await.unwrap();
+        let dockerfile = devcontainer_manifest.generate_update_uid_dockerfile();
+        let directory = tempfile::tempdir().unwrap();
+        let passwd = directory.path().join("passwd");
+        let group = directory.path().join("group");
+        // `sync` has the group of root, which must not be taken for a user
+        // with the UID of root.
+        let users = "root:x:0:0:root:/root:/bin/sh\nsync:x:5:0:sync:/sbin:/bin/sync\nvscode:x:1000:1000::/home/vscode:/bin/bash\n";
+        std::fs::write(&passwd, users).unwrap();
+        std::fs::write(&group, "root:x:0:\nvscode:x:1000:\n").unwrap();
+        let script = dockerfile
+            .lines()
+            .skip_while(|line| !line.starts_with("RUN eval"))
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.trim_start_matches("RUN ").trim_end_matches('\\'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("/etc/passwd", &passwd.display().to_string())
+            .replace("/etc/group", &group.display().to_string());
+
+        let output = smol::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("REMOTE_USER", "vscode")
+            .env("NEW_UID", "0")
+            .env("NEW_GID", "0")
+            .output()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "User with UID exists (root=0)."
+        );
+        assert_eq!(std::fs::read_to_string(&passwd).unwrap(), users);
+    }
+
     #[gpui::test]
     async fn should_default_empty_image_container_user_to_root(cx: &mut TestAppContext) {
         let (_, devcontainer_manifest) =
@@ -5799,9 +5845,9 @@ ARG REMOTE_USER
 ARG NEW_UID
 ARG NEW_GID
 SHELL ["/bin/sh", "-c"]
-RUN eval $(sed -n "s/${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
+RUN eval $(sed -n "s/^${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
 	if [ -z "$OLD_UID" ]; then \
 		echo "Remote user not found in /etc/passwd ($REMOTE_USER)."; \
 	elif [ "$OLD_UID" = "$NEW_UID" -a "$OLD_GID" = "$NEW_GID" ]; then \
@@ -6573,9 +6619,9 @@ ARG REMOTE_USER
 ARG NEW_UID
 ARG NEW_GID
 SHELL ["/bin/sh", "-c"]
-RUN eval $(sed -n "s/${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
+RUN eval $(sed -n "s/^${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
 	if [ -z "$OLD_UID" ]; then \
 		echo "Remote user not found in /etc/passwd ($REMOTE_USER)."; \
 	elif [ "$OLD_UID" = "$NEW_UID" -a "$OLD_GID" = "$NEW_GID" ]; then \
@@ -7832,9 +7878,9 @@ ARG REMOTE_USER
 ARG NEW_UID
 ARG NEW_GID
 SHELL ["/bin/sh", "-c"]
-RUN eval $(sed -n "s/${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
+RUN eval $(sed -n "s/^${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
 	if [ -z "$OLD_UID" ]; then \
 		echo "Remote user not found in /etc/passwd ($REMOTE_USER)."; \
 	elif [ "$OLD_UID" = "$NEW_UID" -a "$OLD_GID" = "$NEW_GID" ]; then \
@@ -9546,9 +9592,9 @@ ARG REMOTE_USER
 ARG NEW_UID
 ARG NEW_GID
 SHELL ["/bin/sh", "-c"]
-RUN eval $(sed -n "s/${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
+RUN eval $(sed -n "s/^${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
 	if [ -z "$OLD_UID" ]; then \
 		echo "Remote user not found in /etc/passwd ($REMOTE_USER)."; \
 	elif [ "$OLD_UID" = "$NEW_UID" -a "$OLD_GID" = "$NEW_GID" ]; then \
@@ -9667,9 +9713,9 @@ ARG REMOTE_USER
 ARG NEW_UID
 ARG NEW_GID
 SHELL ["/bin/sh", "-c"]
-RUN eval $(sed -n "s/${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
-	eval $(sed -n "s/\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
+RUN eval $(sed -n "s/^${REMOTE_USER}:[^:]*:\([^:]*\):\([^:]*\):[^:]*:\([^:]*\).*/OLD_UID=\1;OLD_GID=\2;HOME_FOLDER=\3/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_UID}:.*/EXISTING_USER=\1/p" /etc/passwd); \
+	eval $(sed -n "s/^\([^:]*\):[^:]*:${NEW_GID}:.*/EXISTING_GROUP=\1/p" /etc/group); \
 	if [ -z "$OLD_UID" ]; then \
 		echo "Remote user not found in /etc/passwd ($REMOTE_USER)."; \
 	elif [ "$OLD_UID" = "$NEW_UID" -a "$OLD_GID" = "$NEW_GID" ]; then \
