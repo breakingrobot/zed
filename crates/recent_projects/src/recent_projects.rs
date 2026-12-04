@@ -66,6 +66,7 @@ use zed_actions::{
     OpenAttachedContainerConfiguration, OpenDevContainer, OpenDevContainerConfiguration,
     OpenFolderInDevContainer, OpenRecent, OpenRemote, RebuildDevContainer,
     RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog, ShowDevContainers,
+    SwitchDevContainer,
 };
 
 actions!(
@@ -262,6 +263,9 @@ fn register_container_actions(
     workspace.register_action(|workspace, _: &RebuildDevContainer, window, cx| {
         rebuild_from_container(DevContainerBuildMode::Rebuild, workspace, window, cx);
     });
+    workspace.register_action(|workspace, _: &SwitchDevContainer, window, cx| {
+        switch_dev_container(workspace, window, cx);
+    });
     workspace.register_action(
         |workspace, _: &RebuildDevContainerWithoutCache, window, cx| {
             rebuild_from_container(
@@ -432,7 +436,7 @@ fn rebuild_from_container(
             .map(PathBuf::from)
             // A configuration kept outside of the project, for its repository.
             .or_else(|| origin.config_file.as_ref().map(PathBuf::from))
-            .map(dev_container_config_of_file);
+            .map(|config_file| vec![dev_container_config_of_file(config_file)]);
         window.update(cx, |multi_workspace, window, cx| {
             multi_workspace
                 .workspace()
@@ -444,6 +448,80 @@ fn rebuild_from_container(
     })
     .detach_and_prompt_err(
         "Failed to rebuild the dev container",
+        window,
+        cx,
+        |error, _, _| Some(format!("{error:#}")),
+    );
+}
+
+/// Leaves the container for the project it was created from, and opens the
+/// project in the container of another of its configurations.
+fn switch_dev_container(workspace: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let project = workspace.project();
+    let current_config_file = project
+        .read(cx)
+        .remote_client()
+        .and_then(|client| client.read(cx).remote_connection())
+        .and_then(|connection| connection.dev_container_origin())
+        .and_then(|origin| origin.relative_config_file());
+    // The project is mounted in its container, configurations included, and
+    // may not be scanned yet once it is reopened outside of it.
+    let configs = remote_servers::dev_container_configs(project, cx);
+    cx.spawn_in(window, async move |workspace, cx| {
+        let other_configs = configs
+            .await
+            .into_iter()
+            .filter(|config| {
+                let config_file = config.config_path.to_string_lossy().replace('\\', "/");
+                Some(config_file) != current_config_file
+            })
+            .collect::<Vec<_>>();
+        if other_configs.is_empty() {
+            cx.prompt(
+                gpui::PromptLevel::Info,
+                "This project has no other dev container configuration",
+                None,
+                &["OK"],
+            )
+            .await
+            .ok();
+            return Ok(());
+        }
+        let container_workspace =
+            anyhow::Context::context(workspace.upgrade(), "the window was closed")?;
+        let reopen = container_workspace.update_in(cx, |workspace, window, cx| {
+            reopen_folder_locally(workspace, window, cx)
+        })?;
+        let (window, _) = reopen.await?;
+        // Leaving the container closes its project in the window, which
+        // stops the container as its shutdown action asks.
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.remove(
+                    [container_workspace],
+                    RemovalIntent::CloseProject,
+                    window,
+                    cx,
+                )
+            })?
+            .await?;
+        window.update(cx, |multi_workspace, window, cx| {
+            multi_workspace
+                .workspace()
+                .clone()
+                .update(cx, |workspace, cx| {
+                    show_dev_container_modal(
+                        workspace,
+                        DevContainerBuildMode::Reuse,
+                        Some(other_configs),
+                        window,
+                        cx,
+                    );
+                });
+        })
+    })
+    .detach_and_prompt_err(
+        "Failed to switch the dev container",
         window,
         cx,
         |error, _, _| Some(format!("{error:#}")),
@@ -557,12 +635,13 @@ fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
     });
 }
 
-/// Opens `config` in a dev container, or lets the user choose among the
-/// configurations of the project when there are several.
+/// Opens the project in a dev container, and lets the user choose among
+/// `configs`, or the configurations of the project without them, when there
+/// are several.
 pub(crate) fn show_dev_container_modal(
     workspace: &mut Workspace,
     build_mode: DevContainerBuildMode,
-    config: Option<DevContainerConfig>,
+    configs: Option<Vec<DevContainerConfig>>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -582,15 +661,15 @@ pub(crate) fn show_dev_container_modal(
     }
 
     if !remote_servers::project_is_trusted(workspace.project(), cx) {
-        ask_to_trust_before_opening_dev_container(workspace, build_mode, config, window, cx);
+        ask_to_trust_before_opening_dev_container(workspace, build_mode, configs, window, cx);
         return;
     }
 
     dev_container_suggest::dismiss_suggestions(workspace, cx);
-    // A known configuration does not have to be found in the project, which
+    // Known configurations do not have to be found in the project, which
     // may not be scanned yet when it was just opened.
-    let configs = match config {
-        Some(config) => Task::ready(vec![config]),
+    let configs = match configs {
+        Some(configs) => Task::ready(configs),
         None => remote_servers::dev_container_configs(workspace.project(), cx),
     };
     cx.spawn_in(window, async move |workspace, cx| {
@@ -637,7 +716,7 @@ fn toggle_dev_container_modal(
 fn ask_to_trust_before_opening_dev_container(
     workspace: &mut Workspace,
     build_mode: DevContainerBuildMode,
-    config: Option<DevContainerConfig>,
+    configs: Option<Vec<DevContainerConfig>>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -652,9 +731,9 @@ fn ask_to_trust_before_opening_dev_container(
     // trusting the project closes it, so its release is what is waited for.
     cx.observe_release_in(&security_modal, window, move |_, _, window, cx| {
         if remote_servers::project_is_trusted(&project, cx) {
-            let config = config.clone();
+            let configs = configs.clone();
             cx.defer_in(window, move |workspace, window, cx| {
-                show_dev_container_modal(workspace, build_mode, config, window, cx);
+                show_dev_container_modal(workspace, build_mode, configs, window, cx);
             });
         }
     })
@@ -915,6 +994,10 @@ pub fn init(cx: &mut App) {
     });
     cx.on_action(|_: &RebuildDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Rebuild, cx)
+    });
+    // Outside of a container, there is no configuration to switch from.
+    cx.on_action(|_: &SwitchDevContainer, cx| {
+        open_dev_container_modal(DevContainerBuildMode::Reuse, cx)
     });
     cx.on_action(|_: &RebuildDevContainerWithoutCache, cx| {
         open_dev_container_modal(DevContainerBuildMode::RebuildWithoutCache, cx)
