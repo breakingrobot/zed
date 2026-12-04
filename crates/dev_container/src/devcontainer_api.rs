@@ -414,6 +414,16 @@ pub async fn running_containers(
         .await
 }
 
+/// The named volumes of the engine of this machine.
+pub async fn container_volumes(engine: &ContainerEngine) -> Result<Vec<String>, DevContainerError> {
+    let cli = engine.cli();
+    check_for_docker(&cli).await?;
+    Docker::new(&cli, SKIP_BUILDKIT_PROBE)
+        .await
+        .volume_names()
+        .await
+}
+
 /// How to connect to a running container, and the folder to open in it.
 pub async fn attach_to_container(
     engine: &ContainerEngine,

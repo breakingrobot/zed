@@ -60,8 +60,9 @@ use workspace::{
     with_active_or_new_workspace,
 };
 use zed_actions::{
-    AttachToRunningContainer, CloneRepositoryInContainerVolume, OpenAttachedContainerConfiguration,
-    OpenDevContainer, OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
+    AttachToRunningContainer, CloneRepositoryInContainerVolume,
+    CloneRepositoryInNamedContainerVolume, OpenAttachedContainerConfiguration, OpenDevContainer,
+    OpenDevContainerConfiguration, OpenRecent, OpenRemote, RebuildDevContainer,
     RebuildDevContainerWithoutCache, ReopenFolderLocally,
 };
 
@@ -771,7 +772,10 @@ pub fn init(cx: &mut App) {
         )
     });
     cx.on_action(|_: &CloneRepositoryInContainerVolume, cx| {
-        clone_in_volume::open_clone_in_volume_modal(cx)
+        clone_in_volume::open_clone_in_volume_modal(clone_in_volume::TargetVolume::New, cx)
+    });
+    cx.on_action(|_: &CloneRepositoryInNamedContainerVolume, cx| {
+        clone_in_volume::open_clone_in_volume_modal(clone_in_volume::TargetVolume::Named, cx)
     });
     cx.on_action(|_: &OpenAttachedContainerConfiguration, cx| {
         attach_to_container::open_attach_to_container_modal(

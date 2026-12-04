@@ -751,6 +751,13 @@ pub struct OpenAttachedContainerConfiguration;
 #[serde(deny_unknown_fields)]
 pub struct CloneRepositoryInContainerVolume;
 
+/// Clones a repository into a container volume picked among the existing
+/// ones or named, and opens it in its dev container.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct CloneRepositoryInNamedContainerVolume;
+
 /// Reopens the project of this dev container outside of the container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

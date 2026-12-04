@@ -395,6 +395,25 @@ impl Docker {
         parse_running_containers(self.kind, &String::from_utf8_lossy(&output.stdout))
     }
 
+    /// The named volumes of the engine, to offer cloning a repository into
+    /// one of them.
+    pub(crate) async fn volume_names(&self) -> Result<Vec<String>, DevContainerError> {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["volume", "ls", "-q"]);
+        let output = command.output().await.map_err(|error| {
+            log::error!("Error running command {command:?}: {error}");
+            DevContainerError::CommandFailed(self.docker_cli.clone())
+        })?;
+        if !output.status.success() {
+            log::error!(
+                "Listing the volumes failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Err(DevContainerError::CommandFailed(self.docker_cli.clone()));
+        }
+        Ok(parse_volume_names(&String::from_utf8_lossy(&output.stdout)))
+    }
+
     fn create_docker_inspect(&self, id: &str) -> Command {
         let mut command = Command::new(&self.docker_cli);
         if self.kind == EngineKind::Wslc {
@@ -937,6 +956,17 @@ fn parse_attach_target(inspect_output: &str) -> Result<AttachTarget, DevContaine
     })
 }
 
+fn parse_volume_names(output: &str) -> Vec<String> {
+    let is_anonymous =
+        |name: &str| name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !is_anonymous(name))
+        .map(String::from)
+        .collect()
+}
+
 /// A running container, as the engine lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningContainer {
@@ -1392,7 +1422,7 @@ mod test {
             AttachTarget, Docker, DockerClient, DockerComposeConfig, DockerComposeService,
             DockerComposeServicePort, DockerComposeVolume, DockerInspect, DockerPs, EngineKind,
             InspectOutput, RunningContainer, parse_attach_target, parse_find_process_output,
-            parse_running_containers,
+            parse_running_containers, parse_volume_names,
         },
     };
     #[cfg(not(target_os = "windows"))]
@@ -1547,6 +1577,20 @@ mod test {
                 OsStr::new(given_id)
             ]
         )
+    }
+
+    #[test]
+    fn offers_the_named_volumes_of_the_engine() {
+        assert_eq!(
+            parse_volume_names(concat!(
+                "project-data\r\n",
+                // Anonymous volumes are named after a random identifier.
+                "4f1c0a5e9b8d7c6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f\r\n",
+                "monorepo\r\n",
+                "\r\n",
+            )),
+            ["project-data", "monorepo"]
+        );
     }
 
     #[test]
