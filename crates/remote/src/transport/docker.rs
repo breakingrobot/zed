@@ -2346,10 +2346,9 @@ fn metadata_post_start_scripts(labels: &HashMap<String, String>) -> Vec<Vec<Vec<
 /// The `shutdownAction` of a dev container. The last entry of its metadata
 /// that sets one wins.
 fn shutdown_action_from_labels(labels: &HashMap<String, String>) -> ShutdownAction {
-    // A container Zed merely attached to is not Zed's to stop.
-    if !labels.contains_key("devcontainer.metadata")
-        && !labels.contains_key("devcontainer.local_folder")
-    {
+    // A container Zed merely attached to is not Zed's to stop. Its metadata
+    // does not tell, since images pass theirs on to every container.
+    if !labels.contains_key("devcontainer.local_folder") {
         return ShutdownAction::None;
     }
     let compose_project = labels.get("com.docker.compose.project").cloned();
@@ -3318,7 +3317,7 @@ exit 0"#,
         assert_eq!(
             calls_when_closing(
                 directory.path(),
-                r#"{"devcontainer.metadata":"[{\"remoteUser\":\"dev\"}]"}"#
+                r#"{"devcontainer.local_folder":"/home/me/project","devcontainer.metadata":"[{\"remoteUser\":\"dev\"}]"}"#
             )?,
             ["stop container_id "]
         );
@@ -3332,7 +3331,7 @@ exit 0"#,
         assert_eq!(
             calls_when_closing(
                 directory.path(),
-                r#"{"devcontainer.metadata":"[{\"shutdownAction\":\"stopContainer\"},{\"shutdownAction\":\"none\"}]"}"#
+                r#"{"devcontainer.local_folder":"/home/me/project","devcontainer.metadata":"[{\"shutdownAction\":\"stopContainer\"},{\"shutdownAction\":\"none\"}]"}"#
             )?,
             Vec::<String>::new()
         );
@@ -3388,6 +3387,15 @@ exit 0"#,
         let directory = tempfile::tempdir()?;
         assert_eq!(
             calls_when_closing(directory.path(), r#"{"maintainer":"someone"}"#)?,
+            Vec::<String>::new()
+        );
+        // Dev container images carry their metadata into any container
+        // started from them, even one Zed did not create.
+        assert_eq!(
+            calls_when_closing(
+                &directory.path().join("from_a_dev_container_image"),
+                r#"{"devcontainer.metadata":"[{\"remoteUser\":\"vscode\"}]"}"#
+            )?,
             Vec::<String>::new()
         );
         assert_eq!(
