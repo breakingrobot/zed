@@ -11,7 +11,7 @@ use project::{Project, ProjectEnvironment};
 use remote::{DockerConnectionOptions, DockerHost};
 use rpc::AnyProtoClient;
 use serde::Deserialize;
-use settings::{RegisterSetting, Settings};
+use settings::{DevContainerGpuAvailability, RegisterSetting, Settings};
 use util::shell::Shell;
 
 mod attached_container;
@@ -83,6 +83,9 @@ pub struct DevContainerContext {
     /// Whether the git configuration of the user is copied into the
     /// containers that have none.
     pub copy_git_config: bool,
+    /// Whether the machine has GPUs to give to the container. The engine is
+    /// asked when this is unset.
+    pub gpu_available: Option<bool>,
     /// Where the output of the commands that create the container goes.
     pub creation_log: CreationLog,
     pub build_mode: DevContainerBuildMode,
@@ -179,6 +182,7 @@ impl DevContainerContext {
         let use_buildkit = settings.use_buildkit;
         let compose = settings.compose.clone();
         let copy_git_config = settings.copy_git_config;
+        let gpu_available = settings.gpu_available;
         let dotfiles = settings.dotfiles.clone();
         let default_features = settings.default_features.clone();
         let http_client = cx.http_client().clone();
@@ -209,6 +213,7 @@ impl DevContainerContext {
             use_buildkit,
             compose,
             copy_git_config,
+            gpu_available,
             creation_log: CreationLog::default(),
             dotfiles,
             default_features,
@@ -338,6 +343,7 @@ struct DevContainerSettings {
     engine: Option<String>,
     compose: Option<String>,
     copy_git_config: bool,
+    gpu_available: Option<bool>,
     use_buildkit: Option<bool>,
     dotfiles: Option<DotfilesSettings>,
     default_features: HashMap<String, serde_json::Value>,
@@ -361,6 +367,15 @@ impl Settings for DevContainerSettings {
             engine: content.remote.dev_container_engine.clone(),
             compose: content.remote.dev_container_compose.clone(),
             copy_git_config: content.remote.dev_container_copy_git_config.unwrap_or(true),
+            gpu_available: match content
+                .remote
+                .dev_container_gpu_availability
+                .unwrap_or_default()
+            {
+                DevContainerGpuAvailability::All => Some(true),
+                DevContainerGpuAvailability::Detect => None,
+                DevContainerGpuAvailability::None => Some(false),
+            },
             use_buildkit: content.remote.dev_container_use_buildkit,
             dotfiles: content
                 .remote
@@ -691,6 +706,43 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_gpu_availability_follows_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".devcontainer.json": "{}" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        let gpu_available_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerContext::from_project(project.read(cx), cx)
+                    .map(|context| context.gpu_available)
+            })
+        };
+
+        assert_eq!(gpu_available_for("{}", cx), Some(None));
+        assert_eq!(
+            gpu_available_for(r#"{ "dev_container_gpu_availability": "detect" }"#, cx),
+            Some(None)
+        );
+        assert_eq!(
+            gpu_available_for(r#"{ "dev_container_gpu_availability": "all" }"#, cx),
+            Some(Some(true))
+        );
+        assert_eq!(
+            gpu_available_for(r#"{ "dev_container_gpu_availability": "none" }"#, cx),
+            Some(Some(false))
+        );
+    }
+
+    #[gpui::test]
     fn test_dotfiles_follow_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
@@ -838,6 +890,7 @@ mod tests {
             use_buildkit: None,
             compose: None,
             copy_git_config: true,
+            gpu_available: None,
             creation_log: Default::default(),
             dotfiles: None,
             default_features: Default::default(),

@@ -448,6 +448,7 @@ async fn start_dev_container_on_host(
             engine: context.engine.clone(),
             compose: context.compose.clone(),
             copy_git_config: Some(context.copy_git_config),
+            gpu_available: context.gpu_available,
             rebuild: context.build_mode != DevContainerBuildMode::Reuse,
             rebuild_without_cache: context.build_mode == DevContainerBuildMode::RebuildWithoutCache,
             dotfiles: context

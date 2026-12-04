@@ -469,6 +469,21 @@ settings_overrides! {
     pub struct PlatformOverrides { macos, linux, windows }
 }
 
+/// Whether the machine has GPUs to give to dev containers.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DevContainerGpuAvailability {
+    /// The machine has GPUs.
+    All,
+    /// Ask the container engine whether it can give GPUs to containers.
+    #[default]
+    Detect,
+    /// The machine has no GPU.
+    None,
+}
+
 /// Determines what settings a profile starts from before applying its overrides.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
@@ -1446,6 +1461,11 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: true
     pub dev_container_copy_git_config: Option<bool>,
+    /// Whether this machine has GPUs to give to the dev containers whose
+    /// `hostRequirements` ask for one.
+    ///
+    /// Default: detect
+    pub dev_container_gpu_availability: Option<DevContainerGpuAvailability>,
     /// Whether to build dev container images with BuildKit.
     ///
     /// When unset, Zed auto-detects BuildKit by probing for the `buildx` CLI
