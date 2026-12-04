@@ -19,7 +19,6 @@ use worktree::Snapshot;
 use crate::{
     ContainerAttachTarget, ContainerEngine, DevContainerBuildMode, DevContainerContext,
     DevContainerFeature, DevContainerHost, DevContainerTemplate,
-    command_json::write_to_creation_log,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository,
@@ -480,7 +479,7 @@ async fn start_dev_container_on_host(
         if response.log_output.is_empty() {
             break response;
         }
-        write_to_creation_log(&response.log_output);
+        context.creation_log.write(&response.log_output);
     };
 
     let connection = DevContainerConnection {
