@@ -4295,12 +4295,13 @@ mod test {
             .replace("/etc/passwd", &passwd.display().to_string())
             .replace("/etc/group", &group.display().to_string());
 
-        let output = std::process::Command::new("sh")
+        let output = smol::process::Command::new("sh")
             .args(["-c", &script])
             .env("REMOTE_USER", "vscode")
             .env("NEW_UID", "0")
             .env("NEW_GID", "0")
             .output()
+            .await
             .unwrap();
 
         assert_eq!(
