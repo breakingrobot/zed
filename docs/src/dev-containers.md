@@ -101,6 +101,18 @@ Docker Compose configurations run through the `compose` command of the engine. T
 - Zed passes `--userns=keep-id` when the container runs as a non-root user, so files in the workspace keep your ownership with rootless Podman. Set your own `--userns`, `--uidmap` or `--gidmap` in `runArgs` to override this.
 - Docker Compose configurations run through `podman compose`, unless `dev_container_compose` names another program.
 
+### Using the engine of a WSL distribution for Windows folders
+
+On Windows, the dev container of a folder of Windows is created by the container engine installed on Windows. To use the engine of a WSL distribution instead, name that distribution in your settings:
+
+```json [settings]
+{
+  "dev_container_wsl_distro": "Ubuntu"
+}
+```
+
+Opening a dev container from a folder of Windows then reopens that folder in the distribution, where it is found under `/mnt`, and creates the container there, as described in [Dev containers on a remote machine or in WSL](#dev-containers-on-a-remote-machine-or-in-wsl). Files of a Windows folder are slower to reach from a container than the files of the distribution itself.
+
 ### wslc
 
 `wslc` is the container command line tool that ships with recent versions of the Windows Subsystem for Linux. Support for it is experimental. Its command line is not fully compatible with Docker's, so some of the dev container specification is not available with it:

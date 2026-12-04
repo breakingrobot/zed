@@ -136,6 +136,15 @@ pub fn supports_dev_containers(project: &Project, cx: &App) -> bool {
     }
 }
 
+/// The WSL distribution to reopen the project in before creating its dev
+/// container: the one the user chose for the folders of Windows.
+pub fn wsl_distro_of_engine(project: &Project, cx: &App) -> Option<String> {
+    if !cfg!(target_os = "windows") || !project.is_local() {
+        return None;
+    }
+    DevContainerSettings::get_global(cx).wsl_distro.clone()
+}
+
 /// What to do with a dev container that already exists for a project.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DevContainerBuildMode {
@@ -344,6 +353,7 @@ struct DevContainerSettings {
     compose: Option<String>,
     copy_git_config: bool,
     gpu_available: Option<bool>,
+    wsl_distro: Option<String>,
     use_buildkit: Option<bool>,
     dotfiles: Option<DotfilesSettings>,
     default_features: HashMap<String, serde_json::Value>,
@@ -367,6 +377,13 @@ impl Settings for DevContainerSettings {
             engine: content.remote.dev_container_engine.clone(),
             compose: content.remote.dev_container_compose.clone(),
             copy_git_config: content.remote.dev_container_copy_git_config.unwrap_or(true),
+            wsl_distro: content
+                .remote
+                .dev_container_wsl_distro
+                .as_deref()
+                .map(str::trim)
+                .filter(|distro| !distro.is_empty())
+                .map(str::to_string),
             gpu_available: match content
                 .remote
                 .dev_container_gpu_availability
@@ -644,6 +661,32 @@ mod tests {
             )
             .as_deref(),
             Some("/opt/podman/bin/podman")
+        );
+    }
+
+    #[gpui::test]
+    fn test_wsl_distribution_of_the_engine_follows_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let distribution_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerSettings::get_global(cx).wsl_distro.clone()
+            })
+        };
+
+        assert_eq!(distribution_for("{}", cx), None);
+        assert_eq!(
+            distribution_for(r#"{ "dev_container_wsl_distro": "Ubuntu" }"#, cx).as_deref(),
+            Some("Ubuntu")
+        );
+        assert_eq!(
+            distribution_for(r#"{ "dev_container_wsl_distro": "  " }"#, cx),
+            None
         );
     }
 

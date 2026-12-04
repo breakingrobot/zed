@@ -660,6 +660,11 @@ pub(crate) fn show_dev_container_modal(
         return;
     }
 
+    if let Some(distro) = dev_container::wsl_distro_of_engine(workspace.project().read(cx), cx) {
+        open_dev_container_in_wsl(workspace, distro, build_mode, window, cx);
+        return;
+    }
+
     if !remote_servers::project_is_trusted(workspace.project(), cx) {
         ask_to_trust_before_opening_dev_container(workspace, build_mode, configs, window, cx);
         return;
@@ -681,6 +686,59 @@ pub(crate) fn show_dev_container_modal(
             .log_err();
     })
     .detach();
+}
+
+/// Reopens the project in a WSL distribution, whose container engine then
+/// creates its dev container.
+fn open_dev_container_in_wsl(
+    workspace: &mut Workspace,
+    distro_name: String,
+    build_mode: DevContainerBuildMode,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(project_directory) = workspace.project().read(cx).active_project_directory(cx) else {
+        return;
+    };
+    let app_state = workspace.app_state().clone();
+    let open_options = OpenOptions {
+        requesting_window: window.window_handle().downcast::<MultiWorkspace>(),
+        ..OpenOptions::default()
+    };
+    let options = remote::WslConnectionOptions {
+        distro_name,
+        user: None,
+    };
+    cx.spawn_in(window, async move |_, cx| {
+        let directory = options
+            .abs_windows_path_to_wsl_path(&project_directory)
+            .await?;
+        let opened = open_remote_project(
+            RemoteConnectionOptions::Wsl(options),
+            vec![PathBuf::from(directory)],
+            app_state,
+            open_options,
+            cx,
+        )
+        .await?;
+        opened.update(cx, |_, window, cx| {
+            let action = match build_mode {
+                DevContainerBuildMode::Reuse => OpenDevContainer.boxed_clone(),
+                DevContainerBuildMode::Rebuild => RebuildDevContainer.boxed_clone(),
+                DevContainerBuildMode::RebuildWithoutCache => {
+                    RebuildDevContainerWithoutCache.boxed_clone()
+                }
+            };
+            window.dispatch_action(action, cx);
+        })?;
+        anyhow::Ok(())
+    })
+    .detach_and_prompt_err(
+        "Failed to open the project in WSL",
+        window,
+        cx,
+        |_, _, _| None,
+    );
 }
 
 fn toggle_dev_container_modal(

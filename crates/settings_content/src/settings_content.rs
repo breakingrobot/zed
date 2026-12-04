@@ -1466,6 +1466,12 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: detect
     pub dev_container_gpu_availability: Option<DevContainerGpuAvailability>,
+    /// On Windows, the WSL distribution whose container engine creates the
+    /// dev containers of the folders of Windows. Such a folder is reopened
+    /// in that distribution before its dev container is created.
+    ///
+    /// Default: null
+    pub dev_container_wsl_distro: Option<String>,
     /// Whether to build dev container images with BuildKit.
     ///
     /// When unset, Zed auto-detects BuildKit by probing for the `buildx` CLI
