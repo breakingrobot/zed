@@ -764,6 +764,12 @@ pub struct CloneRepositoryInNamedContainerVolume;
 #[serde(deny_unknown_fields)]
 pub struct ShowDevContainerLog;
 
+/// Forwards a port of the dev container to this machine, or lists the forwarded ports.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardPort;
+
 /// Reopens the project of this dev container outside of the container.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]
