@@ -206,7 +206,6 @@ async fn answer_git_credential_request(git: String, request: Vec<u8>) -> std::io
 
 /// The GPG programs of this machine.
 #[derive(Clone)]
-#[cfg_attr(not(unix), allow(dead_code))]
 struct LocalGpg {
     gpg: String,
     gpgconf: String,
@@ -214,27 +213,87 @@ struct LocalGpg {
 
 impl LocalGpg {
     fn find() -> Option<Self> {
-        // The agent of GnuPG for Windows is not reached through a socket.
-        cfg!(unix).then(|| Self {
+        Some(Self {
             gpg: "gpg".to_string(),
             gpgconf: "gpgconf".to_string(),
         })
     }
 }
 
+/// The value of a line of `gpgconf --list-dirs`, in which characters such as
+/// the colon of a Windows drive are percent-escaped.
+fn unescape_gpgconf_value(value: &str) -> String {
+    let mut unescaped = Vec::with_capacity(value.len());
+    let mut index = 0;
+    while let Some(&byte) = value.as_bytes().get(index) {
+        let escaped = value
+            .get(index + 1..index + 3)
+            .filter(|_| byte == b'%')
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match escaped {
+            Some(decoded) => {
+                unescaped.push(decoded);
+                index += 3;
+            }
+            None => {
+                unescaped.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&unescaped).into_owned()
+}
+
+/// Connects to a GPG agent through the socket emulation of GnuPG for
+/// Windows: a file with the port the agent listens on, then the nonce it
+/// expects to be sent first.
+async fn connect_to_emulated_socket(socket: &str) -> std::io::Result<smol::net::TcpStream> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{socket} is not the socket of a GPG agent"),
+        )
+    };
+    let contents = smol::fs::read(socket).await?;
+    let newline = contents
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .ok_or_else(invalid)?;
+    let port: u16 = std::str::from_utf8(&contents[..newline])
+        .ok()
+        .and_then(|port| port.trim().parse().ok())
+        .ok_or_else(invalid)?;
+    let nonce = contents
+        .get(newline + 1..newline + 17)
+        .ok_or_else(invalid)?;
+    let mut stream = smol::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    futures::AsyncWriteExt::write_all(&mut stream, nonce).await?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+async fn connect_to_gpg_agent(
+    socket: String,
+) -> std::io::Result<futures::future::Either<smol::net::unix::UnixStream, smol::net::TcpStream>> {
+    if smol::fs::metadata(&socket).await?.is_file() {
+        Ok(futures::future::Either::Right(
+            connect_to_emulated_socket(&socket).await?,
+        ))
+    } else {
+        Ok(futures::future::Either::Left(
+            smol::net::unix::UnixStream::connect(socket).await?,
+        ))
+    }
+}
+
 #[cfg(not(unix))]
-async fn relay_gpg_agent(
-    _local_gpg: LocalGpg,
-    _remote_binary_path: String,
-    _in_container: impl Fn(&[&str]) -> Result<util::command::Command>,
-) -> Result<()> {
-    Ok(())
+async fn connect_to_gpg_agent(socket: String) -> std::io::Result<smol::net::TcpStream> {
+    connect_to_emulated_socket(&socket).await
 }
 
 /// Gives the container the public keys of this machine, then relays the
 /// connections made to the socket of the GPG agent of the container to the
 /// agent of this machine, until the container is done.
-#[cfg(unix)]
 async fn relay_gpg_agent(
     local_gpg: LocalGpg,
     remote_binary_path: String,
@@ -248,7 +307,7 @@ async fn relay_gpg_agent(
             .await?;
         let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
         anyhow::ensure!(output.status.success() && !line.is_empty(), "no answer");
-        Ok(line)
+        Ok(unescape_gpgconf_value(&line))
     }
 
     // The socket that serves the programs of other machines: the agent
@@ -300,7 +359,7 @@ async fn relay_gpg_agent(
     let from_container = relay.stdout.take().context("relay has no output")?;
     let to_container = relay.stdin.take().context("relay has no input")?;
     ssh_agent::relay_streams(from_container, to_container, move || {
-        smol::net::unix::UnixStream::connect(local_socket.clone())
+        connect_to_gpg_agent(local_socket.clone())
     })
     .await
 }
@@ -3221,6 +3280,76 @@ exit 0"#,
         connection.connection_options.remote_env.clear();
         connection.local_ssh_agent = None;
         assert_eq!(connection.forward_ssh_agent("workspace 7/a")?, None);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwards_a_gpg_agent_reached_through_tcp_like_gnupg_for_windows() -> Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        let directory = tempfile::tempdir()?;
+        // GnuPG for Windows has no Unix sockets: its "socket" is a file with
+        // the port the agent listens on, then a nonce the agent wants first.
+        let nonce = *b"0123456789abcdef";
+        let local_agent = std::net::TcpListener::bind("127.0.0.1:0")?;
+        // Like `C:` in the paths of Windows, the colon is escaped by gpgconf.
+        let home_directory = directory.path().join("gnupg:home");
+        std::fs::create_dir(&home_directory)?;
+        let local_agent_socket = home_directory.join("S.gpg-agent.extra");
+        let mut socket_file = format!("{}\n", local_agent.local_addr()?.port()).into_bytes();
+        socket_file.extend(nonce);
+        std::fs::write(&local_agent_socket, socket_file)?;
+        std::thread::spawn(move || {
+            while let Ok((mut connection, _)) = local_agent.accept() {
+                let mut received = [0; 16];
+                if connection.read_exact(&mut received).is_ok() && received == nonce {
+                    connection.write_all(b"OK\n").ok();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+        let script = |name: &str, contents: String| -> Result<String> {
+            let path = directory.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{contents}"))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            Ok(path.display().to_string())
+        };
+        let gpgconf = script(
+            "gpgconf",
+            format!(
+                "[ \"$*\" = '--list-dirs agent-extra-socket' ] && echo '{}'",
+                local_agent_socket.display().to_string().replace(':', "%3a")
+            ),
+        )?;
+        let gpg = script("gpg", String::new())?;
+        let docker_cli = fake_docker_cli(
+            &directory.path().join("engine"),
+            r#"case "$*" in
+*"gpgconf --list-dirs agent-socket") echo /home/user/.gnupg/S.gpg-agent ;;
+*socket-relay*) printf '\000\000\000\005\000\000\000\000\000'; dd bs=1 count=12 2>/dev/null > "$0.reply"; sleep 60 ;;
+esac"#,
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.local_gpg = Some(LocalGpg { gpg, gpgconf });
+
+        connection.forward_gpg_agent()?;
+
+        let reply_path = format!("{docker_cli}.reply");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read(&reply_path).unwrap_or_default().len() < 12 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the local agent greets the program of the container"
+            );
+            dispatcher.run_until_parked();
+            std::thread::yield_now();
+        }
+        assert_eq!(std::fs::read(&reply_path)?, b"\0\0\0\x08\0\0\0\0\x01OK\n");
         Ok(())
     }
 

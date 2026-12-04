@@ -121,7 +121,7 @@ Zed configures this through the environment of the terminals, the tasks and the 
 
 To sign commits with GPG in the container, install GnuPG in it, for example with a Feature or in its Dockerfile. When both your machine and the container have GnuPG, Zed copies your public keys and their trust into the container, and has the GPG agent of your machine sign and decrypt for the programs of the container. Your private keys stay on your machine.
 
-This is available when Zed runs on macOS or Linux.
+On Windows, this works with [Gpg4win](https://www.gpg4win.org), whose `gpg` and `gpgconf` must be on the `PATH`.
 
 ### Leaving the container
 
