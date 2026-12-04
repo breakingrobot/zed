@@ -27,7 +27,10 @@ use log::{debug, info};
 use open_path_prompt::OpenPathDelegate;
 use paths::{global_ssh_config_file, user_ssh_config_file};
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{Fs, Project};
+use project::{
+    Fs, Project,
+    trusted_worktrees::{PathTrust, TrustedWorktrees},
+};
 use remote::{
     DockerConnectionOptions, RemoteClient, RemoteConnection, RemoteConnectionOptions,
     SshConnectionOptions, WslConnectionOptions, remote_client::ConnectionIdentifier,
@@ -59,7 +62,7 @@ use workspace::{
     notifications::{DetachAndPromptErr, NotificationId},
     open_remote_project_with_existing_connection,
 };
-use zed_actions::ShowDevContainerLog;
+use zed_actions::{OpenDevContainer, ShowDevContainerLog};
 
 type CredentialsRequest = (
     DockerConnectionOptions,
@@ -85,6 +88,40 @@ impl LifecycleCredentials for ConnectionCredentials {
         }
         .boxed()
     }
+}
+
+/// Creating a dev container runs commands of the project on this machine,
+/// like its `initializeCommand` and the build of its image, so only a
+/// trusted project is opened in one.
+pub(crate) fn project_is_trusted(project: &Entity<Project>, cx: &mut App) -> bool {
+    let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+        return true;
+    };
+    let worktree_store = project.read(cx).worktree_store();
+    let worktree_ids = worktree_store
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).id())
+        .collect::<Vec<_>>();
+    trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+        worktree_ids
+            .into_iter()
+            .all(|worktree_id| trusted_worktrees.can_trust(&worktree_store, worktree_id, cx))
+    })
+}
+
+fn trust_project_directory(project: &Entity<Project>, directory: PathBuf, cx: &mut App) {
+    let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) else {
+        return;
+    };
+    let worktree_store = project.read(cx).worktree_store();
+    trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+        trusted_worktrees.trust(
+            &worktree_store,
+            [PathTrust::AbsPath(directory)].into_iter().collect(),
+            cx,
+        );
+    });
 }
 
 async fn serve_lifecycle_credentials(
@@ -2299,6 +2336,19 @@ impl RemoteServerProjects {
     }
 
     fn init_dev_container_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_trusted = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                project_is_trusted(workspace.project(), cx)
+            })
+            .unwrap_or(true);
+        if !is_trusted {
+            // Opening a dev container asks to trust the project first.
+            cx.emit(DismissEvent);
+            window.dispatch_action(Box::new(OpenDevContainer), cx);
+            return;
+        }
+
         let configs = self
             .workspace
             .read_with(cx, |workspace, cx| {
@@ -2439,7 +2489,7 @@ impl RemoteServerProjects {
                     remote_env: dev_container_connection.remote_env,
                     host,
                 }),
-                vec![starting_dir].into_iter().map(PathBuf::from).collect(),
+                vec![PathBuf::from(&starting_dir)],
                 app_state,
                 OpenOptions {
                     requesting_window: replace_window,
@@ -2448,6 +2498,16 @@ impl RemoteServerProjects {
                 cx,
             )
             .await;
+            // The project was trusted to create the container, and the
+            // container holds that project.
+            if let Ok(window) = &result {
+                window
+                    .update(cx, |multi_workspace, _, cx| {
+                        let project = multi_workspace.workspace().read(cx).project().clone();
+                        trust_project_directory(&project, PathBuf::from(&starting_dir), cx);
+                    })
+                    .log_err();
+            }
             if let Err(e) = result {
                 log::error!("Failed to connect: {e:#}");
                 cx.prompt(

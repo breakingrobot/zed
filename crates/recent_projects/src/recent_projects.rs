@@ -57,6 +57,7 @@ use workspace::{
     notifications::{
         DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
     },
+    security_modal::SecurityModal,
     with_active_or_new_workspace,
 };
 use zed_actions::{
@@ -510,6 +511,11 @@ fn show_dev_container_modal(
         return;
     }
 
+    if !remote_servers::project_is_trusted(workspace.project(), cx) {
+        ask_to_trust_before_opening_dev_container(workspace, build_mode, config, window, cx);
+        return;
+    }
+
     let fs = workspace.project().read(cx).fs().clone();
     // A known configuration does not have to be found in the project, which
     // may not be scanned yet when it was just opened.
@@ -535,6 +541,35 @@ fn show_dev_container_modal(
             cx,
         )
     });
+}
+
+/// Shows the security modal of the project, and opens it in a dev container
+/// once the user trusts it there.
+fn ask_to_trust_before_opening_dev_container(
+    workspace: &mut Workspace,
+    build_mode: DevContainerBuildMode,
+    config: Option<DevContainerConfig>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if workspace.active_modal::<SecurityModal>(cx).is_none() {
+        workspace.show_worktree_trust_security_modal(true, window, cx);
+    }
+    let Some(security_modal) = workspace.active_modal::<SecurityModal>(cx) else {
+        return;
+    };
+    let project = workspace.project().clone();
+    // The modal can be released before its dismiss event is delivered, when
+    // trusting the project closes it, so its release is what is waited for.
+    cx.observe_release_in(&security_modal, window, move |_, _, window, cx| {
+        if remote_servers::project_is_trusted(&project, cx) {
+            let config = config.clone();
+            cx.defer_in(window, move |workspace, window, cx| {
+                show_dev_container_modal(workspace, build_mode, config, window, cx);
+            });
+        }
+    })
+    .detach();
 }
 
 pub fn init(cx: &mut App) {
