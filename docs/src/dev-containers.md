@@ -120,7 +120,7 @@ Zed lists the containers of the engine chosen in [Container engines](#container-
 
 ### Configuring attached containers
 
-Run {#action projects::OpenAttachedContainerConfiguration} from the command palette and select a running container to configure how Zed attaches to the containers of its image, or with {#kb menu::SecondaryConfirm}, to the containers of its name. Zed creates the file in the `dev_containers` directory of its configuration directory when it does not exist yet, and applies it each time it attaches to such a container. The configuration of a container's name replaces the one of its image.
+Run {#action projects::OpenAttachedContainerConfiguration} from the command palette and select a running container to configure how Zed attaches to the containers of its image, or with {#kb menu::SecondaryConfirm}, to the containers of its name. In the window of an attached container, that container is selected. Zed creates the file in the `dev_containers` directory of its configuration directory when it does not exist yet, and applies it each time it attaches to such a container. The configuration of a container's name replaces the one of its image.
 
 The file is written like `devcontainer.json`, comments included, and supports these properties:
 
