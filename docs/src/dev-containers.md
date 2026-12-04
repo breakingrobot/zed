@@ -88,7 +88,7 @@ Zed asks the tool which engine it is (through `<engine> -v`), so a Podman instal
 Run {#action projects::AttachToRunningContainer} from the command palette to open a folder of any running container, whether or not it was created as a dev container.
 From a project opened over SSH or in WSL, or from the window of a container that runs there, Zed lists the containers of that machine; otherwise it lists the containers of your machine.
 
-Zed connects as the user the container runs as and opens its working directory. A container that was created as a dev container is opened as its `remoteUser`, in the folder its project is mounted at.
+Zed connects as the user the container runs as and opens its working directory, or the home folder of that user when the container works in `/`. A container that was created as a dev container is opened as its `remoteUser`, in the folder its project is mounted at.
 
 Zed lists the containers of the engine chosen in [Container engines](#container-engines).
 

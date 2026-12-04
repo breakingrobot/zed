@@ -308,7 +308,9 @@ impl PickerDelegate for AttachToContainerDelegate {
             });
             open_remote_project(
                 connection_options.clone(),
-                vec![PathBuf::from(&workspace_folder)],
+                // A remote project is opened at a folder, so a container
+                // without one opens at the home folder of its user.
+                vec![PathBuf::from(workspace_folder.as_deref().unwrap_or("~"))],
                 app_state,
                 open_options,
                 cx,
@@ -424,7 +426,7 @@ impl PickerDelegate for AttachToContainerDelegate {
 async fn run_post_attach_commands(
     connection: Arc<dyn RemoteConnection>,
     commands: Vec<Vec<String>>,
-    workspace_folder: String,
+    workspace_folder: Option<String>,
 ) {
     let runs = commands.into_iter().map(|command| {
         let connection = connection.clone();
@@ -437,7 +439,7 @@ async fn run_post_attach_commands(
                 Some(program.clone()),
                 arguments,
                 &HashMap::default(),
-                Some(workspace_folder),
+                workspace_folder,
                 None,
                 Interactive::No,
             ) {
