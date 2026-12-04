@@ -724,8 +724,8 @@ impl DockerExecConnection {
             .run_docker_command("inspect", &["--format", "{{json .}}", &container_id])
             .await
             .context("inspecting the dev container")?;
-        let container: ContainerInspect =
-            serde_json::from_str(&inspect).context("reading the state of the dev container")?;
+        let container =
+            parse_container_inspect(&inspect).context("reading the state of the dev container")?;
         let labels = container.config.labels.unwrap_or_default();
         self.shutdown_action = shutdown_action_from_labels(&labels);
 
@@ -1258,6 +1258,40 @@ struct ContainerInspect {
     mounts: Option<Vec<ContainerMount>>,
 }
 
+/// Reads what the engine answers to `inspect` for one container. The shell
+/// of a host may write before the engine does, and an engine may answer
+/// with a list of containers, as `inspect` does without a template.
+fn parse_container_inspect(output: &str) -> Result<ContainerInspect> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Inspected {
+        List(Vec<ContainerInspect>),
+        Single(ContainerInspect),
+    }
+
+    let mut line_start = 0;
+    for line in output.split_inclusive('\n') {
+        if line.starts_with(['{', '[']) {
+            let rest = output.get(line_start..).unwrap_or_default();
+            let inspected = serde_json::Deserializer::from_str(rest)
+                .into_iter::<Inspected>()
+                .next();
+            match inspected {
+                Some(Ok(Inspected::Single(container))) => return Ok(container),
+                Some(Ok(Inspected::List(containers))) => {
+                    if let Some(container) = containers.into_iter().next() {
+                        return Ok(container);
+                    }
+                }
+                Some(Err(_)) | None => {}
+            }
+        }
+        line_start += line.len();
+    }
+    let output = output.trim().chars().take(200).collect::<String>();
+    anyhow::bail!("the engine did not describe the container: {output}")
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ContainerState {
@@ -1400,6 +1434,34 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn test_reading_the_state_of_a_container() -> Result<()> {
+        let object = r#"{"State":{"Running":true},"Config":{"Labels":{"devcontainer.local_folder":"/home/me/project"}}}"#;
+
+        let container = parse_container_inspect(&format!("{object}\n"))?;
+        assert!(container.state.running);
+
+        // The startup files of the shell of a host may write before the
+        // engine does.
+        let container =
+            parse_container_inspect(&format!("\nWelcome back!\n[tip] Run updates\n{object}\n"))?;
+        assert!(container.state.running);
+        assert_eq!(
+            container.config.labels.unwrap_or_default()["devcontainer.local_folder"],
+            "/home/me/project"
+        );
+
+        let list = "[\n     {\n          \"State\": {\n               \"Running\": false\n          },\n          \"Config\": {}\n     }\n]\n";
+        let container = parse_container_inspect(list)?;
+        assert!(!container.state.running);
+
+        let error = parse_container_inspect("\nWelcome back!\n")
+            .err()
+            .context("output without a container")?;
+        assert!(format!("{error:#}").contains("Welcome back!"), "{error:#}");
+        Ok(())
+    }
 
     #[test]
     fn redacts_forwarded_env() {
