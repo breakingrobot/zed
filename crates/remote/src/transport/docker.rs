@@ -106,6 +106,9 @@ fn docker_command_template(
     interactive: Interactive,
 ) -> Result<CommandTemplate> {
     match host {
+        Some(host) if interactive == Interactive::No => {
+            host.build_piped_command(docker_cli.to_string(), &args)
+        }
         Some(host) => host.build_command(
             Some(docker_cli.to_string()),
             &args,
