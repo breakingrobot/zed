@@ -62,6 +62,7 @@ use workspace::{
 use zed_actions::{
     ForwardPort, OpenAttachedContainerConfiguration, OpenDevContainerConfiguration, OpenRemote,
     RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
+    SwitchDevContainer,
 };
 
 pub use onboarding_banner::restore_banner;
@@ -1743,6 +1744,7 @@ fn dev_container_menu(
                     "Rebuild Dev Container Without Cache",
                     RebuildDevContainerWithoutCache.boxed_clone(),
                 )
+                .action("Switch Dev Container…", SwitchDevContainer.boxed_clone())
                 .separator()
         })
         .action("Forward Port…", ForwardPort.boxed_clone())
