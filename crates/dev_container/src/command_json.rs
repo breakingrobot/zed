@@ -122,7 +122,7 @@ async fn read_logged(stream: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, 
 }
 
 /// The program of `command` and its first argument, such as `docker build`.
-fn describe_command(command: &Command) -> String {
+pub(crate) fn describe_command(command: &Command) -> String {
     let program = Path::new(command.get_program())
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

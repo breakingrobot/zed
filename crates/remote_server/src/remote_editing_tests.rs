@@ -4778,11 +4778,11 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
     .await;
     let engine_directory = tempfile::tempdir().unwrap();
     let engine = engine_directory.path().join("docker");
-    // The image is there, no container is, and what would start one fails
+    // Neither the image nor a container is there, and pulling the image fails
     // after writing some output.
     std::fs::write(
         &engine,
-        "#!/bin/sh\ncase \"$1\" in\ninspect) echo '[{\"Id\":\"sha256:1\",\"Config\":{\"User\":\"root\",\"Env\":[],\"Labels\":null}}]' ;;\nbuild|buildx|pull|run|create) echo \"engine output of $1\"; exit 1 ;;\nesac\nexit 0\n",
+        "#!/bin/sh\ncase \"$1\" in\nbuild|buildx|pull|run|create) echo \"engine output of $1\"; exit 1 ;;\nesac\nexit 0\n",
     )
     .unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4822,7 +4822,7 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
     }
 
     assert!(
-        String::from_utf8_lossy(&log_output).contains("engine output of"),
+        String::from_utf8_lossy(&log_output).contains("engine output of pull"),
         "{}",
         String::from_utf8_lossy(&log_output)
     );
