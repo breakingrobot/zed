@@ -39,7 +39,7 @@ Creating a dev container runs commands of the project on your machine, such as i
 
 ### Creation log
 
-While Zed creates a dev container, select "Show Log" to follow the output of the commands it runs, such as the build of the image and the lifecycle commands. Closing the dialog, with "Show Log" or {#kb menu::Cancel}, does not stop the creation: a notification shows that it goes on, and Zed opens the container once it is ready. Run {#action projects::ShowDevContainerLog} from the command palette to open the log of the last dev container created on your machine. Only the program and its first argument are written of the commands run on your machine, as their other arguments can hold the values of secrets.
+While Zed creates a dev container, select "Show Log" to follow the output of the commands it runs, such as the build of the image and the lifecycle commands. Closing the dialog, with "Show Log" or {#kb menu::Cancel}, does not stop the creation: a notification shows that it goes on, and Zed opens the container once it is ready. Run {#action projects::ShowDevContainerLog} from the command palette to open the log of the last dev container created on your machine. The log of a dev container created on an SSH host or in a WSL distribution holds the output of the commands that machine runs as well. Only the program and its first argument are written of the commands run on your machine, as their other arguments can hold the values of secrets.
 
 ## Dev containers on a remote machine or in WSL
 

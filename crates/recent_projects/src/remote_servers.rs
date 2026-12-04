@@ -2446,12 +2446,12 @@ impl RemoteServerProjects {
                 context.project_directory.display()
             ),
             Some(host) => format!(
-                "Creating the dev container of {} on {}. The output of its commands is in the log of Zed on that machine.",
+                "Creating the dev container of {} on {}",
                 context.project_directory.display(),
                 host.options.connection_options().display_name()
             ),
         };
-        dev_container::start_creation_log(&log_header).log_err();
+        dev_container::start_creation_log(&log_header, None).log_err();
 
         // The lifecycle commands run on a container whose engine is on this
         // machine; for one on a remote host, that host runs them.
@@ -2479,6 +2479,7 @@ impl RemoteServerProjects {
             let host = context.host.as_ref().map(|host| host.options.clone());
 
             let creation = start_dev_container_with_config(context, config, environment).await;
+            dev_container::finish_creation_log();
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.dismiss_notification(&dev_container_creation_notification_id(), cx);

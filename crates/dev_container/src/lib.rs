@@ -16,7 +16,7 @@ use util::shell::Shell;
 
 mod attached_container;
 mod command_json;
-pub use command_json::{creation_log_path, start_creation_log};
+pub use command_json::{creation_log_path, finish_creation_log, start_creation_log};
 mod devcontainer_api;
 mod devcontainer_json;
 mod devcontainer_manifest;

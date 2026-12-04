@@ -101,6 +101,9 @@ message StartDevContainerResponse {
   string remote_workspace_folder = 4;
   repeated string extension_ids = 5;
   map<string, string> remote_env = 6;
+  // The output of the commands run to create the container. The responses
+  // that carry it come before the one that describes the container.
+  bytes log_output = 7;
 }
 
 message ListRunningContainers {

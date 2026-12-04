@@ -14,7 +14,11 @@ use lsp::LanguageServerId;
 use extension::ExtensionHostProxy;
 use extension_host::headless_host::HeadlessExtensionStore;
 use fs::Fs;
-use futures::{channel::oneshot, stream::StreamExt as _};
+use futures::{
+    Stream,
+    channel::{mpsc, oneshot},
+    stream::StreamExt as _,
+};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, PromptLevel, Task, TaskExt};
 use http_client::HttpClient;
 use language::{Buffer, BufferEvent, LanguageRegistry, proto::serialize_operation};
@@ -322,7 +326,7 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_ping);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_processes);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_remote_profiling_data);
-        session.add_request_handler(cx.weak_entity(), Self::handle_start_dev_container);
+        session.add_entity_stream_request_handler(Self::handle_start_dev_container);
         session.add_request_handler(cx.weak_entity(), Self::handle_list_running_containers);
         session.add_request_handler(cx.weak_entity(), Self::handle_get_container_attach_target);
 
@@ -1425,11 +1429,13 @@ impl HeadlessProject {
         Ok(proto::GetProcessesResponse { processes })
     }
 
+    /// Creates the dev container, while sending the output of the commands it
+    /// runs, before the description of the container.
     async fn handle_start_dev_container(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::StartDevContainer>,
         mut cx: AsyncApp,
-    ) -> Result<proto::StartDevContainerResponse> {
+    ) -> Result<impl Stream<Item = Result<proto::StartDevContainerResponse>>> {
         let request = envelope.payload;
         let context = this.read_with(&cx, |this, cx| DevContainerContext {
             background_executor: cx.background_executor().clone(),
@@ -1468,10 +1474,33 @@ impl HeadlessProject {
             config_path: PathBuf::from(request.config_path),
         };
         let environment = context.environment(&mut cx).await;
-        let (connection, remote_workspace_folder) =
-            dev_container::start_dev_container_with_config(context, Some(config), environment)
-                .await
-                .map_err(|error| match error {
+        let (log_output_tx, log_output_rx) = mpsc::unbounded();
+        dev_container::start_creation_log(
+            &format!(
+                "Creating the dev container of {}",
+                request.project_directory
+            ),
+            Some(log_output_tx),
+        )
+        .log_err();
+        let creation = cx.spawn(async move |_| {
+            let creation =
+                dev_container::start_dev_container_with_config(context, Some(config), environment)
+                    .await;
+            // Ends the stream of the output, after which the outcome is sent.
+            dev_container::finish_creation_log();
+            creation
+        });
+
+        let log_output = log_output_rx.map(|log_output| {
+            Ok(proto::StartDevContainerResponse {
+                log_output,
+                ..proto::StartDevContainerResponse::default()
+            })
+        });
+        let outcome = futures::stream::once(async move {
+            let (connection, remote_workspace_folder) =
+                creation.await.map_err(|error| match error {
                     // The nested failure is only logged here, on a machine whose
                     // logs the user is unlikely to look at, so send it along.
                     DevContainerError::DevContainerUpFailed(details) => {
@@ -1479,15 +1508,17 @@ impl HeadlessProject {
                     }
                     error => anyhow!("{error}"),
                 })?;
-
-        Ok(proto::StartDevContainerResponse {
-            name: connection.name,
-            container_id: connection.container_id,
-            remote_user: connection.remote_user,
-            remote_workspace_folder,
-            extension_ids: connection.extension_ids,
-            remote_env: connection.remote_env.into_iter().collect(),
-        })
+            Ok(proto::StartDevContainerResponse {
+                name: connection.name,
+                container_id: connection.container_id,
+                remote_user: connection.remote_user,
+                remote_workspace_folder,
+                extension_ids: connection.extension_ids,
+                remote_env: connection.remote_env.into_iter().collect(),
+                log_output: Vec::new(),
+            })
+        });
+        Ok(log_output.chain(outcome))
     }
 
     async fn handle_list_running_containers(
