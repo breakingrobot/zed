@@ -80,6 +80,9 @@ pub struct DevContainerContext {
     /// The name or path of the Docker Compose program, when the user chose
     /// one over the `compose` command of the engine.
     pub compose: Option<String>,
+    /// Whether the git configuration of the user is copied into the
+    /// containers that have none.
+    pub copy_git_config: bool,
     pub build_mode: DevContainerBuildMode,
     pub use_buildkit: Option<bool>,
     pub dotfiles: Option<DotfilesSettings>,
@@ -173,6 +176,7 @@ impl DevContainerContext {
         let engine = settings.engine.clone();
         let use_buildkit = settings.use_buildkit;
         let compose = settings.compose.clone();
+        let copy_git_config = settings.copy_git_config;
         let dotfiles = settings.dotfiles.clone();
         let default_features = settings.default_features.clone();
         let http_client = cx.http_client().clone();
@@ -202,6 +206,7 @@ impl DevContainerContext {
             build_mode: DevContainerBuildMode::default(),
             use_buildkit,
             compose,
+            copy_git_config,
             dotfiles,
             default_features,
             fs,
@@ -329,6 +334,7 @@ struct DevContainerSettings {
     use_podman: bool,
     engine: Option<String>,
     compose: Option<String>,
+    copy_git_config: bool,
     use_buildkit: Option<bool>,
     dotfiles: Option<DotfilesSettings>,
     default_features: HashMap<String, serde_json::Value>,
@@ -351,6 +357,7 @@ impl Settings for DevContainerSettings {
             use_podman: content.remote.use_podman.unwrap_or(false),
             engine: content.remote.dev_container_engine.clone(),
             compose: content.remote.dev_container_compose.clone(),
+            copy_git_config: content.remote.dev_container_copy_git_config.unwrap_or(true),
             use_buildkit: content.remote.dev_container_use_buildkit,
             dotfiles: content
                 .remote
@@ -652,6 +659,35 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_copying_the_git_configuration_follows_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".devcontainer.json": "{}" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        let copies_git_config_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerContext::from_project(project.read(cx), cx)
+                    .map(|context| context.copy_git_config)
+            })
+        };
+
+        assert_eq!(copies_git_config_for("{}", cx), Some(true));
+        assert_eq!(
+            copies_git_config_for(r#"{ "dev_container_copy_git_config": false }"#, cx),
+            Some(false)
+        );
+    }
+
+    #[gpui::test]
     fn test_dotfiles_follow_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
@@ -798,6 +834,7 @@ mod tests {
             build_mode: Default::default(),
             use_buildkit: None,
             compose: None,
+            copy_git_config: true,
             dotfiles: None,
             default_features: Default::default(),
             fs: FakeFs::new(cx.executor()),

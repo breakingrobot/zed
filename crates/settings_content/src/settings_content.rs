@@ -1441,6 +1441,11 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: null
     pub dev_container_compose: Option<String>,
+    /// Whether to copy your `~/.gitconfig` into the dev containers that
+    /// have none, so that git knows who you are there.
+    ///
+    /// Default: true
+    pub dev_container_copy_git_config: Option<bool>,
     /// Whether to build dev container images with BuildKit.
     ///
     /// When unset, Zed auto-detects BuildKit by probing for the `buildx` CLI

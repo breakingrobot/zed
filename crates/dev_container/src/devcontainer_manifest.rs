@@ -75,6 +75,7 @@ pub(crate) struct DevContainerManifest {
     engine: Option<String>,
     lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
     workspace_volume: Option<String>,
+    copy_git_config: bool,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
 
@@ -226,6 +227,7 @@ impl DevContainerManifest {
             engine: context.engine.clone(),
             lifecycle_credentials: context.lifecycle_credentials.clone(),
             workspace_volume: context.workspace_volume.clone(),
+            copy_git_config: context.copy_git_config,
         })
     }
 
@@ -2802,6 +2804,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     /// Gives git in the container the identity of the user, unless the
     /// container has a git configuration of its own.
     async fn copy_git_config(&self, devcontainer_up: &DevContainerUp) {
+        if !self.copy_git_config {
+            return;
+        }
         let git_config_path = util::paths::home_dir().join(".gitconfig");
         if !self.fs.is_file(&git_config_path).await {
             return;
@@ -4332,6 +4337,7 @@ mod test {
             build_mode: Default::default(),
             use_buildkit: None,
             compose: None,
+            copy_git_config: true,
             dotfiles: None,
             default_features: HashMap::new(),
             fs: fs.clone(),
@@ -9395,6 +9401,41 @@ chmod +x ./install.sh
                 ]),
                 command(&["/bin/sh", "-c", "git commit --allow-empty -m first"]),
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_leaves_the_git_configuration_out_of_the_container_when_asked_to(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-no-git-config-test",
+                "image": "test_image:latest",
+                "remoteUser": "dev",
+                "onCreateCommand": "true"
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .insert_tree(
+                util::paths::home_dir(),
+                serde_json::json!({ ".gitconfig": "[user]\n\tname = Me\n" }),
+            )
+            .await;
+        devcontainer_manifest.copy_git_config = false;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands(),
+            ["'/bin/sh' '-c' 'true'"]
         );
     }
 
