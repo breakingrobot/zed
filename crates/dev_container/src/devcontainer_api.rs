@@ -530,10 +530,34 @@ pub async fn running_containers(
         .await
 }
 
-/// The dev containers of the engine of this machine, running or not.
+/// The dev containers of the machine of the engine, running or not.
 pub async fn dev_containers(
     engine: &ContainerEngine,
 ) -> Result<Vec<DevContainerSummary>, DevContainerError> {
+    if let Some(host) = &engine.host {
+        let response = host
+            .client
+            .request(proto::ListDevContainers {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        return Ok(response
+            .containers
+            .into_iter()
+            .map(|container| DevContainerSummary {
+                id: container.id,
+                name: container.name,
+                image: container.image,
+                running: container.running,
+                local_folder: container.local_folder,
+                config_file: container.config_file,
+            })
+            .collect());
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     Docker::new(&cli, SKIP_BUILDKIT_PROBE)
@@ -542,8 +566,21 @@ pub async fn dev_containers(
         .await
 }
 
-/// Stops a container of the engine of this machine.
+/// Stops a container of the machine of the engine.
 pub async fn stop_container(engine: &ContainerEngine, id: &str) -> Result<(), DevContainerError> {
+    if let Some(host) = &engine.host {
+        host.client
+            .request(proto::StopContainer {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+                container_id: id.to_string(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        return Ok(());
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     Docker::new(&cli, SKIP_BUILDKIT_PROBE)
@@ -552,9 +589,22 @@ pub async fn stop_container(engine: &ContainerEngine, id: &str) -> Result<(), De
         .await
 }
 
-/// Removes a container of the engine of this machine, stopping it first if
+/// Removes a container of the machine of the engine, stopping it first if
 /// it runs.
 pub async fn remove_container(engine: &ContainerEngine, id: &str) -> Result<(), DevContainerError> {
+    if let Some(host) = &engine.host {
+        host.client
+            .request(proto::RemoveContainer {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                use_podman: engine.use_podman,
+                engine: engine.engine.clone(),
+                container_id: id.to_string(),
+            })
+            .await
+            .map_err(|error| DevContainerError::RemoteHostFailed(format!("{error:#}")))?;
+        return Ok(());
+    }
+
     let cli = engine.cli();
     check_for_docker(&cli).await?;
     DockerClient::remove_container(&Docker::new(&cli, SKIP_BUILDKIT_PROBE).await, id).await

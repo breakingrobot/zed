@@ -443,6 +443,10 @@ messages!(
     (ListRunningContainersResponse, Background),
     (GetContainerAttachTarget, Background),
     (GetContainerAttachTargetResponse, Background),
+    (ListDevContainers, Background),
+    (ListDevContainersResponse, Background),
+    (StopContainer, Background),
+    (RemoveContainer, Background),
 );
 
 request_messages!(
@@ -687,6 +691,9 @@ request_messages!(
     (StartDevContainer, StartDevContainerResponse),
     (ListRunningContainers, ListRunningContainersResponse),
     (GetContainerAttachTarget, GetContainerAttachTargetResponse),
+    (ListDevContainers, ListDevContainersResponse),
+    (StopContainer, Ack),
+    (RemoveContainer, Ack),
 );
 
 lsp_messages!(
@@ -926,7 +933,10 @@ entity_messages!(
     GetRemoteProfilingData,
     StartDevContainer,
     ListRunningContainers,
-    GetContainerAttachTarget
+    GetContainerAttachTarget,
+    ListDevContainers,
+    StopContainer,
+    RemoveContainer
 );
 
 entity_messages!(

@@ -147,9 +147,9 @@ Zed keeps the clone in the `dev_containers/volumes` directory of its data direct
 
 ## Managing dev containers
 
-Run {#action projects::ShowDevContainers} from the command palette to list the dev containers of your machine, running or stopped, with the folder each one was created for. Select one to open its folder in it again, starting it if it is stopped. Hover over a container to stop it, or to remove it with the changes made in it; Zed asks before removing a running container.
+Run {#action projects::ShowDevContainers} from the command palette to list the dev containers of the machine of the project, running or stopped, with the folder each one was created for. Select one to open its folder in it again, starting it if it is stopped. Hover over a container to stop it, or to remove it with the changes made in it; Zed asks before removing a running container.
 
-The list holds the containers of the engine of your machine, even in the window of a dev container on an SSH host or in a WSL distribution.
+In a project opened on an SSH host or in a WSL distribution, or in the window of a dev container that runs there, the list holds the dev containers of that machine, and each one opens there.
 
 ## Editing the dev container configuration
 

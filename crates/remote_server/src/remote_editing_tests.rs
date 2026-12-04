@@ -4829,6 +4829,85 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
     assert!(matches!(outcome, Some(Err(_))), "{outcome:?}");
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_listing_stopping_and_removing_the_dev_containers_of_the_host(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine_cli = engine_directory.path().join("docker");
+    let calls = engine_directory.path().join("calls");
+    let inspected = r#"{"Id":"abc123","Name":"/vigilant_turing","State":{"Running":true},"Config":{"Image":"vsc-project-1a2b","Labels":{"devcontainer.local_folder":"/home/me/project","devcontainer.config_file":"/home/me/project/.devcontainer/devcontainer.json"}}}"#;
+    std::fs::write(
+        &engine_cli,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{calls}'\ncase \"$1\" in\nps) echo abc123 ;;\ninspect) echo '{inspected}' ;;\nesac\nexit 0\n",
+            calls = calls.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let engine = Some(engine_cli.to_string_lossy().into_owned());
+
+    let response = proto_client
+        .request(proto::ListDevContainers {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            use_podman: false,
+            engine: engine.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        response.containers,
+        [proto::DevContainerSummary {
+            id: "abc123".to_string(),
+            name: "vigilant_turing".to_string(),
+            image: "vsc-project-1a2b".to_string(),
+            running: true,
+            local_folder: "/home/me/project".to_string(),
+            config_file: Some("/home/me/project/.devcontainer/devcontainer.json".to_string()),
+        }]
+    );
+
+    proto_client
+        .request(proto::StopContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            use_podman: false,
+            engine: engine.clone(),
+            container_id: "abc123".to_string(),
+        })
+        .await
+        .unwrap();
+    proto_client
+        .request(proto::RemoveContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            use_podman: false,
+            engine,
+            container_id: "abc123".to_string(),
+        })
+        .await
+        .unwrap();
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    let calls = calls.lines().collect::<Vec<_>>();
+    assert!(calls.contains(&"stop abc123"), "{calls:?}");
+    assert!(calls.contains(&"rm -f abc123"), "{calls:?}");
+}
+
 #[gpui::test]
 async fn test_remote_archive_git_operations_are_supported(
     cx: &mut TestAppContext,
