@@ -1461,6 +1461,7 @@ impl HeadlessProject {
             environment: this.environment.downgrade(),
             host: None,
             lifecycle_credentials: None,
+            workspace_volume: None,
         });
         let config = DevContainerConfig {
             name: request.config_name,

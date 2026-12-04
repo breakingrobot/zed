@@ -87,6 +87,10 @@ pub struct DevContainerContext {
     pub host: Option<DevContainerHost>,
     pub background_executor: BackgroundExecutor,
     pub lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
+    /// The volume the project is cloned into, which is mounted at
+    /// `/workspaces` instead of the folder of the project, when the project
+    /// directory is only a copy of a repository.
+    pub workspace_volume: Option<String>,
 }
 
 /// Makes the credentials of this machine, such as its SSH agent, available to
@@ -177,6 +181,7 @@ impl DevContainerContext {
             host,
             background_executor: cx.background_executor().clone(),
             lifecycle_credentials: None,
+            workspace_volume: None,
         })
     }
 
@@ -682,6 +687,7 @@ mod tests {
             host: None,
             background_executor: cx.executor(),
             lifecycle_credentials: None,
+            workspace_volume: None,
         };
 
         let environment = context.environment(cx).await;

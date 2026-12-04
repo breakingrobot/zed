@@ -74,6 +74,7 @@ struct DevContainerManifest {
     use_podman: bool,
     engine: Option<String>,
     lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
+    workspace_volume: Option<String>,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
 
@@ -217,6 +218,7 @@ impl DevContainerManifest {
             use_podman: context.use_podman,
             engine: context.engine.clone(),
             lifecycle_credentials: context.lifecycle_credentials.clone(),
+            workspace_volume: context.workspace_volume.clone(),
         })
     }
 
@@ -1808,8 +1810,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             runtime_labels.insert(k.to_string(), escape_compose_interpolation(&v));
         }
 
-        let config_volumes: HashMap<String, DockerComposeVolume> = resources
-            .additional_mounts
+        let mut mounts = resources.additional_mounts.clone();
+        if self.workspace_volume.is_some() {
+            // Compose merges the volumes of a service by their target, so this
+            // one replaces a mount of the project folder at `/workspaces`.
+            mounts.push(self.remote_workspace_mount()?);
+        }
+
+        let config_volumes: HashMap<String, DockerComposeVolume> = mounts
             .iter()
             .filter_map(|mount| {
                 if let Some(mount_type) = &mount.mount_type
@@ -1828,7 +1836,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             })
             .collect();
 
-        let volumes: Vec<MountDefinition> = resources.additional_mounts.clone();
+        let volumes: Vec<MountDefinition> = mounts;
 
         let entrypoint = resources.entrypoint_script.map(|script| {
             vec![
@@ -2468,6 +2476,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     }
 
     fn remote_workspace_mount(&self) -> Result<MountDefinition, DevContainerError> {
+        if let Some(volume) = &self.workspace_volume {
+            return Ok(MountDefinition {
+                source: Some(volume.clone()),
+                target: DEFAULT_REMOTE_PROJECT_DIR.to_string(),
+                mount_type: Some("volume".to_string()),
+                ..Default::default()
+            });
+        }
         if let Some(mount) = &self.dev_container().workspace_mount {
             return Ok(mount.clone());
         }
@@ -2694,6 +2710,16 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 
         let devcontainer_up = self.run_dev_container(build_resources).await?;
 
+        if self.workspace_volume.is_some() {
+            self.docker_client
+                .copy_directory_into_container(
+                    &devcontainer_up.container_id,
+                    &devcontainer_up.remote_user,
+                    &self.local_project_directory,
+                    &devcontainer_up.remote_workspace_folder,
+                )
+                .await?;
+        }
         self.run_remote_scripts(&devcontainer_up, None, true)
             .await?;
 
@@ -4261,6 +4287,7 @@ mod test {
             host: None,
             background_executor: cx.executor(),
             lifecycle_credentials: None,
+            workspace_volume: None,
         };
 
         let test_dependencies = TestDependencies {
@@ -4861,6 +4888,36 @@ mod test {
             ["app"]
         );
         assert_eq!(runtime_override["services"]["app"].get("ports"), None);
+    }
+
+    #[gpui::test]
+    async fn should_mount_the_volume_of_a_cloned_repository_in_compose_override(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut devcontainer_manifest, resources) = mount_options_test_resources(cx).await;
+        devcontainer_manifest.workspace_volume = Some("project-1a2b3c".to_string());
+
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        let app_volumes = runtime_override["services"]["app"]["volumes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            app_volumes.iter().any(|volume| volume
+                == &serde_json_lenient::json!({
+                    "type": "volume",
+                    "source": "project-1a2b3c",
+                    "target": "/workspaces",
+                })),
+            "{app_volumes:?}"
+        );
+        assert_eq!(
+            runtime_override["volumes"]["project-1a2b3c"],
+            serde_json_lenient::json!({ "name": "project-1a2b3c" })
+        );
     }
 
     #[gpui::test]
@@ -8572,6 +8629,70 @@ chmod +x ./install.sh
         );
     }
 
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_a_repository_cloned_into_a_volume_is_copied_into_it_before_the_lifecycle_commands(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-volume-test",
+                "image": "test_image:latest",
+                "onCreateCommand": "npm install"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.workspace_volume = Some("project-1a2b3c".to_string());
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
+
+        let run_arguments = test_dependencies
+            .command_runner
+            .commands_by_program("docker")
+            .into_iter()
+            .find(|command| {
+                command
+                    .args
+                    .first()
+                    .is_some_and(|argument| argument == "run")
+            })
+            .expect("the container was started")
+            .args;
+        let mounts: Vec<&String> = run_arguments
+            .windows(2)
+            .filter(|pair| pair[0] == "--mount")
+            .map(|pair| &pair[1])
+            .collect();
+        assert_eq!(
+            mounts,
+            ["type=volume,source=project-1a2b3c,target=/workspaces,consistency=cached"],
+            "the volume replaces the folder of the project"
+        );
+        assert_eq!(
+            devcontainer_up.remote_workspace_folder,
+            "/workspaces/project"
+        );
+        assert_eq!(
+            *test_dependencies.docker.copied_directories.lock().unwrap(),
+            [CopiedDirectory {
+                container_id: devcontainer_up.container_id.clone(),
+                user: devcontainer_up.remote_user,
+                local_directory: PathBuf::from(TEST_PROJECT_PATH),
+                remote_directory: "/workspaces/project".to_string(),
+                commands_run_before: 0,
+            }]
+        );
+        assert_eq!(
+            test_dependencies.docker.recorded_exec_commands().len(),
+            1,
+            "the onCreateCommand runs after the copy"
+        );
+    }
+
     struct FakeLifecycleCredentials {
         requested_for: Mutex<Vec<DockerConnectionOptions>>,
     }
@@ -10305,8 +10426,19 @@ RUN echo $RUBY_VERSION2
         pub(crate) _inner_command: Command,
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct CopiedDirectory {
+        pub(crate) container_id: String,
+        pub(crate) user: String,
+        pub(crate) local_directory: PathBuf,
+        pub(crate) remote_directory: String,
+        /// How many commands had run in the container before the copy.
+        pub(crate) commands_run_before: usize,
+    }
+
     pub(crate) struct FakeDocker {
         exec_commands_recorded: Mutex<Vec<RecordedExecCommand>>,
+        copied_directories: Mutex<Vec<CopiedDirectory>>,
         engine_cli: String,
         engine_kind: EngineKind,
         running_execs: AtomicUsize,
@@ -10340,6 +10472,7 @@ RUN echo $RUBY_VERSION2
                 gpu_support: false,
                 standalone_compose: false,
                 exec_commands_recorded: Mutex::new(Vec::new()),
+                copied_directories: Mutex::new(Vec::new()),
                 running_execs: AtomicUsize::new(0),
                 most_concurrent_execs: AtomicUsize::new(0),
                 metadata_overrides: Mutex::new(HashMap::new()),
@@ -10783,6 +10916,26 @@ RUN echo $RUBY_VERSION2
             })
             .await;
             self.running_execs.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn copy_directory_into_container(
+            &self,
+            container_id: &str,
+            user: &str,
+            local_directory: &Path,
+            remote_directory: &str,
+        ) -> Result<(), DevContainerError> {
+            let commands_run_before = self.exec_commands_recorded.lock().unwrap().len();
+            self.copied_directories
+                .lock()
+                .unwrap()
+                .push(CopiedDirectory {
+                    container_id: container_id.to_string(),
+                    user: user.to_string(),
+                    local_directory: local_directory.to_path_buf(),
+                    remote_directory: remote_directory.to_string(),
+                    commands_run_before,
+                });
             Ok(())
         }
         async fn probe_user_environment(
