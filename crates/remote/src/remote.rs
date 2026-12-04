@@ -11,9 +11,9 @@ mod transport;
 pub use remote_client::OpenWslPath;
 pub use remote_client::{
     CommandTemplate, ConnectionIdentifier, ConnectionState, DetectedPort, DevContainerOrigin,
-    ForwardedPort, Interactive, PortProtocol, RemoteArch, RemoteClient, RemoteClientDelegate,
-    RemoteClientEvent, RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform,
-    connect, has_active_connection,
+    ForwardedCredentials, ForwardedPort, Interactive, PortProtocol, RemoteArch, RemoteClient,
+    RemoteClientDelegate, RemoteClientEvent, RemoteConnection, RemoteConnectionOptions, RemoteOs,
+    RemotePlatform, connect, has_active_connection,
 };
 pub use remote_identity::RemoteConnectionIdentity;
 pub use transport::docker::{DockerConnectionOptions, DockerHost};

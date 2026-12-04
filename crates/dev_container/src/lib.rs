@@ -1,12 +1,14 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use fs::Fs;
+use futures::future::BoxFuture;
 use gpui::{App, AppContext, BackgroundExecutor, WeakEntity};
 use http_client::HttpClient;
 use project::{Project, ProjectEnvironment};
-use remote::DockerHost;
+use remote::{DockerConnectionOptions, DockerHost};
 use rpc::AnyProtoClient;
 use serde::Deserialize;
 use settings::{RegisterSetting, Settings};
@@ -79,6 +81,24 @@ pub struct DevContainerContext {
     /// machine's container engine builds and runs the dev container.
     pub host: Option<DevContainerHost>,
     pub background_executor: BackgroundExecutor,
+    pub lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
+}
+
+/// Makes the credentials of this machine, such as its SSH agent, available to
+/// the lifecycle commands of a dev container, which run before the project is
+/// opened in it.
+pub trait LifecycleCredentials: Send + Sync {
+    fn forward(
+        &self,
+        container: DockerConnectionOptions,
+    ) -> BoxFuture<'static, anyhow::Result<ForwardedCredentials>>;
+}
+
+pub struct ForwardedCredentials {
+    /// The environment that points the commands at the credentials.
+    pub environment: HashMap<String, String>,
+    /// Keeps the credentials available while it is held.
+    pub forwarding: Box<dyn Any + Send>,
 }
 
 /// Whether dev containers can be started for this project: either it is local,
@@ -151,6 +171,7 @@ impl DevContainerContext {
             environment,
             host,
             background_executor: cx.background_executor().clone(),
+            lifecycle_credentials: None,
         })
     }
 
@@ -655,6 +676,7 @@ mod tests {
             environment: WeakEntity::new_invalid(),
             host: None,
             background_executor: cx.executor(),
+            lifecycle_credentials: None,
         };
 
         let environment = context.environment(cx).await;

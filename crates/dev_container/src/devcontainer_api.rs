@@ -620,7 +620,7 @@ fn expand_template_options(content: String, template_options: &HashMap<String, S
     replaced_content
 }
 
-fn get_backup_project_name(remote_workspace_folder: &str, container_id: &str) -> String {
+pub(crate) fn get_backup_project_name(remote_workspace_folder: &str, container_id: &str) -> String {
     Path::new(remote_workspace_folder)
         .file_name()
         .and_then(|name| name.to_str())

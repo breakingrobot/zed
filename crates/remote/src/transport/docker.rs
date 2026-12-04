@@ -31,9 +31,9 @@ use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, FutureExt, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    DetectedPort, DevContainerOrigin, ForwardedPort, PortProtocol, RemoteArch,
-    RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs, RemotePlatform,
-    SshConnectionOptions, WslConnectionOptions,
+    DetectedPort, DevContainerOrigin, ForwardedCredentials, ForwardedPort, PortProtocol,
+    RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
+    RemotePlatform, SshConnectionOptions, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     ssh_agent::{self, LocalAgent},
@@ -309,14 +309,14 @@ async fn relay_gpg_agent(
 struct GitCredentialForwarding {
     /// What configures git in the container to ask for them.
     environment: Vec<(String, String)>,
-    _relay: Task<()>,
+    relay: Task<()>,
 }
 
 /// The SSH agent of this machine, made available in the container.
 struct SshAgentForwarding {
     /// The socket of the agent in the container.
     socket: String,
-    _relay: Task<()>,
+    relay: Task<()>,
 }
 
 #[derive(Default)]
@@ -1050,6 +1050,18 @@ impl DockerExecConnection {
     /// find it at. The identifier keeps the socket the same when reconnecting,
     /// as the remote server keeps running with the environment it started with.
     fn forward_ssh_agent(&self, unique_identifier: &str) -> Result<Option<String>> {
+        let Some(forwarding) = self.start_ssh_agent_forwarding(unique_identifier)? else {
+            return Ok(None);
+        };
+        let socket = forwarding.socket.clone();
+        *self.ssh_agent_forwarding.lock() = Some(forwarding);
+        Ok(Some(socket))
+    }
+
+    fn start_ssh_agent_forwarding(
+        &self,
+        unique_identifier: &str,
+    ) -> Result<Option<SshAgentForwarding>> {
         let Some(agent) = self.local_ssh_agent.clone() else {
             return Ok(None);
         };
@@ -1066,11 +1078,7 @@ impl DockerExecConnection {
             let agent = agent.clone();
             smol::unblock(move || agent.exchange(&request))
         })?;
-        *self.ssh_agent_forwarding.lock() = Some(SshAgentForwarding {
-            socket: socket.clone(),
-            _relay: relay,
-        });
-        Ok(Some(socket))
+        Ok(Some(SshAgentForwarding { socket, relay }))
     }
 
     /// Has the GPG agent of this machine sign and decrypt for the programs of
@@ -1111,8 +1119,20 @@ impl DockerExecConnection {
     /// Has git in the container ask the git of this machine for credentials,
     /// and returns the environment that configures it to.
     fn forward_git_credentials(&self, unique_identifier: &str) -> Result<Vec<(String, String)>> {
-        let Some(git) = self.local_git.clone() else {
+        let Some(forwarding) = self.start_git_credential_forwarding(unique_identifier)? else {
             return Ok(Vec::new());
+        };
+        let environment = forwarding.environment.clone();
+        *self.git_credential_forwarding.lock() = Some(forwarding);
+        Ok(environment)
+    }
+
+    fn start_git_credential_forwarding(
+        &self,
+        unique_identifier: &str,
+    ) -> Result<Option<GitCredentialForwarding>> {
+        let Some(git) = self.local_git.clone() else {
+            return Ok(None);
         };
         if self
             .connection_options
@@ -1120,7 +1140,7 @@ impl DockerExecConnection {
             .contains_key("GIT_CONFIG_COUNT")
             || self.path_style() == PathStyle::Windows
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let socket = format!(
             "/tmp/zed-git-credential-{}.sock",
@@ -1155,11 +1175,7 @@ impl DockerExecConnection {
             ),
             ("GIT_CONFIG_VALUE_1".to_string(), format!("!{helper}")),
         ];
-        *self.git_credential_forwarding.lock() = Some(GitCredentialForwarding {
-            environment: environment.clone(),
-            _relay: relay,
-        });
-        Ok(environment)
+        Ok(Some(GitCredentialForwarding { environment, relay }))
     }
 
     /// Runs a subcommand of the remote server in the container that listens
@@ -1707,6 +1723,20 @@ impl RemoteConnection for DockerExecConnection {
         let mut port_forwards = self.port_forwards.lock();
         port_forwards.detected_ports_sender();
         port_forwards.detected_ports_receiver.take()
+    }
+
+    fn forward_credentials(&self, unique_identifier: &str) -> Result<ForwardedCredentials> {
+        let mut environment = Vec::new();
+        let mut forwarding = Vec::new();
+        if let Some(ssh_agent) = self.start_ssh_agent_forwarding(unique_identifier)? {
+            environment.push(("SSH_AUTH_SOCK".to_string(), ssh_agent.socket));
+            forwarding.push(ssh_agent.relay);
+        }
+        if let Some(git_credentials) = self.start_git_credential_forwarding(unique_identifier)? {
+            environment.extend(git_credentials.environment);
+            forwarding.push(git_credentials.relay);
+        }
+        Ok(ForwardedCredentials::new(environment, forwarding))
     }
 
     fn dev_container_origin(&self) -> Option<DevContainerOrigin> {
@@ -3485,6 +3515,78 @@ exit 0"#,
             );
             std::thread::yield_now();
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwards_the_credentials_of_this_machine_to_commands_run_without_the_server() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(directory.path(), "sleep 60")?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.local_ssh_agent = Some(LocalAgent::Socket(directory.path().join("agent.sock")));
+        connection.local_git = Some("git".to_string());
+
+        let credentials = connection.forward_credentials("lifecycle 1")?;
+
+        let expected_environment = [
+            ("SSH_AUTH_SOCK", "/tmp/zed-ssh-agent-lifecycle-1.sock"),
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_CONFIG_KEY_1", "credential.helper"),
+            (
+                "GIT_CONFIG_VALUE_1",
+                "!/tmp/zed/remote-server git-credential /tmp/zed-git-credential-lifecycle-1.sock",
+            ),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(credentials.environment, expected_environment);
+        let relays = [
+            "exec -u user -i container_id /tmp/zed/remote-server ssh-agent /tmp/zed-ssh-agent-lifecycle-1.sock ",
+            "exec -u user -i container_id /tmp/zed/remote-server git-credential-relay /tmp/zed-git-credential-lifecycle-1.sock ",
+        ];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            dispatcher.run_until_parked();
+            let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+                .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+                .collect::<Result<Vec<_>>>()?;
+            if relays
+                .iter()
+                .all(|relay| calls.contains(&relay.to_string()))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the relays of the credentials run: {calls:?}"
+            );
+            std::thread::yield_now();
+        }
+
+        // The terminals and the server keep their own forwarding, which lasts
+        // as long as the connection, unlike these credentials.
+        let terminal = connection.build_command(
+            None,
+            &[],
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::Yes,
+        )?;
+        assert!(
+            !terminal
+                .args
+                .iter()
+                .any(|argument| argument.contains("lifecycle-1")),
+            "{:?}",
+            terminal.args
+        );
         Ok(())
     }
 

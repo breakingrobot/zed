@@ -12,12 +12,14 @@ use regex::Regex;
 use fs::{Fs, RenameOptions};
 use gpui::BackgroundExecutor;
 use http_client::HttpClient;
+use remote::DockerConnectionOptions;
 use util::{ResultExt, command::Command, paths::normalize_path};
 
 use crate::{
     DevContainerBuildMode, DevContainerConfig, DevContainerContext, DotfilesSettings,
+    LifecycleCredentials,
     command_json::{CommandRunner, DefaultCommandRunner},
-    devcontainer_api::{DevContainerError, DevContainerUp},
+    devcontainer_api::{DevContainerError, DevContainerUp, get_backup_project_name},
     devcontainer_json::{
         ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, LifecycleHook,
         LifecycleScript, MountDefinition, deserialize_devcontainer_json,
@@ -69,6 +71,9 @@ struct DevContainerManifest {
     build_mode: DevContainerBuildMode,
     dotfiles: Option<DotfilesSettings>,
     default_features: HashMap<String, serde_json::Value>,
+    use_podman: bool,
+    engine: Option<String>,
+    lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
 }
 const DEFAULT_REMOTE_PROJECT_DIR: &str = "/workspaces";
 
@@ -209,6 +214,9 @@ impl DevContainerManifest {
             features: Vec::new(),
             dotfiles: context.dotfiles.clone(),
             default_features: context.default_features.clone(),
+            use_podman: context.use_podman,
+            engine: context.engine.clone(),
+            lifecycle_credentials: context.lifecycle_credentials.clone(),
         })
     }
 
@@ -2910,6 +2918,24 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             }
         }
 
+        let mut credentials_forwarding = None;
+        if let Some(lifecycle_credentials) = &self.lifecycle_credentials
+            && (!stages.is_empty() || !deferred_stages.is_empty())
+        {
+            match lifecycle_credentials
+                .forward(self.connection_options(devcontainer_up))
+                .await
+            {
+                Ok(credentials) => {
+                    remote_env.extend(credentials.environment);
+                    credentials_forwarding = Some(credentials.forwarding);
+                }
+                Err(error) => log::warn!(
+                    "Running lifecycle commands without the credentials of this machine: {error:#}"
+                ),
+            }
+        }
+
         let lifecycle_runner = LifecycleRunner {
             docker_client: self.docker_client.clone(),
             container_id: devcontainer_up.container_id.clone(),
@@ -2924,6 +2950,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             // often long, and some never return, like a development server.
             self.background_executor
                 .spawn(async move {
+                    let _credentials_forwarding = credentials_forwarding;
                     if let Err(error) = lifecycle_runner.run(deferred_stages).await {
                         log::error!("Dev container lifecycle command failed: {error}");
                     }
@@ -2931,6 +2958,33 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 .detach();
         }
         Ok(())
+    }
+
+    /// The options of the connection to the container that the project is
+    /// opened with.
+    pub(crate) fn connection_options(
+        &self,
+        devcontainer_up: &DevContainerUp,
+    ) -> DockerConnectionOptions {
+        DockerConnectionOptions {
+            name: self.dev_container().name.clone().unwrap_or_else(|| {
+                get_backup_project_name(
+                    &devcontainer_up.remote_workspace_folder,
+                    &devcontainer_up.container_id,
+                )
+            }),
+            container_id: devcontainer_up.container_id.clone(),
+            remote_user: devcontainer_up.remote_user.clone(),
+            upload_binary_over_docker_exec: false,
+            use_podman: self.use_podman,
+            engine: self.engine.clone(),
+            remote_env: devcontainer_up
+                .remote_env
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            host: None,
+        }
     }
 
     async fn run_initialize_commands(&self) -> Result<(), DevContainerError> {
@@ -4038,7 +4092,7 @@ fn normalize_label_path(path: &str) -> String {
 #[cfg(test)]
 mod test {
     use std::{
-        collections::HashMap,
+        collections::{BTreeMap, HashMap},
         ffi::OsStr,
         path::{Path, PathBuf},
         process::{ExitStatus, Output},
@@ -4057,6 +4111,7 @@ mod test {
 
     use async_trait::async_trait;
     use fs::{FakeFs, Fs};
+    use futures::future::BoxFuture;
     use gpui::{AppContext, TestAppContext};
     use http_client::{AsyncBody, FakeHttpClient, HttpClient};
     use indoc::indoc;
@@ -4064,13 +4119,15 @@ mod test {
         ProjectEnvironment,
         worktree_store::{WorktreeIdCounter, WorktreeStore},
     };
+    use remote::DockerConnectionOptions;
     use serde_json_lenient::Value;
     use util::{command::Command, paths::SanitizedPath};
 
     #[cfg(not(target_os = "windows"))]
     use crate::devcontainer_json::LifecycleScript;
     use crate::{
-        DevContainerBuildMode, DevContainerConfig, DevContainerContext,
+        DevContainerBuildMode, DevContainerConfig, DevContainerContext, ForwardedCredentials,
+        LifecycleCredentials,
         command_json::CommandRunner,
         devcontainer_api::{DevContainerError, DevContainerUp},
         devcontainer_json::{MountDefinition, UserEnvProbe},
@@ -4203,6 +4260,7 @@ mod test {
             environment: project_environment.downgrade(),
             host: None,
             background_executor: cx.executor(),
+            lifecycle_credentials: None,
         };
 
         let test_dependencies = TestDependencies {
@@ -8511,6 +8569,79 @@ chmod +x ./install.sh
                 .lock()
                 .unwrap(),
             [UserEnvProbe::LoginInteractiveShell]
+        );
+    }
+
+    struct FakeLifecycleCredentials {
+        requested_for: Mutex<Vec<DockerConnectionOptions>>,
+    }
+
+    impl LifecycleCredentials for FakeLifecycleCredentials {
+        fn forward(
+            &self,
+            container: DockerConnectionOptions,
+        ) -> BoxFuture<'static, anyhow::Result<ForwardedCredentials>> {
+            self.requested_for.lock().unwrap().push(container);
+            Box::pin(async {
+                Ok(ForwardedCredentials {
+                    environment: HashMap::from([(
+                        "SSH_AUTH_SOCK".to_string(),
+                        "/tmp/zed-ssh-agent-lifecycle.sock".to_string(),
+                    )]),
+                    forwarding: Box::new(()),
+                })
+            })
+        }
+    }
+
+    #[gpui::test]
+    async fn test_lifecycle_commands_can_use_the_credentials_of_this_machine(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-lifecycle-credentials-test",
+                "image": "test_image:latest",
+                "remoteEnv": { "EDITOR": "zed --wait" },
+                "onCreateCommand": "git clone git@github.com:example/private.git"
+            }"#,
+        )
+        .await
+        .unwrap();
+        let credentials = Arc::new(FakeLifecycleCredentials {
+            requested_for: Mutex::new(Vec::new()),
+        });
+        devcontainer_manifest.lifecycle_credentials = Some(credentials.clone());
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
+
+        let exec_commands = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap();
+        let environment = &exec_commands.first().expect("onCreateCommand ran").env;
+        assert_eq!(
+            environment.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/tmp/zed-ssh-agent-lifecycle.sock")
+        );
+        let requested_for = credentials.requested_for.lock().unwrap();
+        assert_eq!(
+            *requested_for,
+            [DockerConnectionOptions {
+                name: "cli-lifecycle-credentials-test".to_string(),
+                container_id: devcontainer_up.container_id.clone(),
+                remote_user: devcontainer_up.remote_user.clone(),
+                upload_binary_over_docker_exec: false,
+                use_podman: false,
+                engine: None,
+                remote_env: BTreeMap::from_iter(devcontainer_up.remote_env),
+                host: None,
+            }],
+            "the credentials come through the connection Zed then opens"
         );
     }
 

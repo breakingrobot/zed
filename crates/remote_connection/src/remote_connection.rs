@@ -632,6 +632,20 @@ pub fn connect_reusing_pool(
     })
 }
 
+/// Connects to the remote without interactive UI, or reuses the connection of
+/// the global pool to it.
+pub async fn connect_in_background(
+    connection_options: RemoteConnectionOptions,
+    cx: &mut AsyncApp,
+) -> Result<Arc<dyn remote::RemoteConnection>> {
+    remote::connect(
+        connection_options,
+        Arc::new(BackgroundRemoteClientDelegate),
+        cx,
+    )
+    .await
+}
+
 /// Delegate for remote connections that reuse an existing pooled
 /// connection. Password prompts are not expected (the SSH transport
 /// is already established), but server binary downloads are supported
