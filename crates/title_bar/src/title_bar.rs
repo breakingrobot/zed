@@ -62,6 +62,7 @@ use workspace::{
 use zed_actions::{
     ForwardPort, OpenAttachedContainerConfiguration, OpenDevContainerConfiguration, OpenRemote,
     RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
+    SwitchDevContainer,
 };
 
 pub use onboarding_banner::restore_banner;
@@ -1738,21 +1739,22 @@ fn dev_container_menu(
     ContextMenu::build(window, cx, move |menu, _, _| {
         menu.when(created_from_configuration, |menu| {
             menu.action("Reopen Folder Locally", ReopenFolderLocally.boxed_clone())
-                .action("Rebuild Container", RebuildDevContainer.boxed_clone())
+                .action("Rebuild Dev Container", RebuildDevContainer.boxed_clone())
                 .action(
-                    "Rebuild Container Without Cache",
+                    "Rebuild Dev Container Without Cache",
                     RebuildDevContainerWithoutCache.boxed_clone(),
                 )
+                .action("Switch Dev Container…", SwitchDevContainer.boxed_clone())
                 .separator()
         })
         .action("Forward Port…", ForwardPort.boxed_clone())
         .map(|menu| {
             if created_from_configuration {
                 menu.action(
-                    "Open Container Configuration",
+                    "Open Dev Container Configuration",
                     OpenDevContainerConfiguration.boxed_clone(),
                 )
-                .action("Show Container Log", ShowDevContainerLog.boxed_clone())
+                .action("Show Dev Container Log", ShowDevContainerLog.boxed_clone())
             } else {
                 menu.action(
                     "Configure Attached Container…",

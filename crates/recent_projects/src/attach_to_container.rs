@@ -23,7 +23,11 @@ use ui::{
 use util::ResultExt as _;
 use workspace::{
     ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, Workspace,
-    notifications::DetachAndPromptErr, with_active_or_new_workspace,
+    notifications::{
+        DetachAndPromptErr, NotificationId, show_app_notification,
+        simple_message_notification::MessageNotification,
+    },
+    with_active_or_new_workspace,
 };
 
 use crate::{default_open_in_new_window, open_remote_project};
@@ -44,21 +48,59 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
             window,
             cx,
         );
+        // The container of the window is the likeliest one to configure.
+        let current_container = match workspace.project().read(cx).remote_connection_options(cx) {
+            Some(RemoteConnectionOptions::Docker(options)) if purpose == Purpose::Configure => {
+                Some(options.container_id.clone())
+            }
+            _ => None,
+        };
         cx.spawn_in(window, async move |workspace, cx| {
             let Some((engine, host_client)) = engine.await else {
                 return;
             };
-            let containers = cx
-                .background_spawn({
-                    let engine = engine.clone();
-                    async move { running_containers(&engine).await }
+            // The list opens before the engine answers, which takes a while
+            // on a slow machine or over a connection.
+            let modal = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.toggle_modal(window, cx, {
+                        let engine = engine.clone();
+                        move |window, cx| {
+                            AttachToContainerModal::new(purpose, engine, host_client, window, cx)
+                        }
+                    });
+                    workspace
+                        .active_modal::<AttachToContainerModal>(cx)
+                        .map(|modal| modal.downgrade())
                 })
+                .log_err()
+                .flatten();
+            let Some(modal) = modal else {
+                return;
+            };
+            let containers = cx
+                .background_spawn(async move { running_containers(&engine).await })
                 .await;
-            let containers = match containers {
-                Ok(containers) => containers,
+            match containers {
+                Ok(mut containers) => {
+                    if let Some(current_container) = &current_container {
+                        containers.sort_by_key(|container| {
+                            !is_same_container(&container.id, current_container)
+                        });
+                    }
+                    modal
+                        .update_in(cx, |modal, window, cx| {
+                            modal.picker.update(cx, |picker, cx| {
+                                picker.delegate.containers = containers;
+                                picker.delegate.loading = false;
+                                picker.refresh(window, cx);
+                            });
+                        })
+                        .ok();
+                }
                 Err(error) => {
-                    if let Some(workspace) = workspace.upgrade() {
-                        dismiss_connection_modal(&workspace, cx);
+                    if modal.update(cx, |_, cx| cx.emit(DismissEvent)).is_err() {
+                        return;
                     }
                     cx.prompt(
                         PromptLevel::Critical,
@@ -68,26 +110,16 @@ pub(crate) fn open_attach_to_container_modal(purpose: Purpose, cx: &mut App) {
                     )
                     .await
                     .ok();
-                    return;
                 }
-            };
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        AttachToContainerModal::new(
-                            purpose,
-                            engine,
-                            host_client,
-                            containers,
-                            window,
-                            cx,
-                        )
-                    });
-                })
-                .log_err();
+            }
         })
         .detach();
     });
+}
+
+/// Engines list containers by the first characters of their ID.
+fn is_same_container(id: &str, other_id: &str) -> bool {
+    !id.is_empty() && !other_id.is_empty() && (id.starts_with(other_id) || other_id.starts_with(id))
 }
 
 /// The engine of the machine the project of the workspace lives on, with
@@ -152,7 +184,6 @@ impl AttachToContainerModal {
         purpose: Purpose,
         engine: ContainerEngine,
         host_client: Option<Entity<RemoteClient>>,
-        containers: Vec<RunningContainer>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -161,8 +192,9 @@ impl AttachToContainerModal {
             modal: cx.weak_entity(),
             engine,
             _host_client: host_client,
-            matches: containers.clone(),
-            containers,
+            containers: Vec::new(),
+            matches: Vec::new(),
+            loading: true,
             selected_index: 0,
             opens_in_new_window: default_open_in_new_window(cx),
             focus_handle: None,
@@ -200,6 +232,8 @@ struct AttachToContainerDelegate {
     _host_client: Option<Entity<RemoteClient>>,
     containers: Vec<RunningContainer>,
     matches: Vec<RunningContainer>,
+    /// Whether the engine has not answered with the containers yet.
+    loading: bool,
     selected_index: usize,
     /// Whether confirming opens a new window, and the secondary confirm
     /// reuses this one, or the other way around.
@@ -224,7 +258,9 @@ impl PickerDelegate for AttachToContainerDelegate {
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some(if self.containers.is_empty() {
+        Some(if self.loading {
+            "Listing running containers…".into()
+        } else if self.containers.is_empty() {
             "No running containers".into()
         } else {
             "No matching containers".into()
@@ -375,9 +411,15 @@ impl PickerDelegate for AttachToContainerDelegate {
                 .start_slot(Icon::new(IconName::Box).color(Color::Muted))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap_2()
-                        .child(Label::new(container.name.clone()))
-                        .child(Label::new(container.image.clone()).color(Color::Muted)),
+                        .child(Label::new(container.name.clone()).truncate())
+                        .child(
+                            Label::new(container.image.clone())
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
                 ),
         )
     }
@@ -443,31 +485,66 @@ pub(crate) async fn open_attached_container(
         // The project just opened, so this is its connection.
         let remote_connection = connect_in_background(connection_options, cx).await?;
         for port in forward_ports {
-            remote_connection.forward_port(port).await.log_err();
+            if let Err(error) = remote_connection.forward_port(port).await {
+                log::error!("Failed to forward port {port} of the attached container: {error:#}");
+                cx.update(|_, cx| {
+                    notify_of_attach_failure(
+                        format!("Failed to forward port {port} of the attached container."),
+                        cx,
+                    )
+                })?;
+            }
         }
-        cx.background_spawn(run_post_attach_commands(
+        let post_attach = cx.background_spawn(run_post_attach_commands(
             remote_connection,
             post_attach_commands,
             workspace_folder,
-        ))
+        ));
+        cx.spawn(async move |cx| {
+            let failed_commands = post_attach.await;
+            if failed_commands == 0 {
+                return;
+            }
+            cx.update(|_, cx| {
+                notify_of_attach_failure(
+                    "A postAttachCommand of the attached container failed. The Zed log has its output."
+                        .to_string(),
+                    cx,
+                )
+            })
+            .log_err();
+        })
         .detach();
     }
     anyhow::Ok(())
 }
 
+/// Tells about what the configuration of an attached container asked for and
+/// could not be done, once the project is open.
+fn notify_of_attach_failure(message: String, cx: &mut App) {
+    struct AttachedContainerFailure;
+
+    show_app_notification(
+        NotificationId::composite::<AttachedContainerFailure>(message.clone()),
+        cx,
+        move |cx| cx.new(|cx| MessageNotification::new(message.clone(), cx)),
+    );
+}
+
 /// Runs the `postAttachCommand` of the configuration of an attached
-/// container, whose named commands run in parallel.
+/// container, whose named commands run in parallel, and returns how many of
+/// them failed.
 async fn run_post_attach_commands(
     connection: Arc<dyn RemoteConnection>,
     commands: Vec<Vec<String>>,
     workspace_folder: Option<String>,
-) {
+) -> usize {
     let runs = commands.into_iter().map(|command| {
         let connection = connection.clone();
         let workspace_folder = workspace_folder.clone();
         async move {
             let Some((program, arguments)) = command.split_first() else {
-                return;
+                return true;
             };
             let template = match connection.build_command(
                 Some(program.clone()),
@@ -480,7 +557,7 @@ async fn run_post_attach_commands(
                 Ok(template) => template,
                 Err(error) => {
                     log::error!("Failed to run the postAttachCommand {command:?}: {error:#}");
-                    return;
+                    return false;
                 }
             };
             let output = util::command::new_command(&template.program)
@@ -489,18 +566,26 @@ async fn run_post_attach_commands(
                 .output()
                 .await;
             match output {
-                Ok(output) if output.status.success() => {}
-                Ok(output) => log::error!(
-                    "The postAttachCommand {command:?} failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ),
+                Ok(output) if output.status.success() => true,
+                Ok(output) => {
+                    log::error!(
+                        "The postAttachCommand {command:?} failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    false
+                }
                 Err(error) => {
-                    log::error!("Failed to run the postAttachCommand {command:?}: {error}")
+                    log::error!("Failed to run the postAttachCommand {command:?}: {error}");
+                    false
                 }
             }
         }
     });
-    futures::future::join_all(runs).await;
+    futures::future::join_all(runs)
+        .await
+        .into_iter()
+        .filter(|succeeded| !succeeded)
+        .count()
 }
 
 const DEFAULT_ATTACHED_CONTAINER_CONFIGURATION: &str = r#"// Applied when Zed attaches to {target}.

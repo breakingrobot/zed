@@ -12,6 +12,7 @@ use project::{Project, Worktree};
 use rpc::proto;
 use serde::Deserialize;
 use settings::{DevContainerConnection, infer_json_indent_size, replace_value_in_json_text};
+use util::ResultExt as _;
 use util::rel_path::RelPath;
 use walkdir::WalkDir;
 use worktree::Snapshot;
@@ -74,11 +75,12 @@ pub struct DevContainerApply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevContainerError {
     CommandFailed(String),
+    /// The container engine refused a command. Carries what it printed.
+    EngineFailed(String),
     DockerNotAvailable,
     ContainerNotValid(String),
     DevContainerTemplateApplyFailed(String),
     DevContainerScriptsFailed,
-    DevContainerUpFailed(String),
     DevContainerNotFound,
     DevContainerParseFailed,
     DevContainerValidationFailed(String),
@@ -107,10 +109,8 @@ impl Display for DevContainerError {
                     "docker image {id} did not have expected configuration for a dev container"
                 ),
                 DevContainerError::DevContainerScriptsFailed =>
-                    "lifecycle scripts could not execute for dev container".to_string(),
-                DevContainerError::DevContainerUpFailed(_) => {
-                    "DevContainer creation failed".to_string()
-                }
+                    "A lifecycle command of the dev container failed. The log has its output."
+                        .to_string(),
                 DevContainerError::DevContainerTemplateApplyFailed(_) => {
                     "DevContainer template apply failed".to_string()
                 }
@@ -120,12 +120,13 @@ impl Display for DevContainerError {
                     "Failed to parse file .devcontainer/devcontainer.json".to_string(),
                 DevContainerError::NotInValidProject => "Not within a valid project".to_string(),
                 DevContainerError::CommandFailed(program) =>
-                    format!("Failure running external program {program}"),
+                    format!("Running {program} failed. The log has its output."),
                 DevContainerError::FilesystemError =>
                     "Error downloading resources locally".to_string(),
                 DevContainerError::ResourceFetchFailed =>
                     "Failed to fetch resources from template or feature repository".to_string(),
                 DevContainerError::DevContainerValidationFailed(failure) => failure.to_string(),
+                DevContainerError::EngineFailed(message) => message.to_string(),
                 DevContainerError::MultipleMatchingContainers(ids) => format!(
                     "Multiple containers match this project's dev container labels ({}). \
                      Zed can't decide which to connect to. Stop and remove the stale one(s) with \
@@ -415,10 +416,13 @@ pub async fn start_dev_container_with_config(
 
             Ok((connection, remote_workspace_folder))
         }
-        Err(err @ DevContainerError::MultipleMatchingContainers(_)) => Err(err),
-        Err(err) => {
-            let message = format!("Failed with nested error: {:?}", err);
-            Err(DevContainerError::DevContainerUpFailed(message))
+        Err(error) => {
+            // The log is what the user is offered after a failure, and the
+            // commands that ran do not always say why the creation stopped.
+            context
+                .creation_log
+                .write(format!("\n{error}\n").as_bytes());
+            Err(error)
         }
     }
 }
@@ -436,11 +440,48 @@ async fn start_dev_container_on_host(
     context: &DevContainerContext,
     config: DevContainerConfig,
 ) -> Result<(DevContainerConnection, String), DevContainerError> {
+    let project_directory = context.project_directory.to_string_lossy().into_owned();
+    // The host carries on with a creation that is no longer waited for, such
+    // as a cancelled one, unless it is told to stop.
+    let cancel_on_host = util::defer({
+        let client = host.client.clone();
+        let project_directory = project_directory.clone();
+        move || {
+            client
+                .send(proto::CancelDevContainerCreation {
+                    project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                    project_directory,
+                })
+                .log_err();
+        }
+    });
+    let response = receive_dev_container_from_host(host, context, config, project_directory).await;
+    cancel_on_host.abort();
+    let response = response?;
+
+    let connection = DevContainerConnection {
+        name: response.name,
+        container_id: response.container_id,
+        use_podman: context.use_podman,
+        engine: context.engine.clone(),
+        remote_user: response.remote_user,
+        extension_ids: response.extension_ids,
+        remote_env: response.remote_env.into_iter().collect(),
+    };
+    Ok((connection, response.remote_workspace_folder))
+}
+
+async fn receive_dev_container_from_host(
+    host: &DevContainerHost,
+    context: &DevContainerContext,
+    config: DevContainerConfig,
+    project_directory: String,
+) -> Result<proto::StartDevContainerResponse, DevContainerError> {
     let mut responses = host
         .client
         .request_stream(proto::StartDevContainer {
             project_id: proto::REMOTE_SERVER_PROJECT_ID,
-            project_directory: context.project_directory.to_string_lossy().into_owned(),
+            project_directory,
             config_name: config.name,
             config_path: config.config_path.to_string_lossy().into_owned(),
             use_podman: context.use_podman,
@@ -448,6 +489,8 @@ async fn start_dev_container_on_host(
             engine: context.engine.clone(),
             compose: context.compose.clone(),
             copy_git_config: Some(context.copy_git_config),
+            mount_wayland_socket: Some(context.mount_wayland_socket),
+            docker_credential_helper: Some(context.docker_credential_helper),
             gpu_available: context.gpu_available,
             rebuild: context.build_mode != DevContainerBuildMode::Reuse,
             rebuild_without_cache: context.build_mode == DevContainerBuildMode::RebuildWithoutCache,
@@ -467,7 +510,7 @@ async fn start_dev_container_on_host(
         })
         .await
         .map_err(remote_host_failed)?;
-    let response = loop {
+    loop {
         let response = responses
             .next()
             .await
@@ -478,21 +521,10 @@ async fn start_dev_container_on_host(
             })?
             .map_err(remote_host_failed)?;
         if response.log_output.is_empty() {
-            break response;
+            return Ok(response);
         }
         context.creation_log.write(&response.log_output);
-    };
-
-    let connection = DevContainerConnection {
-        name: response.name,
-        container_id: response.container_id,
-        use_podman: context.use_podman,
-        engine: context.engine.clone(),
-        remote_user: response.remote_user,
-        extension_ids: response.extension_ids,
-        remote_env: response.remote_env.into_iter().collect(),
-    };
-    Ok((connection, response.remote_workspace_folder))
+    }
 }
 
 /// Attaching to a container builds nothing, so there is no need to ask the

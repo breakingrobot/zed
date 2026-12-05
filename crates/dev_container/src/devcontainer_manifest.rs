@@ -76,6 +76,8 @@ pub(crate) struct DevContainerManifest {
     lifecycle_credentials: Option<Arc<dyn LifecycleCredentials>>,
     workspace_volume: Option<String>,
     copy_git_config: bool,
+    mount_wayland_socket: bool,
+    docker_credential_helper: bool,
     gpu_available: Option<bool>,
     creation_log: CreationLog,
 }
@@ -231,6 +233,8 @@ impl DevContainerManifest {
             lifecycle_credentials: context.lifecycle_credentials.clone(),
             workspace_volume: context.workspace_volume.clone(),
             copy_git_config: context.copy_git_config,
+            mount_wayland_socket: context.mount_wayland_socket,
+            docker_credential_helper: context.docker_credential_helper,
             gpu_available: context.gpu_available,
             creation_log: context.creation_log.clone(),
         })
@@ -1176,7 +1180,34 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         extended_dockerfile
     }
 
-    fn build_merged_resources(
+    /// The Wayland socket of the machine of the engine, when it has a
+    /// Wayland session and containers are given its socket.
+    async fn wayland_socket(&self) -> Option<String> {
+        if !self.mount_wayland_socket {
+            return None;
+        }
+        let display = self
+            .local_environment
+            .get("WAYLAND_DISPLAY")
+            .filter(|display| !display.is_empty())?;
+        let socket = if display.starts_with('/') {
+            display.clone()
+        } else {
+            let runtime_directory = self
+                .local_environment
+                .get("XDG_RUNTIME_DIR")
+                .filter(|directory| !directory.is_empty())?;
+            format!("{}/{display}", runtime_directory.trim_end_matches('/'))
+        };
+        // The engine refuses to create a container with a bind mount whose
+        // source is missing, which a stale `WAYLAND_DISPLAY` would cause.
+        match self.fs.metadata(Path::new(&socket)).await {
+            Ok(Some(_)) => Some(socket),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    async fn build_merged_resources(
         &self,
         base_image: DockerInspect,
         image_tag: &str,
@@ -1309,6 +1340,26 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             }
         }
 
+        if !container_env.contains_key("WAYLAND_DISPLAY")
+            && let Some(wayland_socket) = self.wayland_socket().await
+        {
+            append_mount_with_target_override(
+                &mut mounts,
+                MountDefinition {
+                    source: Some(wayland_socket),
+                    target: CONTAINER_WAYLAND_SOCKET.to_string(),
+                    mount_type: Some("bind".to_string()),
+                    ..Default::default()
+                },
+            );
+            // Wayland clients take an absolute `WAYLAND_DISPLAY` as the path
+            // of the socket, whatever the `XDG_RUNTIME_DIR` of the container.
+            container_env.insert(
+                "WAYLAND_DISPLAY".to_string(),
+                CONTAINER_WAYLAND_SOCKET.to_string(),
+            );
+        }
+
         Ok(DockerBuildResources {
             image: base_image,
             image_tag: image_tag.to_string(),
@@ -1384,7 +1435,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 } else {
                     &base_image
                 };
-                let mut resources = self.build_merged_resources(built_docker_image, image_tag)?;
+                let mut resources = self
+                    .build_merged_resources(built_docker_image, image_tag)
+                    .await?;
                 resources.gpu = self.gpu_for_container().await;
                 Ok(DevContainerBuildResources::Docker(resources))
             }
@@ -1401,7 +1454,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     .await?;
 
                 let mut resources = self
-                    .build_merged_resources(built_docker_image, &features_build_info.image_tag)?;
+                    .build_merged_resources(built_docker_image, &features_build_info.image_tag)
+                    .await?;
                 resources.gpu = self.gpu_for_container().await;
                 Ok(DevContainerBuildResources::Docker(resources))
             }
@@ -1741,8 +1795,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             .update_remote_user_uid(built_service_image, built_service_image_tag)
             .await?;
 
-        let mut resources =
-            self.build_merged_resources(built_service_image, built_service_image_tag)?;
+        let mut resources = self
+            .build_merged_resources(built_service_image, built_service_image_tag)
+            .await?;
         resources.gpu = self.gpu_for_container().await;
 
         let runtime_override_file = self
@@ -2848,6 +2903,53 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
     }
 
+    /// Has the Docker of the container, when it has one, ask Zed for the
+    /// logins of registries, which Zed answers with those of the machine it
+    /// runs on. A container that already has a Docker configuration keeps it.
+    async fn install_docker_credential_helper(&self, devcontainer_up: &DevContainerUp) {
+        if !self.docker_credential_helper {
+            return;
+        }
+        let mut install_helper = Command::new("/bin/sh");
+        install_helper.args([
+            "-c",
+            r#"command -v docker >/dev/null 2>&1 || exit 0
+mkdir -p /usr/local/bin && printf %s "$1" > /usr/local/bin/docker-credential-zed && chmod 755 /usr/local/bin/docker-credential-zed"#,
+            "sh",
+            DOCKER_CREDENTIAL_HELPER,
+        ]);
+        let mut configure_docker = Command::new("/bin/sh");
+        configure_docker.args([
+            "-c",
+            r#"command -v docker >/dev/null 2>&1 || exit 0
+config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+[ -e "$config" ] || { mkdir -p "$(dirname "$config")" && printf %s '{"credsStore":"zed"}' > "$config"; }"#,
+        ]);
+        // Only root can add a program to the `PATH` of everyone, and the
+        // Docker configuration is the one of the user of the container.
+        for (user, command) in [
+            ("root", install_helper),
+            (devcontainer_up.remote_user.as_str(), configure_docker),
+        ] {
+            let installed = self
+                .docker_client
+                .run_docker_exec(
+                    &devcontainer_up.container_id,
+                    &devcontainer_up.remote_workspace_folder,
+                    user,
+                    &HashMap::default(),
+                    command,
+                )
+                .await;
+            if let Err(error) = installed {
+                log::warn!(
+                    "Failed to install the Docker credential helper in the dev container: {error}"
+                );
+                return;
+            }
+        }
+    }
+
     async fn run_remote_scripts(
         &self,
         devcontainer_up: &DevContainerUp,
@@ -2855,6 +2957,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         container_started: bool,
     ) -> Result<(), DevContainerError> {
         self.copy_git_config(devcontainer_up).await;
+        self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
         if existing_container.is_none() {
@@ -3392,6 +3495,19 @@ pub(crate) async fn spawn_dev_container(
 
     devcontainer_manifest.up().await
 }
+
+const CONTAINER_WAYLAND_SOCKET: &str = "/tmp/zed-wayland.sock";
+
+/// The credential helper of the container. Zed tells the programs it starts
+/// there where its remote server is; for the others, Docker goes on without
+/// a login when told there is none.
+const DOCKER_CREDENTIAL_HELPER: &str = r#"#!/bin/sh
+if [ -x "$ZED_DOCKER_CREDENTIAL_SERVER" ]; then
+    exec "$ZED_DOCKER_CREDENTIAL_SERVER" docker-credential "$@"
+fi
+echo "credentials not found in native keychain"
+exit 1
+"#;
 
 #[derive(Debug)]
 struct DockerBuildResources {
@@ -4349,6 +4465,8 @@ mod test {
             use_buildkit: None,
             compose: None,
             copy_git_config: true,
+            mount_wayland_socket: false,
+            docker_credential_helper: false,
             gpu_available: None,
             creation_log: Default::default(),
             dotfiles: None,
@@ -4736,6 +4854,7 @@ mod test {
 
         let resources = devcontainer_manifest
             .build_merged_resources(base_image, "mcr.microsoft.com/devcontainers/base:ubuntu")
+            .await
             .unwrap();
         assert!(
             resources.entrypoint_script.is_none(),
@@ -4803,6 +4922,7 @@ mod test {
 
         let resources = devcontainer_manifest
             .build_merged_resources(base_image, "mcr.microsoft.com/devcontainers/base:ubuntu")
+            .await
             .unwrap();
 
         assert_eq!(
@@ -4878,6 +4998,7 @@ mod test {
         };
         let resources = devcontainer_manifest
             .build_merged_resources(base_image, "mcr.microsoft.com/devcontainers/base:ubuntu")
+            .await
             .unwrap();
         (devcontainer_manifest, resources)
     }
@@ -9449,6 +9570,188 @@ chmod +x ./install.sh
         assert_eq!(
             test_dependencies.docker.recorded_exec_commands(),
             ["'/bin/sh' '-c' 'true'"]
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_installs_a_docker_credential_helper_in_the_container(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let executed_for = async |docker_credential_helper: bool, cx: &mut TestAppContext| {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_default_devcontainer_manifest(
+                    cx,
+                    r#"{
+                    "name": "cli-docker-credential-test",
+                    "image": "test_image:latest",
+                    "remoteUser": "dev"
+                }"#,
+                )
+                .await
+                .unwrap();
+            devcontainer_manifest.docker_credential_helper = docker_credential_helper;
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+            cx.run_until_parked();
+
+            test_dependencies
+                .docker
+                .exec_commands_recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|exec| {
+                    let arguments = exec
+                        ._inner_command
+                        .get_args()
+                        .map(|argument| argument.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                    (exec._user.clone(), arguments.join("\n"))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let executed = executed_for(true, cx).await;
+        let users: Vec<&str> = executed.iter().map(|(user, _)| user.as_str()).collect();
+        // Only root can add a program to the `PATH` of everyone, and the
+        // Docker configuration is the one of the user of the container.
+        assert_eq!(users, ["root", "dev"]);
+        assert!(
+            executed[0]
+                .1
+                .contains("/usr/local/bin/docker-credential-zed"),
+            "{executed:?}"
+        );
+        assert!(
+            executed[1].1.contains(r#"{"credsStore":"zed"}"#),
+            "{executed:?}"
+        );
+
+        assert_eq!(executed_for(false, cx).await, []);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_mounts_the_wayland_socket_of_the_machine_into_the_container(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let run_arguments_for = async |environment: &[(&str, &str)],
+                                       container_env: &str,
+                                       mount_wayland_socket: bool,
+                                       cx: &mut TestAppContext| {
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree("/run/user/1000", serde_json::json!({ "wayland-1": "" }))
+                .await;
+            let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+                cx,
+                fs,
+                fake_http_client(),
+                Arc::new(FakeDocker::new()),
+                Arc::new(TestCommandRunner::new()),
+                environment
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                &format!(
+                    r#"{{
+                        "name": "cli-wayland-test",
+                        "image": "test_image:latest",
+                        "containerEnv": {container_env}
+                    }}"#
+                ),
+            )
+            .await
+            .unwrap();
+            devcontainer_manifest.mount_wayland_socket = mount_wayland_socket;
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+            cx.run_until_parked();
+
+            test_dependencies
+                .command_runner
+                .commands_by_program("docker")
+                .into_iter()
+                .find(|command| {
+                    command
+                        .args
+                        .first()
+                        .is_some_and(|argument| argument == "run")
+                })
+                .expect("docker run command recorded")
+                .args
+        };
+        let socket_mount =
+            "type=bind,source=/run/user/1000/wayland-1,target=/tmp/zed-wayland.sock,consistency=cached"
+                .to_string();
+        let socket_variable = "WAYLAND_DISPLAY=/tmp/zed-wayland.sock".to_string();
+        let wayland_session = [
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ];
+
+        let run_arguments = run_arguments_for(&wayland_session, "{}", true, cx).await;
+        assert!(run_arguments.contains(&socket_mount), "{run_arguments:?}");
+        assert!(
+            run_arguments.contains(&socket_variable),
+            "{run_arguments:?}"
+        );
+
+        let run_arguments = run_arguments_for(
+            &[("WAYLAND_DISPLAY", "/run/user/1000/wayland-1")],
+            "{}",
+            true,
+            cx,
+        )
+        .await;
+        assert!(run_arguments.contains(&socket_mount), "{run_arguments:?}");
+
+        let run_arguments = run_arguments_for(&wayland_session, "{}", false, cx).await;
+        assert!(!run_arguments.contains(&socket_mount), "{run_arguments:?}");
+        assert!(
+            !run_arguments.contains(&socket_variable),
+            "{run_arguments:?}"
+        );
+
+        let run_arguments =
+            run_arguments_for(&[("XDG_RUNTIME_DIR", "/run/user/1000")], "{}", true, cx).await;
+        assert!(
+            !run_arguments
+                .iter()
+                .any(|argument| argument.contains("wayland")),
+            "{run_arguments:?}"
+        );
+
+        // The session of the variable is gone, and its socket with it.
+        let run_arguments = run_arguments_for(
+            &[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ],
+            "{}",
+            true,
+            cx,
+        )
+        .await;
+        assert!(
+            !run_arguments
+                .iter()
+                .any(|argument| argument.contains("wayland")),
+            "{run_arguments:?}"
+        );
+
+        // A configuration that sets up Wayland itself is left alone.
+        let run_arguments = run_arguments_for(
+            &wayland_session,
+            r#"{ "WAYLAND_DISPLAY": "wayland-7" }"#,
+            true,
+            cx,
+        )
+        .await;
+        assert!(!run_arguments.contains(&socket_mount), "{run_arguments:?}");
+        assert!(
+            run_arguments.contains(&"WAYLAND_DISPLAY=wayland-7".to_string()),
+            "{run_arguments:?}"
         );
     }
 

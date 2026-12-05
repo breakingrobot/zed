@@ -83,6 +83,12 @@ pub struct DevContainerContext {
     /// Whether the git configuration of the user is copied into the
     /// containers that have none.
     pub copy_git_config: bool,
+    /// Whether the Wayland socket of the machine of the engine is mounted
+    /// into the containers.
+    pub mount_wayland_socket: bool,
+    /// Whether the Docker of the containers is set up to ask for the logins
+    /// of the machine Zed runs on.
+    pub docker_credential_helper: bool,
     /// Whether the machine has GPUs to give to the container. The engine is
     /// asked when this is unset.
     pub gpu_available: Option<bool>,
@@ -191,6 +197,8 @@ impl DevContainerContext {
         let use_buildkit = settings.use_buildkit;
         let compose = settings.compose.clone();
         let copy_git_config = settings.copy_git_config;
+        let mount_wayland_socket = settings.mount_wayland_socket;
+        let docker_credential_helper = settings.docker_credential_helper;
         let gpu_available = settings.gpu_available;
         let dotfiles = settings.dotfiles.clone();
         let default_features = settings.default_features.clone();
@@ -222,6 +230,8 @@ impl DevContainerContext {
             use_buildkit,
             compose,
             copy_git_config,
+            mount_wayland_socket,
+            docker_credential_helper,
             gpu_available,
             creation_log: CreationLog::default(),
             dotfiles,
@@ -352,6 +362,8 @@ struct DevContainerSettings {
     engine: Option<String>,
     compose: Option<String>,
     copy_git_config: bool,
+    mount_wayland_socket: bool,
+    docker_credential_helper: bool,
     gpu_available: Option<bool>,
     wsl_distro: Option<String>,
     use_buildkit: Option<bool>,
@@ -384,6 +396,14 @@ impl Settings for DevContainerSettings {
                 .map(str::trim)
                 .filter(|distro| !distro.is_empty())
                 .map(str::to_string),
+            mount_wayland_socket: content
+                .remote
+                .dev_container_mount_wayland_socket
+                .unwrap_or(true),
+            docker_credential_helper: content
+                .remote
+                .dev_container_docker_credential_helper
+                .unwrap_or(true),
             gpu_available: match content
                 .remote
                 .dev_container_gpu_availability
@@ -786,6 +806,66 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_mounting_the_wayland_socket_follows_settings(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".devcontainer.json": "{}" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        let mounts_wayland_socket_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerContext::from_project(project.read(cx), cx)
+                    .map(|context| context.mount_wayland_socket)
+            })
+        };
+
+        assert_eq!(mounts_wayland_socket_for("{}", cx), Some(true));
+        assert_eq!(
+            mounts_wayland_socket_for(r#"{ "dev_container_mount_wayland_socket": false }"#, cx),
+            Some(false)
+        );
+    }
+
+    #[gpui::test]
+    async fn test_installing_the_docker_credential_helper_follows_settings(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({ ".devcontainer.json": "{}" }))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.run_until_parked();
+
+        let installs_the_helper_for = |settings: &str, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.set_user_settings(settings, cx).unwrap();
+                });
+                DevContainerContext::from_project(project.read(cx), cx)
+                    .map(|context| context.docker_credential_helper)
+            })
+        };
+
+        assert_eq!(installs_the_helper_for("{}", cx), Some(true));
+        assert_eq!(
+            installs_the_helper_for(r#"{ "dev_container_docker_credential_helper": false }"#, cx),
+            Some(false)
+        );
+    }
+
+    #[gpui::test]
     fn test_dotfiles_follow_settings(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
@@ -933,6 +1013,8 @@ mod tests {
             use_buildkit: None,
             compose: None,
             copy_git_config: true,
+            mount_wayland_socket: true,
+            docker_credential_helper: true,
             gpu_available: None,
             creation_log: Default::default(),
             dotfiles: None,

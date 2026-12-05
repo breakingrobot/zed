@@ -4831,6 +4831,79 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
 
 #[cfg(unix)]
 #[gpui::test]
+async fn test_a_dev_container_that_cannot_be_created_says_why(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".devcontainer": {
+                    "devcontainer.json": r#"{ "dockerComposeFile": "docker-compose.yml" }"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: path!("/code/project1").to_string(),
+            config_name: "default".to_string(),
+            config_path: path!("/code/project1/.devcontainer/devcontainer.json").to_string(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+
+    let mut log_output = Vec::new();
+    let mut outcome = None;
+    while let Some(response) = futures::StreamExt::next(&mut responses).await {
+        match response {
+            Ok(response) if !response.log_output.is_empty() => {
+                log_output.extend(response.log_output);
+            }
+            response => outcome = Some(response),
+        }
+    }
+
+    let reason = "must specify a connecting service for docker-compose";
+    let error = match outcome {
+        Some(Err(error)) => format!("{error:#}"),
+        outcome => panic!("the creation should fail: {outcome:?}"),
+    };
+    assert!(error.contains(reason), "{error}");
+    assert!(!error.contains("nested error"), "{error}");
+    // The log is what "Show Log" opens after a failure.
+    assert!(
+        String::from_utf8_lossy(&log_output).contains(reason),
+        "{}",
+        String::from_utf8_lossy(&log_output)
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
 async fn test_creating_two_dev_containers_at_once_streams_the_output_of_each(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
@@ -4920,6 +4993,93 @@ async fn test_creating_two_dev_containers_at_once_streams_the_output_of_each(
             && !second_output.contains("output of the first"),
         "{second_output}"
     );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_cancelling_the_creation_of_a_dev_container_stops_the_command_of_the_host(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        "/code/project1",
+        json!({
+            ".devcontainer": {
+                "devcontainer.json": r#"{ "image": "debian" }"#,
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    let pulling = engine_directory.path().join("pulling");
+    // Pulling the image never ends.
+    std::fs::write(
+        &engine,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\npull) echo $$ > '{}'; exec sleep 600 ;;\nbuild|buildx|run|create|inspect) exit 1 ;;\nesac\nexit 0\n",
+            pulling.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: "/code/project1".to_string(),
+            config_name: "default".to_string(),
+            config_path: "/code/project1/.devcontainer/devcontainer.json".to_string(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+    let process_id = loop {
+        let process_id = std::fs::read_to_string(&pulling).unwrap_or_default();
+        if process_id.ends_with('\n') {
+            break process_id.trim().to_string();
+        }
+        cx.executor()
+            .timer(std::time::Duration::from_millis(20))
+            .await;
+    };
+
+    proto_client
+        .send(proto::CancelDevContainerCreation {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: "/code/project1".to_string(),
+        })
+        .expect("the cancellation should be sent");
+
+    let mut outcome = None;
+    while let Some(response) = futures::StreamExt::next(&mut responses).await {
+        if let Err(error) = response {
+            outcome = Some(error.to_string());
+        }
+    }
+    let outcome = outcome.expect("the creation should end with an error");
+    assert!(
+        outcome.ends_with("The creation of the dev container was cancelled."),
+        "{outcome}"
+    );
+    // A killed process stays as a zombie until it is reaped.
+    let is_running = std::fs::read_to_string(format!("/proc/{process_id}/stat"))
+        .is_ok_and(|stat| !stat.contains(") Z "));
+    assert!(!is_running, "pulling the image should have been stopped");
 }
 
 #[cfg(unix)]

@@ -201,7 +201,7 @@ pub fn suggest_for_repository_configuration(
                     return;
                 };
                 let message = format!(
-                    "A Dev Container configuration is kept for the repository of {}. Would you like to re-open it in a container?",
+                    "A dev container configuration is available for {}. Would you like to reopen it in a container?",
                     worktree.read(cx).root_name_str()
                 );
                 show_suggestion(worktree_id, message.into(), &project_entity, window, cx);

@@ -91,6 +91,10 @@ message StartDevContainer {
   optional bool copy_git_config = 13;
   // Unset to ask the engine.
   optional bool gpu_available = 14;
+  // Unset by the versions that never mounted it.
+  optional bool mount_wayland_socket = 15;
+  // Unset by the versions that never installed it.
+  optional bool docker_credential_helper = 16;
 }
 
 message DevContainerDotfiles {
@@ -144,6 +148,13 @@ message DevContainerSummary {
   bool running = 4;
   string local_folder = 5;
   optional string config_file = 6;
+}
+
+// Stops the creation of the dev container of a project directory that
+// `StartDevContainer` started, which the host otherwise carries on with.
+message CancelDevContainerCreation {
+  uint64 project_id = 1;
+  string project_directory = 2;
 }
 
 message StopContainer {

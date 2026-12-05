@@ -10,17 +10,16 @@ use dev_container::{
 };
 use editor::Editor;
 use gpui::{
-    Action as _, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
-    Focusable, PromptLevel, Render, SharedString, Task, WeakEntity, Window,
+    Action as _, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
+    FocusHandle, Focusable, PromptLevel, Render, SharedString, Task, WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate};
 use remote::RemoteClient;
-use remote_connection::dismiss_connection_modal;
 use ui::{
     ActiveTheme as _, Button, ButtonCommon as _, Clickable as _, Color, Disableable as _,
     FluentBuilder as _, Icon, IconButton, IconName, IconSize, InteractiveElement as _, IntoElement,
-    Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ParentElement as _, Styled as _,
-    StyledExt as _, Toggleable as _, Tooltip, div, h_flex, rems, v_flex,
+    KeyBinding, Label, LabelCommon as _, LabelSize, ListItem, ListItemSpacing, ParentElement as _,
+    Styled as _, StyledExt as _, Toggleable as _, Tooltip, div, h_flex, rems, rems_from_px, v_flex,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -302,17 +301,51 @@ fn open_volume_picker(
 ) {
     window
         .spawn(cx, async move |cx| {
-            let volumes = cx
-                .background_spawn({
-                    let engine = engine.clone();
-                    async move { container_volumes(&engine).await }
+            // The list opens before the engine answers, which takes a while
+            // on a slow machine or over a connection.
+            let modal = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let workspace_handle = cx.weak_entity();
+                    workspace.toggle_modal(window, cx, {
+                        let engine = engine.clone();
+                        move |window, cx| {
+                            VolumePickerModal::new(
+                                workspace_handle,
+                                purpose,
+                                engine,
+                                host_client,
+                                window,
+                                cx,
+                            )
+                        }
+                    });
+                    workspace
+                        .active_modal::<VolumePickerModal>(cx)
+                        .map(|modal| modal.downgrade())
                 })
+                .log_err()
+                .flatten();
+            let Some(modal) = modal else {
+                return;
+            };
+            let volumes = cx
+                .background_spawn(async move { container_volumes(&engine).await })
                 .await;
-            let volumes = match volumes {
-                Ok(volumes) => volumes,
+            match volumes {
+                Ok(volumes) => {
+                    modal
+                        .update_in(cx, |modal, window, cx| {
+                            modal.picker.update(cx, |picker, cx| {
+                                picker.delegate.volumes = volumes;
+                                picker.delegate.loading = false;
+                                picker.refresh(window, cx);
+                            });
+                        })
+                        .ok();
+                }
                 Err(error) => {
-                    if let Some(workspace) = workspace.upgrade() {
-                        dismiss_connection_modal(&workspace, cx);
+                    if modal.update(cx, |_, cx| cx.emit(DismissEvent)).is_err() {
+                        return;
                     }
                     cx.prompt(
                         PromptLevel::Critical,
@@ -322,25 +355,8 @@ fn open_volume_picker(
                     )
                     .await
                     .ok();
-                    return;
                 }
-            };
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    let workspace_handle = cx.weak_entity();
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        VolumePickerModal::new(
-                            workspace_handle,
-                            purpose,
-                            engine,
-                            host_client,
-                            volumes,
-                            window,
-                            cx,
-                        )
-                    });
-                })
-                .ok();
+            }
         })
         .detach();
 }
@@ -355,7 +371,6 @@ impl VolumePickerModal {
         purpose: VolumePurpose,
         engine: ContainerEngine,
         host_client: Option<Entity<RemoteClient>>,
-        volumes: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -368,11 +383,16 @@ impl VolumePickerModal {
             opens_in_new_window: default_open_in_new_window(cx),
             pending_removal: None,
             confirming_removal: false,
-            matches: volumes.iter().cloned().map(VolumeMatch::Existing).collect(),
-            volumes,
+            volumes: Vec::new(),
+            matches: Vec::new(),
+            loading: true,
             selected_index: 0,
+            focus_handle: None,
         };
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        picker.update(cx, |picker, cx| {
+            picker.delegate.focus_handle = Some(picker.focus_handle(cx));
+        });
         Self { picker }
     }
 }
@@ -422,7 +442,12 @@ struct VolumePickerDelegate {
     confirming_removal: bool,
     volumes: Vec<String>,
     matches: Vec<VolumeMatch>,
+    /// Whether the engine has not answered with the volumes yet.
+    loading: bool,
     selected_index: usize,
+    /// The focus handle of the picker, which the footer cannot read from the
+    /// picker while it renders.
+    focus_handle: Option<FocusHandle>,
 }
 
 impl VolumePickerDelegate {
@@ -438,7 +463,7 @@ impl VolumePickerDelegate {
             let answer = cx.prompt(
                 PromptLevel::Warning,
                 &format!("Remove the volume {volume}?"),
-                Some("The files it holds are deleted."),
+                Some("All the files in the volume will be permanently deleted."),
                 &["Remove", "Cancel"],
             );
             let confirmed = answer.await == Ok(0);
@@ -507,12 +532,15 @@ impl PickerDelegate for VolumePickerDelegate {
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        if self.loading {
+            return Some("Listing volumes…".into());
+        }
         Some(match self.purpose {
             VolumePurpose::CloneRepository(_) if self.volumes.is_empty() => {
                 "No volumes. Enter the name of a new one.".into()
             }
             VolumePurpose::CloneRepository(_) => {
-                "A volume name starts with a letter or a digit, followed by letters, digits, _, . or -."
+                "Volume names start with a letter or a digit, and can contain letters, digits, _, . and -."
                     .into()
             }
             VolumePurpose::Explore if self.volumes.is_empty() => "No volumes".into(),
@@ -522,6 +550,62 @@ impl PickerDelegate for VolumePickerDelegate {
 
     fn match_count(&self) -> usize {
         self.matches.len()
+    }
+
+    fn render_footer(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        if self.matches.is_empty() {
+            return None;
+        }
+        let focus_handle = self.focus_handle.clone()?;
+        let (confirm_label, secondary_label) = match (&self.purpose, self.opens_in_new_window) {
+            (VolumePurpose::CloneRepository(_), _) => ("Clone into Volume", None),
+            (VolumePurpose::Explore, true) => {
+                ("Explore in New Window", Some("Explore in This Window"))
+            }
+            (VolumePurpose::Explore, false) => {
+                ("Explore in This Window", Some("Explore in New Window"))
+            }
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .gap_0p5()
+                .justify_end()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .when_some(secondary_label, |footer, secondary_label| {
+                    footer.child(
+                        Button::new("confirm-secondary", secondary_label)
+                            .key_binding(
+                                KeyBinding::for_action_in(
+                                    &menu::SecondaryConfirm,
+                                    &focus_handle,
+                                    cx,
+                                )
+                                .map(|binding| binding.size(rems_from_px(12_f32))),
+                            )
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("confirm", confirm_label)
+                        .key_binding(
+                            KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
+                                .map(|binding| binding.size(rems_from_px(12_f32))),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(menu::Confirm.boxed_clone(), cx)
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn selected_index(&self) -> usize {
@@ -543,6 +627,10 @@ impl PickerDelegate for VolumePickerDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
+        // Until the volumes are known, a name cannot be told to be a new one.
+        if self.loading {
+            return Task::ready(());
+        }
         let query = query.trim();
         let lowercase_query = query.to_lowercase();
         self.matches = self
@@ -642,7 +730,7 @@ impl PickerDelegate for VolumePickerDelegate {
         let busy = self.pending_removal.is_some();
         let (icon, label) = match self.matches.get(ix)? {
             VolumeMatch::Existing(volume) => (IconName::Box, volume.clone()),
-            VolumeMatch::New(volume) => (IconName::Plus, format!("Create Volume \"{volume}\"")),
+            VolumeMatch::New(volume) => (IconName::Plus, format!("Create Volume: \"{volume}\"")),
         };
         Some(
             ListItem::new(ix)
@@ -650,7 +738,7 @@ impl PickerDelegate for VolumePickerDelegate {
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .start_slot(Icon::new(icon).color(Color::Muted))
-                .child(Label::new(label))
+                .child(Label::new(label).truncate())
                 .when_some(removable, |this, volume| {
                     this.end_slot(
                         IconButton::new(("remove-volume", ix), IconName::Trash)
@@ -718,7 +806,7 @@ fn invalid_folder_name(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         Some("Enter the name of the folder.")
     } else if name == "." || name == ".." || name.contains(['/', '\\']) {
-        Some("A folder name cannot contain / or \\, nor be . or ..")
+        Some("Folder names can't contain / or \\, and can't be . or ..")
     } else {
         None
     }
@@ -736,7 +824,7 @@ impl Render for FolderNameModal {
             Some(error) => (error.clone(), Color::Error),
             None => (
                 format!(
-                    "The folder of /workspaces in \"{}\" to clone into.",
+                    "Folder to clone into, under /workspaces in the volume \"{}\".",
                     self.volume
                 )
                 .into(),

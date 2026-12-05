@@ -1461,6 +1461,18 @@ pub struct RemoteSettingsContent {
     ///
     /// Default: true
     pub dev_container_copy_git_config: Option<bool>,
+    /// Whether to mount the Wayland socket of the machine into the dev
+    /// containers, so that graphical applications started there show up on
+    /// your desktop.
+    ///
+    /// Default: true
+    pub dev_container_mount_wayland_socket: Option<bool>,
+    /// Whether to set up the Docker of the dev containers, when they have
+    /// one, to ask for the registry logins of your machine. A container
+    /// that already has a Docker configuration keeps it.
+    ///
+    /// Default: true
+    pub dev_container_docker_credential_helper: Option<bool>,
     /// Whether this machine has GPUs to give to the dev containers whose
     /// `hostRequirements` ask for one.
     ///

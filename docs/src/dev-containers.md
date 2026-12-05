@@ -55,9 +55,9 @@ Creating a dev container runs commands of the project on your machine, such as i
 
 ### Creation log
 
-While Zed creates a dev container, select "Show Log" to follow the output of the commands it runs, such as the build of the image and the lifecycle commands. Closing the dialog, with "Show Log" or {#kb menu::Cancel}, does not stop the creation: a notification shows that it goes on, and Zed opens the container once it is ready. Run {#action projects::ShowDevContainerLog} from the command palette to open the log of the last dev container created on your machine. The log of a dev container created on an SSH host or in a WSL distribution holds the output of the commands that machine runs as well. Only the program and its first argument are written of the commands run on your machine, as their other arguments can hold the values of secrets.
+While Zed creates a dev container, select "Show Log" to follow the output of the commands it runs, such as the build of the image and the lifecycle commands. Closing the dialog, with "Show Log" or {#kb menu::Cancel}, does not stop the creation: a notification shows that it goes on, and Zed opens the container once it is ready. To stop the creation, select "Cancel" in the dialog or in the notification: the command that is running is stopped, and what was built so far is kept for the next attempt. This also stops the command of a creation on an SSH host or in a WSL distribution. Run {#action projects::ShowDevContainerLog} from the command palette to open the log of the last dev container created on your machine. The log of a dev container created on an SSH host or in a WSL distribution holds the output of the commands that machine runs as well. Only the program and its first argument are written of the commands run on your machine, as their other arguments can hold the values of secrets.
 
-When the creation fails, the dialog shows the error. Select "Retry" to create the container again once you have fixed the cause, "Edit Configuration" to open the `devcontainer.json` it was created from, or "Show Log" to find out what went wrong. A creation that fails after its dialog was closed offers to retry or to show the log as well.
+When the creation fails, the dialog shows the error. Select "Retry" to create the container again once you have fixed the cause, "Open devcontainer.json" to open the configuration it was created from, or "Show Log" to find out what went wrong. A creation that fails after its dialog was closed offers to retry or to show the log as well.
 
 ## Dev containers on a remote machine or in WSL
 
@@ -132,7 +132,7 @@ Zed lists the containers of the engine chosen in [Container engines](#container-
 
 ### Configuring attached containers
 
-Run {#action projects::OpenAttachedContainerConfiguration} from the command palette and select a running container to configure how Zed attaches to the containers of its image, or with {#kb menu::SecondaryConfirm}, to the containers of its name. Zed creates the file in the `dev_containers` directory of its configuration directory when it does not exist yet, and applies it each time it attaches to such a container. The configuration of a container's name replaces the one of its image.
+Run {#action projects::OpenAttachedContainerConfiguration} from the command palette and select a running container to configure how Zed attaches to the containers of its image, or with {#kb menu::SecondaryConfirm}, to the containers of its name. In the window of an attached container, that container is selected. Zed creates the file in the `dev_containers` directory of its configuration directory when it does not exist yet, and applies it each time it attaches to such a container. The configuration of a container's name replaces the one of its image.
 
 The file is written like `devcontainer.json`, comments included, and supports these properties:
 
@@ -140,7 +140,7 @@ The file is written like `devcontainer.json`, comments included, and supports th
 - `remoteUser`: the user to connect as.
 - `remoteEnv`: the environment of the terminals, tasks and language servers.
 - `forwardPorts`: the ports to forward, as in [Forwarded ports](#forwarded-ports).
-- `postAttachCommand`: a command to run in the container once Zed is attached, as in [Lifecycle commands](#lifecycle-commands).
+- `postAttachCommand`: a command to run in the container once Zed is attached, as in [Lifecycle commands](#lifecycle-commands). Zed tells you when it fails, and its output is in the Zed log (`zed: open log`).
 - `customizations.zed.extensions`: the extensions to install, as in [Extensions](#extensions).
 
 Values can refer to the environment of Zed with `${localEnv:NAME}`, and to the environment the container was created with with `${containerEnv:NAME}`. Both take a default value after the name, as in `${localEnv:NAME:default}`.
@@ -195,7 +195,7 @@ Data that only lives in the removed container is lost. Volumes and the project f
 Once connected, Zed operates inside the container environment for tasks, terminals, and language servers.
 Files are linked from your workspace into the container according to the dev container specification.
 
-The name of the container in the title bar opens a menu of its commands: reopen the folder locally, rebuild the container, forward a port, open its configuration or the log of its creation. For a container Zed attached to, the menu configures the attached container instead of rebuilding it.
+The name of the container in the title bar opens a menu of its commands: reopen the folder locally, rebuild the container, switch to another of its configurations, forward a port, open its configuration or the log of its creation. For a container Zed attached to, the menu configures the attached container instead of rebuilding it.
 
 ### Forwarded ports
 
@@ -227,11 +227,25 @@ Git in the container asks the git of your machine for the credentials of the HTT
 
 Zed configures this through the environment of the terminals, the tasks and the git operations of the project (`GIT_CONFIG_COUNT` and the variables that go with it). A dev container that sets `GIT_CONFIG_COUNT` itself in `remoteEnv` keeps its own configuration.
 
+### Docker logins
+
+When the dev container has the Docker CLI, for example with the `docker-in-docker` or `docker-outside-of-docker` Feature, Docker there asks Zed for the logins of registries, and Zed answers with those of your machine: the ones `docker login` saved in its Docker configuration or in its credential helper, such as the keychain. Pulling an image of a private registry you are logged in to on your machine works in the container without logging in again.
+
+For this, Zed installs a credential helper, `docker-credential-zed`, in `/usr/local/bin` of the container and names it in the Docker configuration of the container user. A container that already has a Docker configuration keeps it. The helper only reads your logins: `docker login` in the container fails, so log in to the registry on your machine instead, or remove `credsStore` from the `~/.docker/config.json` of the container to log in there. Outside of the terminals and tasks of Zed, the helper tells Docker there is no login.
+
+Set `dev_container_docker_credential_helper` to `false` in your settings to keep Zed from setting this up.
+
 ### GPG keys
 
 To sign commits with GPG in the container, install GnuPG in it, for example with a Feature or in its Dockerfile. When both your machine and the container have GnuPG, Zed copies your public keys and their trust into the container, and has the GPG agent of your machine sign and decrypt for the programs of the container. Your private keys stay on your machine.
 
 On Windows, this works with [Gpg4win](https://www.gpg4win.org), whose `gpg` and `gpgconf` must be on the `PATH`.
+
+### Graphical applications
+
+On Linux with a Wayland session, Zed mounts the Wayland socket of the machine that runs the container engine into the container and sets `WAYLAND_DISPLAY` there, so that the graphical applications you start in the container show up on your desktop. This also applies to a WSL distribution that has WSLg. A dev container that sets `WAYLAND_DISPLAY` itself in `containerEnv` is left alone. Set `dev_container_mount_wayland_socket` to `false` in your settings to keep the socket out of the containers.
+
+The socket is mounted when the container is created, so an existing container gets it the next time it is rebuilt.
 
 ### Leaving the container
 
