@@ -3,6 +3,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use collections::HashMap;
+use regex::Regex;
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use semver::Version as SemanticVersion;
 use std::collections::{BTreeMap, BTreeSet};
@@ -538,6 +539,9 @@ struct PortForwards {
     served_locally: BTreeSet<u16>,
     /// The ports that were forwarded because a program listens on them.
     detected: BTreeSet<u16>,
+    /// The command lines of the programs that listen on ports of the
+    /// container, where they can be told.
+    listening_commands: BTreeMap<u16, String>,
     /// The ports that were opened in the browser, for those to open only once.
     opened_in_browser: BTreeSet<u16>,
     detection: Option<Task<()>>,
@@ -1529,10 +1533,8 @@ impl DockerExecConnection {
             let _process = process;
             let mut lines = futures::io::BufReader::new(output).lines();
             while let Some(Ok(line)) = lines.next().await {
-                let listening: BTreeSet<u16> = line
-                    .split_whitespace()
-                    .filter_map(|port| port.parse().ok())
-                    .collect();
+                let listening_commands = listening_commands(&line);
+                let listening: BTreeSet<u16> = listening_commands.keys().copied().collect();
                 let (closed, opened) = {
                     let mut port_forwards = port_forwards.lock();
                     let closed: Vec<u16> = port_forwards
@@ -1551,8 +1553,15 @@ impl DockerExecConnection {
                             !declared.contains(port)
                                 && !port_forwards.detected.contains(port)
                                 && !port_forwards.relayed.contains_key(port)
-                                && ports_attributes.forwards_when_detected(*port)
+                                && ports_attributes.forwards_when_detected(
+                                    *port,
+                                    listening_commands.get(port).and_then(|command| command.as_deref()),
+                                )
                         })
+                        .collect();
+                    port_forwards.listening_commands = listening_commands
+                        .iter()
+                        .filter_map(|(port, command)| Some((*port, command.clone()?)))
                         .collect();
                     // A port the user stops forwarding stays stopped until
                     // it is listened on anew.
@@ -1563,6 +1572,9 @@ impl DockerExecConnection {
                     log::info!("Port {port} of the dev container is no longer listened on");
                 }
                 for port in opened {
+                    let command = listening_commands
+                        .get(&port)
+                        .and_then(|command| command.as_deref());
                     let address = SocketAddr::from(([127, 0, 0, 1], port)).to_string();
                     let forwarded = match remote_server.command(vec![
                         "tcp".to_string(),
@@ -1572,7 +1584,7 @@ impl DockerExecConnection {
                         Ok(proxy_command) => {
                             relay_port(
                                 port,
-                                !ports_attributes.requires_local_port(port),
+                                !ports_attributes.requires_local_port(port, command),
                                 proxy_command,
                                 &port_forwards,
                                 &executor,
@@ -1589,6 +1601,7 @@ impl DockerExecConnection {
                             let detected_port = ports_attributes.describe_detected(
                                 port,
                                 local_port,
+                                command,
                                 &mut port_forwards.lock().opened_in_browser,
                             );
                             if let Some(detected_port) = detected_port {
@@ -1630,7 +1643,7 @@ impl DockerExecConnection {
             // local port.
             let may_be_served_locally = host.is_some() || self.published_ports.contains(port);
             let may_use_another_local_port =
-                !may_be_served_locally && !self.ports_attributes.requires_local_port(*port);
+                !may_be_served_locally && !self.ports_attributes.requires_local_port(*port, None);
             let forwarded = match self.port_forward_command(*port) {
                 Ok(proxy_command) => {
                     relay_port(
@@ -2020,8 +2033,12 @@ impl RemoteConnection for DockerExecConnection {
                     .iter()
                     .find(|target| target.port == port)
                     .and_then(|target| target.host.as_deref());
+                let command = port_forwards
+                    .listening_commands
+                    .get(&port)
+                    .map(|command| command.as_str());
                 self.ports_attributes
-                    .describe(service, port, local_port, relayed)
+                    .describe(service, port, local_port, relayed, command)
             })
             .collect();
         forwarded_ports.sort_by_key(|forwarded| forwarded.port);
@@ -2030,7 +2047,14 @@ impl RemoteConnection for DockerExecConnection {
 
     fn forward_port(&self, port: u16) -> futures::future::BoxFuture<'static, Result<u16>> {
         let proxy_command = self.port_forward_command(port);
-        let may_use_another_local_port = !self.ports_attributes.requires_local_port(port);
+        let may_use_another_local_port = {
+            let port_forwards = self.port_forwards.lock();
+            let command = port_forwards
+                .listening_commands
+                .get(&port)
+                .map(|command| command.as_str());
+            !self.ports_attributes.requires_local_port(port, command)
+        };
         let port_forwards = self.port_forwards.clone();
         let executor = self.executor.clone();
         async move {
@@ -2562,6 +2586,9 @@ struct PortsAttributes {
     /// Those of the ports of other services of the Docker Compose project,
     /// written `service:port`.
     by_service_ports: Vec<((String, u16), PortAttributes)>,
+    /// Those of the ports that a program whose command line matches the
+    /// pattern listens on.
+    by_commands: Vec<(Regex, PortAttributes)>,
     other: PortAttributes,
 }
 
@@ -2596,8 +2623,8 @@ impl PortsAttributes {
                     let attributes = PortAttributes::from_json(attributes);
                     let ports = match ports.rsplit_once(':') {
                         Some(("localhost", port)) => port,
-                        Some((service, port)) => {
-                            if let Ok(port) = port.trim().parse() {
+                        Some((service, port)) => match port.trim().parse() {
+                            Ok(port) => {
                                 let service_port = (service.to_string(), port);
                                 ports_attributes
                                     .by_service_ports
@@ -2605,12 +2632,26 @@ impl PortsAttributes {
                                 ports_attributes
                                     .by_service_ports
                                     .push((service_port, attributes));
+                                continue;
                             }
-                            continue;
-                        }
+                            Err(_) => ports,
+                        },
                         None => ports,
                     };
                     let Some(ports) = port_range(ports) else {
+                        // Any other key is a pattern for the command line of
+                        // the program that listens on the port.
+                        match Regex::new(ports) {
+                            Ok(pattern) => {
+                                ports_attributes
+                                    .by_commands
+                                    .retain(|(existing, _)| existing.as_str() != pattern.as_str());
+                                ports_attributes.by_commands.push((pattern, attributes));
+                            }
+                            Err(error) => {
+                                log::warn!("Ignoring the port attributes of {ports:?}: {error}")
+                            }
+                        }
                         continue;
                     };
                     ports_attributes
@@ -2630,23 +2671,31 @@ impl PortsAttributes {
         ports_attributes
     }
 
-    fn attributes(&self, port: u16) -> &PortAttributes {
+    fn attributes(&self, port: u16, command: Option<&str>) -> &PortAttributes {
         self.by_ports
             .iter()
             .find(|(ports, _)| ports.contains(&port))
-            .map_or(&self.other, |(_, attributes)| attributes)
+            .map(|(_, attributes)| attributes)
+            .or_else(|| {
+                let command = command?;
+                self.by_commands
+                    .iter()
+                    .find(|(pattern, _)| pattern.is_match(command))
+                    .map(|(_, attributes)| attributes)
+            })
+            .unwrap_or(&self.other)
     }
 
     /// Whether `onAutoForward` lets the port be forwarded once a program
     /// listens on it.
-    fn forwards_when_detected(&self, port: u16) -> bool {
-        self.attributes(port).on_detected != OnDetected::Ignore
+    fn forwards_when_detected(&self, port: u16, command: Option<&str>) -> bool {
+        self.attributes(port, command).on_detected != OnDetected::Ignore
     }
 
     /// Whether `requireLocalPort` keeps the port from being forwarded from
     /// another port of this machine.
-    fn requires_local_port(&self, port: u16) -> bool {
-        self.attributes(port).requires_local_port
+    fn requires_local_port(&self, port: u16, command: Option<&str>) -> bool {
+        self.attributes(port, command).requires_local_port
     }
 
     /// What to tell the user about a port that was forwarded because a
@@ -2655,9 +2704,10 @@ impl PortsAttributes {
         &self,
         port: u16,
         local_port: u16,
+        command: Option<&str>,
         opened_in_browser: &mut BTreeSet<u16>,
     ) -> Option<DetectedPort> {
-        let open_in_browser = match self.attributes(port).on_detected {
+        let open_in_browser = match self.attributes(port, command).on_detected {
             OnDetected::Notify => false,
             OnDetected::OpenBrowser => true,
             OnDetected::OpenBrowserOnce => {
@@ -2669,7 +2719,7 @@ impl PortsAttributes {
             OnDetected::Silent | OnDetected::Ignore => return None,
         };
         Some(DetectedPort {
-            port: self.describe(None, port, local_port, true),
+            port: self.describe(None, port, local_port, true, command),
             open_in_browser,
         })
     }
@@ -2680,6 +2730,7 @@ impl PortsAttributes {
         port: u16,
         local_port: u16,
         relayed: bool,
+        command: Option<&str>,
     ) -> ForwardedPort {
         let attributes = match service {
             Some(service) => self
@@ -2689,7 +2740,7 @@ impl PortsAttributes {
                     other_service == service && *other_port == port
                 })
                 .map_or(&self.other, |(_, attributes)| attributes),
-            None => self.attributes(port),
+            None => self.attributes(port, command),
         };
         ForwardedPort {
             port,
@@ -2723,6 +2774,22 @@ impl PortAttributes {
                 .unwrap_or(false),
         }
     }
+}
+
+/// The ports that the remote server reports as listened on, each written as
+/// the port alone or as `<port>=<command line in hexadecimal>`, with the
+/// command line of the program that listens on it when it could be told.
+fn listening_commands(line: &str) -> BTreeMap<u16, Option<String>> {
+    line.split_whitespace()
+        .filter_map(|listening| {
+            let (port, command) = match listening.split_once('=') {
+                Some((port, command)) => (port, hex::decode(command).ok()),
+                None => (listening, None),
+            };
+            let command = command.map(|command| String::from_utf8_lossy(&command).into_owned());
+            Some((port.parse().ok()?, command))
+        })
+        .collect()
 }
 
 /// The ports a key of `portsAttributes` stands for: `3000` or `8000-8999`.
@@ -4777,6 +4844,81 @@ esac"#,
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn applies_the_attributes_of_the_command_that_listens_on_a_detected_port() -> Result<()> {
+        let free_port = || -> Result<u16> {
+            Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port())
+        };
+        let (server, debugger, other) = (free_port()?, free_port()?, free_port()?);
+        let directory = tempfile::tempdir()?;
+        // "node /app/server.js" and "node --inspect /app/worker.js".
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!(
+                "case \"$*\" in *listening-ports*) echo '{server}=6e6f6465202f6170702f7365727665722e6a73 {debugger}=6e6f6465202d2d696e7370656374202f6170702f776f726b65722e6a73'; echo '{server}=6e6f6465202f6170702f7365727665722e6a73 {debugger}=6e6f6465202d2d696e7370656374202f6170702f776f726b65722e6a73 {other}'; cat > /dev/null ;; esac\nexit 0"
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.ports_attributes = PortsAttributes::from_labels(&HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            serde_json::json!([{
+                "portsAttributes": {
+                    ".+/server\\.js": { "label": "Server" },
+                    "--inspect": { "onAutoForward": "ignore" }
+                }
+            }])
+            .to_string(),
+        )]));
+        let mut detected_ports = connection
+            .detected_ports()
+            .context("the connection tells about detected ports")?;
+
+        connection.forward_detected_ports()?;
+
+        let mut detected = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !detected
+            .iter()
+            .any(|detected: &DetectedPort| detected.port.port == other)
+        {
+            dispatcher.run_until_parked();
+            match detected_ports.try_recv() {
+                Ok(port) => detected.push(port),
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the last port is forwarded"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        let labels: Vec<(u16, Option<String>)> = detected
+            .into_iter()
+            .map(|detected| (detected.port.port, detected.port.label))
+            .collect();
+        assert_eq!(
+            labels,
+            [(server, Some("Server".to_string())), (other, None)]
+        );
+        let listed: Vec<(u16, Option<String>)> = connection
+            .forwarded_ports()
+            .into_iter()
+            .map(|forwarded| (forwarded.port, forwarded.label))
+            .collect();
+        let mut expected = vec![(server, Some("Server".to_string())), (other, None)];
+        expected.sort();
+        assert_eq!(listed, expected);
+        Ok(())
+    }
+
     #[test]
     fn forwards_a_port_taken_here_from_another_local_port() -> Result<()> {
         let mut connection = connection(&[]);
@@ -4909,7 +5051,7 @@ esac"#,
         )]);
         let attributes = PortsAttributes::from_labels(&labels);
         let label =
-            |host: Option<&str>, port: u16| attributes.describe(host, port, port, true).label;
+            |host: Option<&str>, port: u16| attributes.describe(host, port, port, true, None).label;
 
         assert_eq!(label(Some("db"), 5432), Some("Database".to_string()));
         assert_eq!(label(None, 5432), Some("Local database".to_string()));
@@ -4936,7 +5078,7 @@ esac"#,
         )]);
         let attributes = PortsAttributes::from_labels(&labels);
         let described = |port: u16| {
-            let forwarded = attributes.describe(None, port, port, true);
+            let forwarded = attributes.describe(None, port, port, true, None);
             (forwarded.label, forwarded.protocol)
         };
 
@@ -4957,7 +5099,7 @@ esac"#,
             (Some("Other".to_string()), PortProtocol::Http)
         );
         assert_eq!(
-            PortsAttributes::default().describe(None, 5432, 5432, false),
+            PortsAttributes::default().describe(None, 5432, 5432, false, None),
             ForwardedPort {
                 port: 5432,
                 local_port: 5432,

@@ -27,9 +27,11 @@ collections.workspace = true
 fs = { workspace = true, optional = true }
 futures.workspace = true
 gpui.workspace = true
+hex.workspace = true
 log = { workspace = true, features = ["kv_unstable_std"] }
 parking_lot.workspace = true
 paths.workspace = true
+regex.workspace = true
 release_channel.workspace = true
 rpc = { workspace = true, features = ["gpui"] }
 schemars.workspace = true
