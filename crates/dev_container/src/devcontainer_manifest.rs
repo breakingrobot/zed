@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Debug,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -8,6 +8,7 @@ use std::{
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use regex::Regex;
+use sha2::{Digest as _, Sha256};
 
 use fs::{Fs, RenameOptions};
 use gpui::BackgroundExecutor;
@@ -240,17 +241,29 @@ impl DevContainerManifest {
         })
     }
 
+    /// The identifier that the Dev Containers CLI gives the container of
+    /// these labels, so that what is named after it, like a volume, is the
+    /// same with both tools: the SHA-256 of the labels as JSON, sorted by
+    /// name, written as one number in base 32.
     fn devcontainer_id(&self) -> String {
-        let mut labels = self.identifying_labels();
-        labels.sort_by_key(|(key, _)| *key);
+        let labels: BTreeMap<&str, String> = self.identifying_labels().into_iter().collect();
+        let labels = serde_json_lenient::to_string(&labels).unwrap_or_default();
+        let digest = Sha256::digest(labels.as_bytes());
 
-        let mut hasher = DefaultHasher::new();
-        for (key, value) in &labels {
-            key.hash(&mut hasher);
-            value.hash(&mut hasher);
+        // 256 bits make 52 digits of 5 bits once 4 zero bits lead them.
+        let mut id = String::with_capacity(52);
+        let mut pending = 0u32;
+        let mut pending_bits = 4;
+        for byte in digest {
+            pending = (pending << 8) | u32::from(byte);
+            pending_bits += 8;
+            while pending_bits >= 5 {
+                pending_bits -= 5;
+                id.extend(char::from_digit((pending >> pending_bits) & 31, 32));
+            }
+            pending &= (1 << pending_bits) - 1;
         }
-
-        format!("{:016x}", hasher.finish())
+        id
     }
 
     fn identifying_labels(&self) -> Vec<(&str, String)> {
@@ -5976,6 +5989,13 @@ mod test {
 
         // ${devcontainerId}
         let devcontainer_id = devcontainer_manifest.devcontainer_id();
+        // What the Dev Containers CLI computes for this folder and this
+        // configuration file, so that both tools name the same volumes.
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            devcontainer_id,
+            "1e5jbac1rssfqal2a6d6sgbn6phc23i7nvg0n8f8eo7kg9p2gsur"
+        );
         assert_eq!(
             variable_replaced_devcontainer.name,
             Some(format!("myDevContainer-{devcontainer_id}"))
@@ -7374,11 +7394,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         assert!(!runtime_config.services.contains_key("db"));
         assert!(app_service.ports.is_empty());
 
-        assert!(
-            runtime_config
-                .volumes
-                .contains_key("dind-var-lib-docker-42dad4b4ca7b8ced")
-        )
+        assert!(runtime_config.volumes.contains_key(
+            "dind-var-lib-docker-1e5jbac1rssfqal2a6d6sgbn6phc23i7nvg0n8f8eo7kg9p2gsur"
+        ))
     }
 
     #[gpui::test]
