@@ -2595,9 +2595,9 @@ struct PortsAttributes {
 #[derive(Clone, Debug, Default)]
 struct PortAttributes {
     label: Option<String>,
-    protocol: PortProtocol,
-    on_detected: OnDetected,
-    requires_local_port: bool,
+    protocol: Option<PortProtocol>,
+    on_detected: Option<OnDetected>,
+    requires_local_port: Option<bool>,
 }
 
 /// The `onAutoForward` of a port: what happens once a program listens on it.
@@ -2664,38 +2664,57 @@ impl PortsAttributes {
                 ports_attributes.other = PortAttributes::from_json(other);
             }
         }
-        // A single port is more specific than a range that contains it.
+        // The port itself comes before the ranges that contain it, which
+        // come in the order of their first port, as in VS Code.
         ports_attributes
             .by_ports
-            .sort_by_key(|(ports, _)| ports.end() - ports.start());
+            .sort_by_key(|(ports, _)| (ports.start() != ports.end(), *ports.start()));
         ports_attributes
     }
 
-    fn attributes(&self, port: u16, command: Option<&str>) -> &PortAttributes {
-        self.by_ports
+    /// The attributes of a port, each taken from the first of the port
+    /// itself, the ranges that contain it and the patterns that match the
+    /// command of its program to give it. `otherPortsAttributes` only apply
+    /// to a port that none of them gives an attribute to.
+    fn attributes(&self, port: u16, command: Option<&str>) -> PortAttributes {
+        let by_ports = self
+            .by_ports
             .iter()
-            .find(|(ports, _)| ports.contains(&port))
-            .map(|(_, attributes)| attributes)
-            .or_else(|| {
-                let command = command?;
-                self.by_commands
-                    .iter()
-                    .find(|(pattern, _)| pattern.is_match(command))
-                    .map(|(_, attributes)| attributes)
-            })
-            .unwrap_or(&self.other)
+            .filter(|(ports, _)| ports.contains(&port))
+            .map(|(_, attributes)| attributes);
+        let by_commands = self
+            .by_commands
+            .iter()
+            .filter(|(pattern, _)| command.is_some_and(|command| pattern.is_match(command)))
+            .map(|(_, attributes)| attributes);
+        let mut merged = PortAttributes::default();
+        for attributes in by_ports.chain(by_commands) {
+            merged.label = merged.label.or_else(|| attributes.label.clone());
+            merged.protocol = merged.protocol.or(attributes.protocol);
+            merged.on_detected = merged.on_detected.or(attributes.on_detected);
+            merged.requires_local_port = merged
+                .requires_local_port
+                .or(attributes.requires_local_port);
+        }
+        if merged.is_empty() {
+            self.other.clone()
+        } else {
+            merged
+        }
     }
 
     /// Whether `onAutoForward` lets the port be forwarded once a program
     /// listens on it.
     fn forwards_when_detected(&self, port: u16, command: Option<&str>) -> bool {
-        self.attributes(port, command).on_detected != OnDetected::Ignore
+        self.attributes(port, command).on_detected() != OnDetected::Ignore
     }
 
     /// Whether `requireLocalPort` keeps the port from being forwarded from
     /// another port of this machine.
     fn requires_local_port(&self, port: u16, command: Option<&str>) -> bool {
-        self.attributes(port, command).requires_local_port
+        self.attributes(port, command)
+            .requires_local_port
+            .unwrap_or(false)
     }
 
     /// What to tell the user about a port that was forwarded because a
@@ -2707,7 +2726,7 @@ impl PortsAttributes {
         command: Option<&str>,
         opened_in_browser: &mut BTreeSet<u16>,
     ) -> Option<DetectedPort> {
-        let open_in_browser = match self.attributes(port, command).on_detected {
+        let open_in_browser = match self.attributes(port, command).on_detected() {
             OnDetected::Notify => false,
             OnDetected::OpenBrowser => true,
             OnDetected::OpenBrowserOnce => {
@@ -2739,15 +2758,15 @@ impl PortsAttributes {
                 .find(|((other_service, other_port), _)| {
                     other_service == service && *other_port == port
                 })
-                .map_or(&self.other, |(_, attributes)| attributes),
+                .map_or_else(|| self.other.clone(), |(_, attributes)| attributes.clone()),
             None => self.attributes(port, command),
         };
         ForwardedPort {
             port,
             local_port,
             relayed,
-            label: attributes.label.clone(),
-            protocol: attributes.protocol,
+            protocol: attributes.protocol.unwrap_or_default(),
+            label: attributes.label,
         }
     }
 }
@@ -2758,21 +2777,33 @@ impl PortAttributes {
         Self {
             label: text("label").map(String::from),
             protocol: match text("protocol") {
-                Some("https") => PortProtocol::Https,
-                _ => PortProtocol::Http,
+                Some("https") => Some(PortProtocol::Https),
+                Some("http") => Some(PortProtocol::Http),
+                _ => None,
             },
             on_detected: match text("onAutoForward") {
-                Some("openBrowser" | "openPreview") => OnDetected::OpenBrowser,
-                Some("openBrowserOnce") => OnDetected::OpenBrowserOnce,
-                Some("silent") => OnDetected::Silent,
-                Some("ignore") => OnDetected::Ignore,
-                _ => OnDetected::Notify,
+                Some("notify") => Some(OnDetected::Notify),
+                Some("openBrowser" | "openPreview") => Some(OnDetected::OpenBrowser),
+                Some("openBrowserOnce") => Some(OnDetected::OpenBrowserOnce),
+                Some("silent") => Some(OnDetected::Silent),
+                Some("ignore") => Some(OnDetected::Ignore),
+                _ => None,
             },
             requires_local_port: attributes
                 .get("requireLocalPort")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false),
+                .and_then(|value| value.as_bool()),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.label.is_none()
+            && self.protocol.is_none()
+            && self.on_detected.is_none()
+            && self.requires_local_port.is_none()
+    }
+
+    fn on_detected(&self) -> OnDetected {
+        self.on_detected.unwrap_or_default()
     }
 }
 
@@ -5057,6 +5088,40 @@ esac"#,
         assert_eq!(label(None, 5432), Some("Local database".to_string()));
         assert_eq!(label(None, 3000), Some("App".to_string()));
         assert_eq!(label(Some("cache"), 5432), None);
+    }
+
+    #[test]
+    fn completes_the_attributes_of_a_port_with_those_of_its_range_and_of_its_command() {
+        let labels = HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            r#"[{
+                "portsAttributes": {
+                    "8080": { "label": "API" },
+                    "8000-8999": { "label": "Services", "protocol": "https" },
+                    "8050-8100": { "label": "Narrow", "onAutoForward": "ignore" },
+                    "node": { "label": "Node", "requireLocalPort": true }
+                },
+                "otherPortsAttributes": { "label": "Other", "requireLocalPort": true }
+            }]"#
+            .to_string(),
+        )]);
+        let attributes = PortsAttributes::from_labels(&labels);
+        let command = Some("node /app/server.js");
+
+        let api = attributes.describe(None, 8080, 8080, true, command);
+        assert_eq!(api.label, Some("API".to_string()));
+        assert_eq!(api.protocol, PortProtocol::Https);
+        assert!(!attributes.forwards_when_detected(8080, command));
+        assert!(attributes.requires_local_port(8080, command));
+
+        let service = attributes.describe(None, 8001, 8001, true, None);
+        assert_eq!(service.label, Some("Services".to_string()));
+        assert!(attributes.forwards_when_detected(8001, None));
+        assert!(!attributes.requires_local_port(8001, None));
+
+        let other = attributes.describe(None, 9000, 9000, true, None);
+        assert_eq!(other.label, Some("Other".to_string()));
+        assert!(attributes.requires_local_port(9000, None));
     }
 
     #[test]

@@ -201,7 +201,7 @@ The name of the container in the title bar opens a menu of its commands: reopen 
 
 The ports listed in `forwardPorts` are reachable on `localhost` of the machine Zed runs on, wherever the container engine runs: on that machine, on a remote machine or in WSL.
 Zed listens on the same local port and relays each connection into the container. When another program of your machine already listens on that port, Zed listens on another free port instead, which the list of forwarded ports and the notifications show; set `requireLocalPort` to `true` for the port in `portsAttributes` to have it forwarded on its own port only. A port that the container engine publishes on the same port of your machine is left to the engine, as is a port of another Docker Compose service.
-Zed listens on `localhost` only and does not publish these ports with the container engine, so they are not reachable from other machines. To publish a port on every interface of the machine that runs the container engine, list it in `appPort` instead.
+Zed listens on `localhost` only and does not publish these ports with the container engine, so they are not reachable from other machines. To publish a port with the container engine instead, list it in `appPort`: a number publishes the port on `localhost` of the machine that runs the engine, and a string such as `"0.0.0.0:3000:3000"` is passed to the engine as it is.
 A port of another Docker Compose service, written `"service:port"` (for example `"db:5432"`), is reached through the dev container and made available on the same port of `localhost`.
 
 To forward another port while you work, run {#action projects::ForwardPort} from the command palette and enter the port.
@@ -213,6 +213,7 @@ Zed tells you when it forwards such a port, and offers to open it in your browse
 
 The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`), a range (`"8000-8999"`) or a port of another Docker Compose service (`"db:5432"`), and opens it with its `protocol`.
 Any other key of `portsAttributes` is a regular expression for the command line of the program that listens on the port (for example `".+/server\\.js"`), which applies to the ports that Zed forwards because a program listens on them. For a program of another user than the one Zed connects as, such as `root`, the pattern applies when the command line names the port.
+When several keys apply to a port, each attribute comes from the first of them that sets it: the port itself, then the ranges that contain it, then the patterns that match its program. `otherPortsAttributes` apply to the ports that no key of `portsAttributes` sets an attribute for.
 `"openBrowserOnce"` opens the port in your browser the first time only, and stays silent when the program listens on it again. `"openPreview"` behaves as `"openBrowser"`. `elevateIfNeeded` is ignored.
 
 ### SSH keys

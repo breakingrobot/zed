@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(app.image, Some("node:18".to_string()));
         assert_eq!(
             app.command,
-            vec!["sleep".to_string(), "infinity".to_string()]
+            Some(vec!["sleep".to_string(), "infinity".to_string()])
         );
         assert_eq!(
             app.build,

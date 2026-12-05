@@ -153,7 +153,7 @@ RUN chmod -R 0755 {full_dest} \
         env.sort();
 
         for (key, value) in env {
-            layer = format!("{layer}ENV {key}={value}\n")
+            layer = format!("{layer}{}\n", dockerfile_env(key, value, false))
         }
         layer
     }
@@ -387,6 +387,20 @@ pub(crate) fn parse_oci_feature_ref(input: &str) -> Option<OciFeatureRef> {
         path,
         version,
     })
+}
+
+/// An `ENV` instruction that sets the variable to the value as written.
+/// `$` is left for the build to expand, as the `containerEnv` of a Feature
+/// may refer to other variables, unless it is to be taken literally.
+pub(crate) fn dockerfile_env(key: &str, value: &str, literal_dollar: bool) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character == '"' || character == '\\' || (literal_dollar && character == '$') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    format!("ENV {key}=\"{escaped}\"")
 }
 
 #[cfg(test)]

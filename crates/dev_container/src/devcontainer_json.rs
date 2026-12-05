@@ -760,7 +760,10 @@ where
                     format!("{s}:{s}")
                 }
             }
-            StringOrInt::Int(n) => format!("{n}:{n}"),
+            // A port given as a number is only published on the loopback
+            // interface, as the Dev Containers CLI does. A string is passed on
+            // and can name another interface.
+            StringOrInt::Int(n) => format!("127.0.0.1:{n}:{n}"),
         }
     }
 
@@ -1139,7 +1142,7 @@ mod test {
                     storage: Some("32gb".to_string()),
                     gpu: Some(serde_json_lenient::Value::Bool(true)),
                 }),
-                app_port: vec!["8081:8081".to_string()],
+                app_port: vec!["127.0.0.1:8081:8081".to_string()],
                 container_env: Some(HashMap::from([
                     ("MYVAR3".to_string(), "myvar3".to_string()),
                     ("MYVAR4".to_string(), "myvar4".to_string())
@@ -1609,7 +1612,7 @@ mod test {
                     storage: Some("32gb".to_string()),
                     gpu: Some(serde_json_lenient::Value::Bool(true)),
                 }),
-                app_port: vec!["8081:8081".to_string()],
+                app_port: vec!["127.0.0.1:8081:8081".to_string()],
                 container_env: Some(HashMap::from([
                     ("MYVAR3".to_string(), "myvar3".to_string()),
                     ("MYVAR4".to_string(), "myvar4".to_string())
