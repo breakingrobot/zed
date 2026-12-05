@@ -64,6 +64,10 @@ pub(crate) struct DevContainerManifest {
     config: ConfigStatus,
     local_environment: HashMap<String, String>,
     local_project_directory: PathBuf,
+    /// The folder that is mounted in the container unless the configuration
+    /// says what to mount: the git repository that holds the project, for git
+    /// to work in the container, or else the project folder.
+    workspace_mount_directory: PathBuf,
     config_directory: PathBuf,
     file_name: String,
     root_image: Option<DockerInspect>,
@@ -220,6 +224,25 @@ impl DevContainerManifest {
 
         let devcontainer = deserialize_devcontainer_json(&devcontainer_contents)?;
 
+        let mut workspace_mount_directory = local_project_path.to_path_buf();
+        // Docker Compose files and volumes say themselves what they mount.
+        let mounts_project_folder = context.workspace_volume.is_none()
+            && devcontainer.build_type() != DevContainerBuildType::DockerCompose;
+        for ancestor in local_project_path
+            .ancestors()
+            .take_while(|_| mounts_project_folder)
+        {
+            let is_repository = context
+                .fs
+                .metadata(&ancestor.join(".git"))
+                .await
+                .is_ok_and(|metadata| metadata.is_some());
+            if is_repository && ancestor.file_name().is_some() {
+                workspace_mount_directory = ancestor.to_path_buf();
+                break;
+            }
+        }
+
         let devcontainer_directory = config_path.parent().ok_or_else(|| {
             log::error!("Dev container file should be in a directory");
             DevContainerError::NotInValidProject
@@ -241,6 +264,7 @@ impl DevContainerManifest {
             raw_config: devcontainer_contents,
             config: ConfigStatus::Deserialized(devcontainer),
             local_project_directory: local_project_path.to_path_buf(),
+            workspace_mount_directory,
             local_environment: environment,
             config_directory: devcontainer_directory.to_path_buf(),
             file_name: file_name.to_string(),
@@ -2621,22 +2645,74 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     }
 
     fn remote_workspace_folder(&self) -> Result<PathBuf, DevContainerError> {
-        self.dev_container()
-            .workspace_folder
-            .as_ref()
-            .map(|folder| PathBuf::from(folder))
-            .or(Some(
-                // We explicitly use "/" here, instead of PathBuf::join
-                // because we want remote targets to use unix-style filepaths,
-                // even on a Windows host
-                PathBuf::from(format!(
-                    "{}/{}",
-                    DEFAULT_REMOTE_PROJECT_DIR,
-                    self.local_workspace_base_name()?
-                )),
-            ))
-            .ok_or(DevContainerError::DevContainerParseFailed)
+        if let Some(folder) = &self.dev_container().workspace_folder {
+            return Ok(PathBuf::from(folder));
+        }
+        // We explicitly use "/" here, instead of PathBuf::join
+        // because we want remote targets to use unix-style filepaths,
+        // even on a Windows host
+        let mut folder = self.default_workspace_mount_target()?;
+        if let Ok(path_in_mount) = self
+            .local_project_directory
+            .strip_prefix(&self.workspace_mount_directory)
+        {
+            for component in path_in_mount.components() {
+                folder.push('/');
+                folder.push_str(&component.as_os_str().to_string_lossy());
+            }
+        }
+        Ok(PathBuf::from(folder))
     }
+
+    /// The folder of the project in a container that exists already. It may
+    /// mount the project another way than a new container would, when an
+    /// earlier version or another tool created it.
+    fn remote_workspace_folder_in(
+        &self,
+        container: &DockerInspect,
+    ) -> Result<PathBuf, DevContainerError> {
+        let default_folder = self.remote_workspace_folder()?;
+        let config = self.dev_container();
+        if config.workspace_folder.is_some()
+            || config.workspace_mount.is_some()
+            || self.workspace_volume.is_some()
+            || config.build_type() == DevContainerBuildType::DockerCompose
+        {
+            return Ok(default_folder);
+        }
+        let project_mount = container
+            .mounts
+            .iter()
+            .flatten()
+            .filter_map(|mount| {
+                let path_in_mount = self
+                    .local_project_directory
+                    .strip_prefix(&mount.source)
+                    .ok()?;
+                Some((mount, path_in_mount))
+            })
+            .min_by_key(|(_, path_in_mount)| path_in_mount.components().count());
+        let Some((mount, path_in_mount)) = project_mount else {
+            return Ok(default_folder);
+        };
+        let mut folder = mount.destination.trim_end_matches('/').to_string();
+        for component in path_in_mount.components() {
+            folder.push('/');
+            folder.push_str(&component.as_os_str().to_string_lossy());
+        }
+        Ok(PathBuf::from(folder))
+    }
+
+    fn default_workspace_mount_target(&self) -> Result<String, DevContainerError> {
+        let Some(directory_name) = self.workspace_mount_directory.file_name() else {
+            return Err(DevContainerError::DevContainerParseFailed);
+        };
+        Ok(format!(
+            "{DEFAULT_REMOTE_PROJECT_DIR}/{}",
+            directory_name.display()
+        ))
+    }
+
     fn remote_workspace_base_name(&self) -> Result<String, DevContainerError> {
         self.remote_workspace_folder().and_then(|f| {
             f.file_name()
@@ -2657,20 +2733,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         if let Some(mount) = &self.dev_container().workspace_mount {
             return Ok(mount.clone());
         }
-        let Some(project_directory_name) = self.local_project_directory.file_name() else {
-            return Err(DevContainerError::DevContainerParseFailed);
-        };
-
         Ok(MountDefinition {
-            source: Some(self.local_workspace_folder()),
-            // We explicitly use "/" here, instead of PathBuf::join
-            // because we want the remote target to use unix-style filepaths,
-            // even on a Windows host
-            target: format!(
-                "{}/{}",
-                PathBuf::from(DEFAULT_REMOTE_PROJECT_DIR).display(),
-                project_directory_name.display()
-            ),
+            source: Some(self.workspace_mount_directory.display().to_string()),
+            target: self.default_workspace_mount_target()?,
             mount_type: None,
             ..Default::default()
         })
@@ -3222,7 +3287,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         let lifecycle_runner = LifecycleRunner {
             docker_client: self.docker_client.clone(),
             container_id: devcontainer_up.container_id.clone(),
-            remote_folder: self.remote_workspace_folder()?.display().to_string(),
+            remote_folder: devcontainer_up.remote_workspace_folder.clone(),
             remote_user: devcontainer_up.remote_user.clone(),
             remote_env,
             created_at: devcontainer_up.created_at.clone(),
@@ -3326,7 +3391,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
 
             let remote_user = get_remote_user_from_config(&docker_inspect, self)?;
 
-            let remote_folder = self.remote_workspace_folder()?;
+            let remote_folder = self.remote_workspace_folder_in(&docker_inspect)?;
 
             let remote_env = self.runtime_remote_env(
                 &docker_inspect.config.env_as_map()?,
@@ -5775,6 +5840,56 @@ mod test {
         assert_eq!(commands_run(), Vec::<String>::new());
 
         std_fs::remove_dir_all(home_directory).unwrap();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_mount_the_git_repository_that_contains_the_project(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(Path::new("/path/to/.git")).await.unwrap();
+        let (_, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            fs,
+            fake_http_client(),
+            Arc::new(FakeDocker::new()),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{ "image": "test_image:latest" }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let mount = devcontainer_manifest.remote_workspace_mount().unwrap();
+        assert_eq!(mount.source.as_deref(), Some("/path/to"));
+        assert_eq!(mount.target, "/workspaces/to");
+        assert_eq!(
+            devcontainer_manifest.remote_workspace_folder().unwrap(),
+            PathBuf::from("/workspaces/to/local/project")
+        );
+
+        // A container that an earlier version created mounts the project alone.
+        let earlier_container = DockerInspect {
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
+            },
+            mounts: Some(vec![DockerInspectMount {
+                source: "/path/to/local/project".to_string(),
+                destination: "/workspaces/project".to_string(),
+            }]),
+            state: None,
+        };
+        assert_eq!(
+            devcontainer_manifest
+                .remote_workspace_folder_in(&earlier_container)
+                .unwrap(),
+            PathBuf::from("/workspaces/project")
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
