@@ -4345,6 +4345,40 @@ fn get_remote_user_from_config(
             }
         }
     }
+    // Without `remoteUser`, the user is the one the container runs as: the
+    // one that `runArgs` names, the `containerUser`, or else the user of the
+    // image.
+    let run_arguments = devcontainer
+        .dev_container()
+        .run_args
+        .as_deref()
+        .unwrap_or_default();
+    for (index, argument) in run_arguments.iter().enumerate().rev() {
+        if argument == "-u" || argument == "--user" {
+            if let Some(user) = run_arguments.get(index + 1) {
+                return Ok(user.clone());
+            }
+        } else if let Some(user) = argument
+            .strip_prefix("--user=")
+            .or_else(|| argument.strip_prefix("-u="))
+        {
+            return Ok(user.to_string());
+        }
+    }
+    if let Some(user) = &devcontainer.dev_container().container_user {
+        return Ok(user.clone());
+    }
+    let inherited_container_user = docker_config
+        .config
+        .labels
+        .metadata
+        .iter()
+        .flatten()
+        .rev()
+        .find_map(|entry| entry.get("containerUser")?.as_str());
+    if let Some(user) = inherited_container_user {
+        return Ok(user.to_string());
+    }
     if let Some(image_user) = &docker_config.config.image_user {
         if !image_user.is_empty() {
             return Ok(image_user.to_string());
@@ -5906,6 +5940,7 @@ mod test {
 
         // A container that an earlier version created mounts the project alone.
         let earlier_container = DockerInspect {
+            created: None,
             id: "container".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -9517,6 +9552,52 @@ chmod +x ./install.sh
             devcontainer_up.extension_ids,
             ["dockerfile", "toml", "html"]
         );
+    }
+
+    #[gpui::test]
+    async fn test_the_remote_user_defaults_to_the_user_of_the_container(cx: &mut TestAppContext) {
+        for (config, expected_remote_user) in [
+            (
+                r#"{ "image": "test_image:latest", "containerUser": "node" }"#,
+                "node",
+            ),
+            (
+                r#"{ "image": "test_image:latest", "containerUser": "node", "runArgs": ["--user=app"] }"#,
+                "app",
+            ),
+            (
+                r#"{ "image": "test_image:latest", "runArgs": ["-u", "app", "--init"] }"#,
+                "app",
+            ),
+            (
+                r#"{ "image": "test_image:latest", "containerUser": "node", "remoteUser": "dev" }"#,
+                "dev",
+            ),
+        ] {
+            let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(cx, config)
+                .await
+                .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            let image = DockerInspect {
+                created: None,
+                id: "image".to_string(),
+                config: DockerInspectConfig {
+                    labels: DockerConfigLabels { metadata: None },
+                    image_user: Some("ubuntu".to_string()),
+                    env: Vec::new(),
+                    entrypoint: Vec::new(),
+                    cmd: Vec::new(),
+                },
+                mounts: None,
+                state: None,
+            };
+
+            assert_eq!(
+                get_remote_user_from_config(&image, &devcontainer_manifest).unwrap(),
+                expected_remote_user,
+                "{config}"
+            );
+        }
     }
 
     #[gpui::test]
