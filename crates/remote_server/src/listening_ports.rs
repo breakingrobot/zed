@@ -42,7 +42,7 @@ pub fn report() -> Result<()> {
         for socket in &sockets {
             let program = known_sockets
                 .entry(*socket)
-                .or_insert_with(|| SocketProgram::of(socket.inode, editor.as_deref()));
+                .or_insert_with(|| SocketProgram::of(*socket, editor.as_deref()));
             if !program.serves_the_editor {
                 // A port can be listened on for IPv4 and IPv6 by two sockets.
                 let command: &mut Option<String> = ports.entry(socket.port).or_default();
@@ -82,15 +82,41 @@ struct SocketProgram {
 }
 
 impl SocketProgram {
-    fn of(inode: u64, editor: Option<&Path>) -> Self {
-        let owner = socket_owner(inode);
+    fn of(socket: ListeningSocket, editor: Option<&Path>) -> Self {
+        let owner = socket_owner(socket.inode);
         Self {
             serves_the_editor: owner
                 .zip(editor)
                 .is_some_and(|(owner, editor)| serves_the_editor(owner, editor)),
-            command: owner.and_then(command_line),
+            command: match owner {
+                Some(owner) => command_line(owner),
+                None => command_naming_port(commands_of_other_users(), socket.port),
+            },
         }
     }
+}
+
+/// The command lines of the processes whose sockets cannot be told, which
+/// are those of other users.
+fn commands_of_other_users() -> impl Iterator<Item = String> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|process| std::fs::read_dir(process_directory(*process).join("fd")).is_err())
+        .filter_map(command_line)
+}
+
+/// The command line that names the port among its arguments. The socket of
+/// a program of another user cannot be traced back to it, so the program is
+/// guessed from the port it was most likely told to listen on.
+fn command_naming_port(mut commands: impl Iterator<Item = String>, port: u16) -> Option<String> {
+    let port = port.to_string();
+    commands.find(|command| {
+        command
+            .split(|character: char| !character.is_ascii_digit())
+            .any(|number| number == port)
+    })
 }
 
 /// The command line of a process, with its arguments separated by spaces.
@@ -223,7 +249,7 @@ mod tests {
             .find(|socket| socket.port == port)
             .expect("the socket of the listener is listed");
 
-        let program = SocketProgram::of(socket.inode, None);
+        let program = SocketProgram::of(socket, None);
 
         let arguments: Vec<String> = std::env::args().collect();
         assert_eq!(program.command, Some(arguments.join(" ")));
@@ -235,6 +261,26 @@ mod tests {
             "3000=6e6f6465202f6170702f7365727665722e6a73 8080"
         );
         Ok(())
+    }
+
+    #[test]
+    fn takes_a_port_of_another_user_to_be_listened_on_by_the_command_that_names_it() {
+        let commands = || {
+            [
+                "sshd -D",
+                "node server.js --port 30000",
+                "node server.js --port=3000",
+                "python3 -m http.server 3000",
+            ]
+            .into_iter()
+            .map(String::from)
+        };
+
+        assert_eq!(
+            command_naming_port(commands(), 3000),
+            Some("node server.js --port=3000".to_string())
+        );
+        assert_eq!(command_naming_port(commands(), 300), None);
     }
 
     #[test]
