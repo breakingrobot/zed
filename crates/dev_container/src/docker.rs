@@ -60,6 +60,10 @@ pub(crate) struct DockerInspectConfig {
     pub(crate) image_user: Option<String>,
     #[serde(default)]
     pub(crate) env: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_vec")]
+    pub(crate) entrypoint: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_vec")]
+    pub(crate) cmd: Vec<String>,
 }
 
 impl DockerInspectConfig {
@@ -170,12 +174,8 @@ pub(crate) struct DockerComposeService {
     pub(crate) ports: Vec<DockerComposeServicePort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) network_mode: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "deserialize_nullable_vec"
-    )]
-    pub(crate) command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command: Option<Vec<String>>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
@@ -1771,6 +1771,8 @@ mod test {
             labels: super::DockerConfigLabels { metadata: None },
             image_user: None,
             env: vec!["KEY=value".to_string()],
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
         };
 
         let map = config.env_as_map().unwrap();
@@ -1783,6 +1785,8 @@ mod test {
             labels: super::DockerConfigLabels { metadata: None },
             image_user: None,
             env: vec!["COMPLEX=key=val other>=1.0".to_string()],
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
         };
 
         let map = config.env_as_map().unwrap();
@@ -1799,6 +1803,8 @@ mod test {
                 "TEST_DATABASE_URL=postgres://postgres:postgres@db:5432/mydb?sslmode=disable"
                     .to_string(),
             ],
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
         };
 
         let map = config.env_as_map().unwrap();
@@ -1818,6 +1824,8 @@ mod test {
                 "NO_EQUALS_VAR".to_string(),
                 "ANOTHER_VALID=value".to_string(),
             ],
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
         };
 
         let map = config.env_as_map().unwrap();
@@ -2494,7 +2502,7 @@ mod test {
                 (
                     "app".to_string(),
                     DockerComposeService {
-                        command: vec!["sleep".to_string(), "infinity".to_string()],
+                        command: Some(vec!["sleep".to_string(), "infinity".to_string()]),
                         image: Some(
                             "mcr.microsoft.com/devcontainers/rust:2-1-bookworm".to_string(),
                         ),
