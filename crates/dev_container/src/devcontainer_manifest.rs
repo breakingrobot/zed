@@ -29,7 +29,7 @@ use crate::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
         DockerComposeVolume, DockerInspect, DockerPs, EngineKind, compose_command,
     },
-    features::{DevContainerFeatureJson, FeatureManifest, parse_oci_feature_ref},
+    features::{DevContainerFeatureJson, FeatureManifest, dockerfile_env, parse_oci_feature_ref},
     oci::{
         TokenResponse, download_feature_tarball, download_oci_tarball, get_oci_manifest,
         get_oci_token_with_credentials,
@@ -1102,11 +1102,15 @@ impl DevContainerManifest {
             .features
             .iter()
             .map(|manifest| {
-                manifest.generate_dockerfile_feature_layer(
+                // The environment of a Feature is set before it is installed,
+                // for its own installation and that of the next Features.
+                let environment = manifest.generate_dockerfile_env();
+                let layer = manifest.generate_dockerfile_feature_layer(
                     use_buildkit,
                     use_podman,
                     FEATURES_CONTAINER_TEMP_DEST_FOLDER,
-                )
+                );
+                format!("{environment}{layer}")
             })
             .collect();
 
@@ -1165,14 +1169,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
 "#
             );
 
-            for feature in &self.features {
-                let container_env_layer = feature.generate_dockerfile_env();
-                extended_dockerfile = format!("{extended_dockerfile}\n{container_env_layer}");
-            }
-
             if let Some(env) = &self.dev_container().container_env {
                 for (key, value) in env {
-                    extended_dockerfile = format!("{extended_dockerfile}ENV {key}={value}\n");
+                    let env = dockerfile_env(key, value, true);
+                    extended_dockerfile = format!("{extended_dockerfile}{env}\n");
                 }
             }
         }
@@ -2228,14 +2228,10 @@ USER $IMAGE_USER
 # Ensure that /etc/profile does not clobber the existing path
 RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
 "#.to_string();
-        for feature in &self.features {
-            let container_env_layer = feature.generate_dockerfile_env();
-            dockerfile = format!("{dockerfile}\n{container_env_layer}");
-        }
-
         if let Some(env) = &self.dev_container().container_env {
             for (key, value) in env {
-                dockerfile = format!("{dockerfile}ENV {key}={value}\n");
+                let env = dockerfile_env(key, value, true);
+                dockerfile = format!("{dockerfile}{env}\n");
             }
         }
         dockerfile
@@ -6040,6 +6036,7 @@ RUN \
 echo "_CONTAINER_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'root' || grep -E '^root|^[^:]*:[^:]*:root:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env && \
 echo "_REMOTE_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'node' || grep -E '^node|^[^:]*:[^:]*:node:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env
 
+ENV DOCKER_BUILDKIT="1"
 
 RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_0,target=/tmp/build-features-src/docker-in-docker_0 \
 cp -ar /tmp/build-features-src/docker-in-docker_0 /tmp/dev-container-features \
@@ -6048,6 +6045,9 @@ cp -ar /tmp/build-features-src/docker-in-docker_0 /tmp/dev-container-features \
 && chmod +x ./devcontainer-features-install.sh \
 && ./devcontainer-features-install.sh \
 && rm -rf /tmp/dev-container-features/docker-in-docker_0
+ENV GOPATH="/go"
+ENV GOROOT="/usr/local/go"
+ENV PATH="/usr/local/go/bin:/go/bin:${PATH}"
 
 RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./go_1,target=/tmp/build-features-src/go_1 \
 cp -ar /tmp/build-features-src/go_1 /tmp/dev-container-features \
@@ -6112,13 +6112,7 @@ USER $IMAGE_USER
 
 # Ensure that /etc/profile does not clobber the existing path
 RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
-
-ENV DOCKER_BUILDKIT=1
-
-ENV GOPATH=/go
-ENV GOROOT=/usr/local/go
-ENV PATH=/usr/local/go/bin:/go/bin:${PATH}
-ENV VARIABLE_VALUE=value
+ENV VARIABLE_VALUE="value"
 "#
         );
 
@@ -6894,6 +6888,7 @@ cp -ar /tmp/build-features-src/aws-cli_0 /tmp/dev-container-features \
 && chmod +x ./devcontainer-features-install.sh \
 && ./devcontainer-features-install.sh \
 && rm -rf /tmp/dev-container-features/aws-cli_0
+ENV DOCKER_BUILDKIT="1"
 
 RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_1,target=/tmp/build-features-src/docker-in-docker_1 \
 cp -ar /tmp/build-features-src/docker-in-docker_1 /tmp/dev-container-features \
@@ -6958,9 +6953,6 @@ USER $IMAGE_USER
 
 # Ensure that /etc/profile does not clobber the existing path
 RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
-
-
-ENV DOCKER_BUILDKIT=1
 "#
         );
 
@@ -7788,6 +7780,7 @@ cp -ar /tmp/build-features-src/aws-cli_0 /tmp/dev-container-features \
 && chmod +x ./devcontainer-features-install.sh \
 && ./devcontainer-features-install.sh \
 && rm -rf /tmp/dev-container-features/aws-cli_0
+ENV DOCKER_BUILDKIT="1"
 
 RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_1,target=/tmp/build-features-src/docker-in-docker_1 \
 cp -ar /tmp/build-features-src/docker-in-docker_1 /tmp/dev-container-features \
@@ -7803,9 +7796,6 @@ USER $_DEV_CONTAINERS_IMAGE_USER
 
 # Ensure that /etc/profile does not clobber the existing path
 RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
-
-
-ENV DOCKER_BUILDKIT=1
 "#
         );
     }
@@ -8197,6 +8187,7 @@ RUN chmod -R 0755 /tmp/dev-container-features/aws-cli_0 \
 && cd /tmp/dev-container-features/aws-cli_0 \
 && chmod +x ./devcontainer-features-install.sh \
 && ./devcontainer-features-install.sh
+ENV DOCKER_BUILDKIT="1"
 
 COPY --chown=root:root --from=dev_containers_feature_content_source /tmp/build-features/docker-in-docker_1 /tmp/dev-container-features/docker-in-docker_1
 RUN chmod -R 0755 /tmp/dev-container-features/docker-in-docker_1 \
@@ -8259,9 +8250,6 @@ USER $IMAGE_USER
 
 # Ensure that /etc/profile does not clobber the existing path
 RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
-
-
-ENV DOCKER_BUILDKIT=1
 "#
         );
     }
@@ -8301,7 +8289,7 @@ ENV DOCKER_BUILDKIT=1
               "updateRemoteUserUID": false,
 
               "containerEnv": {
-                "VARIABLE_VALUE": "value",
+                "VARIABLE_VALUE": "a \"$quoted\" value",
               },
 
               "initializeCommand": "touch IAM.md",
@@ -8446,6 +8434,7 @@ RUN \
 echo "_CONTAINER_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'root' || grep -E '^root|^[^:]*:[^:]*:root:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env && \
 echo "_REMOTE_USER_HOME=$( (command -v getent >/dev/null 2>&1 && getent passwd 'node' || grep -E '^node|^[^:]*:[^:]*:node:' /etc/passwd || true) | cut -d: -f6)" >> /tmp/dev-container-features/devcontainer-features.builtin.env
 
+ENV DOCKER_BUILDKIT="1"
 
 RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_0,target=/tmp/build-features-src/docker-in-docker_0 \
 cp -ar /tmp/build-features-src/docker-in-docker_0 /tmp/dev-container-features \
@@ -8454,6 +8443,9 @@ cp -ar /tmp/build-features-src/docker-in-docker_0 /tmp/dev-container-features \
 && chmod +x ./devcontainer-features-install.sh \
 && ./devcontainer-features-install.sh \
 && rm -rf /tmp/dev-container-features/docker-in-docker_0
+ENV GOPATH="/go"
+ENV GOROOT="/usr/local/go"
+ENV PATH="/usr/local/go/bin:/go/bin:${PATH}"
 
 RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./go_1,target=/tmp/build-features-src/go_1 \
 cp -ar /tmp/build-features-src/go_1 /tmp/dev-container-features \
@@ -8469,13 +8461,7 @@ USER $_DEV_CONTAINERS_IMAGE_USER
 
 # Ensure that /etc/profile does not clobber the existing path
 RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
-
-ENV DOCKER_BUILDKIT=1
-
-ENV GOPATH=/go
-ENV GOROOT=/usr/local/go
-ENV PATH=/usr/local/go/bin:/go/bin:${PATH}
-ENV VARIABLE_VALUE=value
+ENV VARIABLE_VALUE="a \"\$quoted\" value"
 "#
         );
 
