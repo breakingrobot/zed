@@ -2015,7 +2015,13 @@ impl RemoteConnection for DockerExecConnection {
                     .map(|port| (*port, *port, false)),
             )
             .map(|(port, local_port, relayed)| {
-                self.ports_attributes.describe(port, local_port, relayed)
+                let service = self
+                    .forward_ports
+                    .iter()
+                    .find(|target| target.port == port)
+                    .and_then(|target| target.host.as_deref());
+                self.ports_attributes
+                    .describe(service, port, local_port, relayed)
             })
             .collect();
         forwarded_ports.sort_by_key(|forwarded| forwarded.port);
@@ -2553,6 +2559,9 @@ fn forwarded_ports(labels: &HashMap<String, String>) -> Vec<ForwardTarget> {
 #[derive(Clone, Debug, Default)]
 struct PortsAttributes {
     by_ports: Vec<(RangeInclusive<u16>, PortAttributes)>,
+    /// Those of the ports of other services of the Docker Compose project,
+    /// written `service:port`.
+    by_service_ports: Vec<((String, u16), PortAttributes)>,
     other: PortAttributes,
 }
 
@@ -2584,10 +2593,26 @@ impl PortsAttributes {
                 .and_then(|attributes| attributes.as_object())
             {
                 for (ports, attributes) in by_ports {
+                    let attributes = PortAttributes::from_json(attributes);
+                    let ports = match ports.rsplit_once(':') {
+                        Some(("localhost", port)) => port,
+                        Some((service, port)) => {
+                            if let Ok(port) = port.trim().parse() {
+                                let service_port = (service.to_string(), port);
+                                ports_attributes
+                                    .by_service_ports
+                                    .retain(|(existing, _)| *existing != service_port);
+                                ports_attributes
+                                    .by_service_ports
+                                    .push((service_port, attributes));
+                            }
+                            continue;
+                        }
+                        None => ports,
+                    };
                     let Some(ports) = port_range(ports) else {
                         continue;
                     };
-                    let attributes = PortAttributes::from_json(attributes);
                     ports_attributes
                         .by_ports
                         .retain(|(existing, _)| *existing != ports);
@@ -2644,13 +2669,28 @@ impl PortsAttributes {
             OnDetected::Silent | OnDetected::Ignore => return None,
         };
         Some(DetectedPort {
-            port: self.describe(port, local_port, true),
+            port: self.describe(None, port, local_port, true),
             open_in_browser,
         })
     }
 
-    fn describe(&self, port: u16, local_port: u16, relayed: bool) -> ForwardedPort {
-        let attributes = self.attributes(port);
+    fn describe(
+        &self,
+        service: Option<&str>,
+        port: u16,
+        local_port: u16,
+        relayed: bool,
+    ) -> ForwardedPort {
+        let attributes = match service {
+            Some(service) => self
+                .by_service_ports
+                .iter()
+                .find(|((other_service, other_port), _)| {
+                    other_service == service && *other_port == port
+                })
+                .map_or(&self.other, |(_, attributes)| attributes),
+            None => self.attributes(port),
+        };
         ForwardedPort {
             port,
             local_port,
@@ -4855,6 +4895,29 @@ esac"#,
     }
 
     #[test]
+    fn describes_the_port_of_another_service_with_its_own_attributes() {
+        let labels = HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            r#"[{
+                "portsAttributes": {
+                    "db:5432": { "label": "Database" },
+                    "localhost:3000": { "label": "App" },
+                    "5432": { "label": "Local database" }
+                }
+            }]"#
+            .to_string(),
+        )]);
+        let attributes = PortsAttributes::from_labels(&labels);
+        let label =
+            |host: Option<&str>, port: u16| attributes.describe(host, port, port, true).label;
+
+        assert_eq!(label(Some("db"), 5432), Some("Database".to_string()));
+        assert_eq!(label(None, 5432), Some("Local database".to_string()));
+        assert_eq!(label(None, 3000), Some("App".to_string()));
+        assert_eq!(label(Some("cache"), 5432), None);
+    }
+
+    #[test]
     fn describes_forwarded_ports_with_their_attributes() {
         let labels = HashMap::from_iter([(
             "devcontainer.metadata".to_string(),
@@ -4873,7 +4936,7 @@ esac"#,
         )]);
         let attributes = PortsAttributes::from_labels(&labels);
         let described = |port: u16| {
-            let forwarded = attributes.describe(port, port, true);
+            let forwarded = attributes.describe(None, port, port, true);
             (forwarded.label, forwarded.protocol)
         };
 
@@ -4894,7 +4957,7 @@ esac"#,
             (Some("Other".to_string()), PortProtocol::Http)
         );
         assert_eq!(
-            PortsAttributes::default().describe(5432, 5432, false),
+            PortsAttributes::default().describe(None, 5432, 5432, false),
             ForwardedPort {
                 port: 5432,
                 local_port: 5432,
