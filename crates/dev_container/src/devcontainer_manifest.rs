@@ -2611,6 +2611,45 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         Ok(PathBuf::from(folder))
     }
 
+    /// The folder of the project in a container that exists already. It may
+    /// mount the project another way than a new container would, when an
+    /// earlier version or another tool created it.
+    fn remote_workspace_folder_in(
+        &self,
+        container: &DockerInspect,
+    ) -> Result<PathBuf, DevContainerError> {
+        let default_folder = self.remote_workspace_folder()?;
+        let config = self.dev_container();
+        if config.workspace_folder.is_some()
+            || config.workspace_mount.is_some()
+            || self.workspace_volume.is_some()
+            || config.build_type() == DevContainerBuildType::DockerCompose
+        {
+            return Ok(default_folder);
+        }
+        let project_mount = container
+            .mounts
+            .iter()
+            .flatten()
+            .filter_map(|mount| {
+                let path_in_mount = self
+                    .local_project_directory
+                    .strip_prefix(&mount.source)
+                    .ok()?;
+                Some((mount, path_in_mount))
+            })
+            .min_by_key(|(_, path_in_mount)| path_in_mount.components().count());
+        let Some((mount, path_in_mount)) = project_mount else {
+            return Ok(default_folder);
+        };
+        let mut folder = mount.destination.trim_end_matches('/').to_string();
+        for component in path_in_mount.components() {
+            folder.push('/');
+            folder.push_str(&component.as_os_str().to_string_lossy());
+        }
+        Ok(PathBuf::from(folder))
+    }
+
     fn default_workspace_mount_target(&self) -> Result<String, DevContainerError> {
         let Some(directory_name) = self.workspace_mount_directory.file_name() else {
             return Err(DevContainerError::DevContainerParseFailed);
@@ -3176,7 +3215,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         let lifecycle_runner = LifecycleRunner {
             docker_client: self.docker_client.clone(),
             container_id: devcontainer_up.container_id.clone(),
-            remote_folder: self.remote_workspace_folder()?.display().to_string(),
+            remote_folder: devcontainer_up.remote_workspace_folder.clone(),
             remote_user: devcontainer_up.remote_user.clone(),
             remote_env,
             creation_log: self.creation_log.clone(),
@@ -3279,7 +3318,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
 
             let remote_user = get_remote_user_from_config(&docker_inspect, self)?;
 
-            let remote_folder = self.remote_workspace_folder()?;
+            let remote_folder = self.remote_workspace_folder_in(&docker_inspect)?;
 
             let remote_env = self.runtime_remote_env(
                 &docker_inspect.config.env_as_map()?,
@@ -5582,6 +5621,29 @@ mod test {
         assert_eq!(
             devcontainer_manifest.remote_workspace_folder().unwrap(),
             PathBuf::from("/workspaces/to/local/project")
+        );
+
+        // A container that an earlier version created mounts the project alone.
+        let earlier_container = DockerInspect {
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
+            },
+            mounts: Some(vec![DockerInspectMount {
+                source: "/path/to/local/project".to_string(),
+                destination: "/workspaces/project".to_string(),
+            }]),
+            state: None,
+        };
+        assert_eq!(
+            devcontainer_manifest
+                .remote_workspace_folder_in(&earlier_container)
+                .unwrap(),
+            PathBuf::from("/workspaces/project")
         );
     }
 
