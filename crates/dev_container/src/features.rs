@@ -31,8 +31,7 @@ pub(crate) struct OciFeatureRef {
 #[derive(Debug, Deserialize, Eq, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DevContainerFeatureJson {
-    #[serde(rename = "id")]
-    pub(crate) _id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default)]
     pub(crate) options: HashMap<String, FeatureOptionDefinition>,
     pub(crate) mounts: Option<Vec<MountDefinition>>,
@@ -48,6 +47,9 @@ pub(crate) struct DevContainerFeatureJson {
     pub(crate) post_create_command: Option<Value>,
     pub(crate) post_start_command: Option<Value>,
     pub(crate) post_attach_command: Option<Value>,
+    /// Whether this Feature no longer receives updates.
+    #[serde(default)]
+    pub(crate) deprecated: bool,
     /// The names this Feature had before it was renamed.
     #[serde(default)]
     pub(crate) legacy_ids: Vec<String>,
@@ -107,6 +109,32 @@ impl FeatureManifest {
             feature_json,
         }
     }
+    /// What the build output says about this Feature before it installs it,
+    /// in the words of the reference implementation.
+    pub(crate) fn warnings(&self, referenced_id: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let id = self.feature_json.id.as_deref();
+        if self.feature_json.deprecated {
+            warnings.push(format!(
+                "(!) WARNING: Using the deprecated Feature \"{}\". This Feature will no longer receive any further updates/support.",
+                id.unwrap_or(referenced_id)
+            ));
+        }
+        if let Some(id) = id
+            && id != referenced_id
+            && self
+                .feature_json
+                .legacy_ids
+                .iter()
+                .any(|legacy_id| legacy_id == referenced_id)
+        {
+            warnings.push(format!(
+                "(!) WARNING: This feature has been renamed. Please update the reference in devcontainer.json to \"{id}\"."
+            ));
+        }
+        warnings
+    }
+
     pub(crate) fn container_env(&self) -> HashMap<String, String> {
         self.feature_json.container_env.clone().unwrap_or_default()
     }
