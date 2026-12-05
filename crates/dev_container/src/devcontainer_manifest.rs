@@ -3188,6 +3188,26 @@ mkdir -p /var/devcontainer && : > "$marker" && printf '%s\n' {lines} >> /etc/env
         }
     }
 
+    /// Keeps the `/etc/profile` of the container from replacing the `PATH`
+    /// the image sets, which login shells would otherwise lose. The images
+    /// Zed builds already have this change; the ones it runs as they are do
+    /// not.
+    async fn keep_container_path_in_login_shells(&self, devcontainer_up: &DevContainerUp) {
+        // The marker and the change are the ones of the reference
+        // implementation, so that neither tool repeats what the other one did.
+        let script = r#"marker=/var/devcontainer/.patchEtcProfileMarker
+[ -e "$marker" ] && exit 0
+mkdir -p /var/devcontainer && : > "$marker" || exit 0
+sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1${PATH:-\3}/g' /etc/profile || true"#;
+        let patched = self
+            .docker_client
+            .run_script_in_container(&devcontainer_up.container_id, "root", script)
+            .await;
+        if let Err(error) = patched {
+            log::warn!("Failed to keep the path of the dev container in login shells: {error}");
+        }
+    }
+
     /// Has the Docker of the container, when it has one, ask Zed for the
     /// logins of registries, which Zed answers with those of the machine it
     /// runs on. A container that already has a Docker configuration keeps it.
@@ -3246,6 +3266,8 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
             self.trust_repository(devcontainer_up).await;
         }
         self.record_container_environment(devcontainer_up).await;
+        self.keep_container_path_in_login_shells(devcontainer_up)
+            .await;
         self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
@@ -6153,6 +6175,46 @@ mod test {
         let recorded = std_fs::read_to_string(home_directory.join("etc/environment")).ok();
         std_fs::remove_dir_all(home_directory).unwrap();
         assert_eq!(recorded.as_deref(), Some("PATH=\"/initial/path\"\n"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_keep_the_path_of_the_container_in_login_shells(cx: &mut TestAppContext) {
+        let home_directory = temporary_home_directory("etc-profile");
+        let profile = home_directory.join("etc/profile");
+        std_fs::create_dir_all(home_directory.join("etc")).unwrap();
+        std_fs::write(&profile, "  PATH=\"/usr/bin:/bin\"\nexport PATH\n").unwrap();
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, r#"{ "image": "test_image:latest" }"#)
+                .await
+                .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+        let devcontainer_up = DevContainerUp {
+            created_at: None,
+            started_at: None,
+            container_id: "cli_profile".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: home_directory.display().to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+
+        // Opening the container again must not change the file twice.
+        for _ in 0..2 {
+            devcontainer_manifest
+                .run_remote_scripts(&devcontainer_up, None, true)
+                .await
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        let patched = std_fs::read_to_string(&profile).ok();
+        std_fs::remove_dir_all(home_directory).unwrap();
+        assert_eq!(
+            patched.as_deref(),
+            Some("  PATH=${PATH:-\"/usr/bin:/bin\"}\nexport PATH\n")
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -12605,7 +12667,7 @@ RUN echo $RUBY_VERSION2
             );
             // The system files of the container are kept in the same directory.
             let mut script = script.to_string();
-            for system_path in ["/etc/environment", "/var/devcontainer"] {
+            for system_path in ["/etc/environment", "/etc/profile", "/var/devcontainer"] {
                 let path = container_home.join(system_path.trim_start_matches('/'));
                 script = script.replace(system_path, &path.display().to_string());
             }
