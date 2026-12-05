@@ -6188,7 +6188,7 @@ chmod +x ./install.sh
             .filter(|(flag, _)| *flag == "-p")
             .map(|(_, port)| port)
             .collect();
-        assert_eq!(published_ports, ["8084:8084", "8085:8086"]);
+        assert_eq!(published_ports, ["127.0.0.1:8084:8084", "8085:8086"]);
 
         let metadata_arg = args
             .iter()
