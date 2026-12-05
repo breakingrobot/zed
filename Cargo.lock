@@ -4940,6 +4940,7 @@ dependencies = [
  "serde_json_lenient",
  "serde_yaml_ng",
  "settings",
+ "sha2 0.10.9",
  "shlex 2.0.1",
  "smol",
  "tempfile",

@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Debug,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
@@ -8,6 +8,7 @@ use std::{
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use regex::Regex;
+use sha2::{Digest as _, Sha256};
 
 use fs::{Fs, RenameOptions};
 use gpui::BackgroundExecutor;
@@ -63,6 +64,10 @@ pub(crate) struct DevContainerManifest {
     config: ConfigStatus,
     local_environment: HashMap<String, String>,
     local_project_directory: PathBuf,
+    /// The folder that is mounted in the container unless the configuration
+    /// says what to mount: the git repository that holds the project, for git
+    /// to work in the container, or else the project folder.
+    workspace_mount_directory: PathBuf,
     config_directory: PathBuf,
     file_name: String,
     root_image: Option<DockerInspect>,
@@ -142,6 +147,9 @@ struct LifecycleRunner {
     remote_folder: String,
     remote_user: String,
     remote_env: HashMap<String, String>,
+    /// When the container was created, to record in it which of the commands
+    /// that follow its creation have run.
+    created_at: Option<String>,
     creation_log: CreationLog,
 }
 
@@ -175,6 +183,24 @@ impl LifecycleRunner {
                 });
                 futures::future::try_join_all(commands).await?;
             }
+            if let Some(created_at) = &self.created_at
+                && LifecycleHook::CREATION.contains(&hook)
+            {
+                let marked = self
+                    .docker_client
+                    .run_script_in_container(
+                        &self.container_id,
+                        &self.remote_user,
+                        &mark_creation_hook_script(hook, created_at),
+                    )
+                    .await;
+                if let Err(error) = marked {
+                    log::warn!(
+                        "Failed to record that the {} ran in the dev container: {error}",
+                        hook.property_name()
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -198,6 +224,25 @@ impl DevContainerManifest {
 
         let devcontainer = deserialize_devcontainer_json(&devcontainer_contents)?;
 
+        let mut workspace_mount_directory = local_project_path.to_path_buf();
+        // Docker Compose files and volumes say themselves what they mount.
+        let mounts_project_folder = context.workspace_volume.is_none()
+            && devcontainer.build_type() != DevContainerBuildType::DockerCompose;
+        for ancestor in local_project_path
+            .ancestors()
+            .take_while(|_| mounts_project_folder)
+        {
+            let is_repository = context
+                .fs
+                .metadata(&ancestor.join(".git"))
+                .await
+                .is_ok_and(|metadata| metadata.is_some());
+            if is_repository && ancestor.file_name().is_some() {
+                workspace_mount_directory = ancestor.to_path_buf();
+                break;
+            }
+        }
+
         let devcontainer_directory = config_path.parent().ok_or_else(|| {
             log::error!("Dev container file should be in a directory");
             DevContainerError::NotInValidProject
@@ -219,6 +264,7 @@ impl DevContainerManifest {
             raw_config: devcontainer_contents,
             config: ConfigStatus::Deserialized(devcontainer),
             local_project_directory: local_project_path.to_path_buf(),
+            workspace_mount_directory,
             local_environment: environment,
             config_directory: devcontainer_directory.to_path_buf(),
             file_name: file_name.to_string(),
@@ -240,17 +286,29 @@ impl DevContainerManifest {
         })
     }
 
+    /// The identifier that the Dev Containers CLI gives the container of
+    /// these labels, so that what is named after it, like a volume, is the
+    /// same with both tools: the SHA-256 of the labels as JSON, sorted by
+    /// name, written as one number in base 32.
     fn devcontainer_id(&self) -> String {
-        let mut labels = self.identifying_labels();
-        labels.sort_by_key(|(key, _)| *key);
+        let labels: BTreeMap<&str, String> = self.identifying_labels().into_iter().collect();
+        let labels = serde_json_lenient::to_string(&labels).unwrap_or_default();
+        let digest = Sha256::digest(labels.as_bytes());
 
-        let mut hasher = DefaultHasher::new();
-        for (key, value) in &labels {
-            key.hash(&mut hasher);
-            value.hash(&mut hasher);
+        // 256 bits make 52 digits of 5 bits once 4 zero bits lead them.
+        let mut id = String::with_capacity(52);
+        let mut pending = 0u32;
+        let mut pending_bits = 4;
+        for byte in digest {
+            pending = (pending << 8) | u32::from(byte);
+            pending_bits += 8;
+            while pending_bits >= 5 {
+                pending_bits -= 5;
+                id.extend(char::from_digit((pending >> pending_bits) & 31, 32));
+            }
+            pending &= (1 << pending_bits) - 1;
         }
-
-        format!("{:016x}", hasher.finish())
+        id
     }
 
     fn identifying_labels(&self) -> Vec<(&str, String)> {
@@ -361,11 +419,29 @@ impl DevContainerManifest {
             self.substitute_nonremote_vars_in_value(&mut entry_remote_env)?;
             if let serde_json_lenient::Value::Object(entry_remote_env) = entry_remote_env {
                 for (name, value) in entry_remote_env {
-                    if let serde_json_lenient::Value::String(value) = value {
-                        remote_env.insert(name, value);
+                    match value {
+                        serde_json_lenient::Value::String(value) => {
+                            remote_env.insert(name, value);
+                        }
+                        serde_json_lenient::Value::Null => {
+                            remote_env.remove(&name);
+                        }
+                        _ => {}
                     }
                 }
             }
+        }
+        // A variable that the configuration gives `null` is not set, whatever
+        // the image and the Features give it.
+        if let Ok(config) = deserialize_devcontainer_json_to_value(&self.raw_config)
+            && let Some(serde_json_lenient::Value::Object(config_remote_env)) =
+                config.get("remoteEnv")
+        {
+            remote_env.retain(|name, _| {
+                !config_remote_env
+                    .get(name)
+                    .is_some_and(|value| value.is_null())
+            });
         }
         remote_env.extend(self.dev_container().remote_env.clone().unwrap_or_default());
 
@@ -1097,7 +1173,7 @@ impl DevContainerManifest {
         use_buildkit: bool,
     ) -> String {
         #[cfg(not(target_os = "windows"))]
-        let update_remote_user_uid = self.dev_container().update_remote_user_uid.unwrap_or(true);
+        let update_remote_user_uid = self.updates_remote_user_uid(self.root_image_metadata());
         #[cfg(target_os = "windows")]
         let update_remote_user_uid = false;
         let use_podman = self.docker_client.engine_kind() == EngineKind::Podman;
@@ -1520,6 +1596,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         )?;
 
         Ok(DevContainerUp {
+            created_at: running_container.created.clone(),
             started_at: running_container
                 .state
                 .as_ref()
@@ -1527,7 +1604,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             container_id: running_container.id,
             remote_user,
             remote_workspace_folder: remote_workspace_folder.display().to_string(),
-            extension_ids: self.extension_ids(),
+            extension_ids: self.extension_ids(self.root_image_metadata()),
             remote_env,
         })
     }
@@ -2088,6 +2165,24 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         Ok(image)
     }
 
+    /// Whether `updateRemoteUserUID` is on: what the configuration says, or
+    /// else the last layer of the image that says it. It is on by default.
+    #[cfg(not(target_os = "windows"))]
+    fn updates_remote_user_uid(
+        &self,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
+    ) -> bool {
+        self.dev_container()
+            .update_remote_user_uid
+            .or_else(|| {
+                metadata
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.get("updateRemoteUserUID")?.as_bool())
+            })
+            .unwrap_or(true)
+    }
+
     #[cfg(target_os = "windows")]
     fn should_update_remote_user_uid(
         &self,
@@ -2113,7 +2208,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         if self.features_build_info.is_none() {
             return Ok(false);
         }
-        if self.dev_container().update_remote_user_uid == Some(false) {
+        let metadata = image.config.labels.metadata.as_deref().unwrap_or_default();
+        if !self.updates_remote_user_uid(metadata) {
             return Ok(false);
         }
         let remote_user = get_remote_user_from_config(image, self)?;
@@ -2568,22 +2664,74 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     }
 
     fn remote_workspace_folder(&self) -> Result<PathBuf, DevContainerError> {
-        self.dev_container()
-            .workspace_folder
-            .as_ref()
-            .map(|folder| PathBuf::from(folder))
-            .or(Some(
-                // We explicitly use "/" here, instead of PathBuf::join
-                // because we want remote targets to use unix-style filepaths,
-                // even on a Windows host
-                PathBuf::from(format!(
-                    "{}/{}",
-                    DEFAULT_REMOTE_PROJECT_DIR,
-                    self.local_workspace_base_name()?
-                )),
-            ))
-            .ok_or(DevContainerError::DevContainerParseFailed)
+        if let Some(folder) = &self.dev_container().workspace_folder {
+            return Ok(PathBuf::from(folder));
+        }
+        // We explicitly use "/" here, instead of PathBuf::join
+        // because we want remote targets to use unix-style filepaths,
+        // even on a Windows host
+        let mut folder = self.default_workspace_mount_target()?;
+        if let Ok(path_in_mount) = self
+            .local_project_directory
+            .strip_prefix(&self.workspace_mount_directory)
+        {
+            for component in path_in_mount.components() {
+                folder.push('/');
+                folder.push_str(&component.as_os_str().to_string_lossy());
+            }
+        }
+        Ok(PathBuf::from(folder))
     }
+
+    /// The folder of the project in a container that exists already. It may
+    /// mount the project another way than a new container would, when an
+    /// earlier version or another tool created it.
+    fn remote_workspace_folder_in(
+        &self,
+        container: &DockerInspect,
+    ) -> Result<PathBuf, DevContainerError> {
+        let default_folder = self.remote_workspace_folder()?;
+        let config = self.dev_container();
+        if config.workspace_folder.is_some()
+            || config.workspace_mount.is_some()
+            || self.workspace_volume.is_some()
+            || config.build_type() == DevContainerBuildType::DockerCompose
+        {
+            return Ok(default_folder);
+        }
+        let project_mount = container
+            .mounts
+            .iter()
+            .flatten()
+            .filter_map(|mount| {
+                let path_in_mount = self
+                    .local_project_directory
+                    .strip_prefix(&mount.source)
+                    .ok()?;
+                Some((mount, path_in_mount))
+            })
+            .min_by_key(|(_, path_in_mount)| path_in_mount.components().count());
+        let Some((mount, path_in_mount)) = project_mount else {
+            return Ok(default_folder);
+        };
+        let mut folder = mount.destination.trim_end_matches('/').to_string();
+        for component in path_in_mount.components() {
+            folder.push('/');
+            folder.push_str(&component.as_os_str().to_string_lossy());
+        }
+        Ok(PathBuf::from(folder))
+    }
+
+    fn default_workspace_mount_target(&self) -> Result<String, DevContainerError> {
+        let Some(directory_name) = self.workspace_mount_directory.file_name() else {
+            return Err(DevContainerError::DevContainerParseFailed);
+        };
+        Ok(format!(
+            "{DEFAULT_REMOTE_PROJECT_DIR}/{}",
+            directory_name.display()
+        ))
+    }
+
     fn remote_workspace_base_name(&self) -> Result<String, DevContainerError> {
         self.remote_workspace_folder().and_then(|f| {
             f.file_name()
@@ -2604,20 +2752,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         if let Some(mount) = &self.dev_container().workspace_mount {
             return Ok(mount.clone());
         }
-        let Some(project_directory_name) = self.local_project_directory.file_name() else {
-            return Err(DevContainerError::DevContainerParseFailed);
-        };
-
         Ok(MountDefinition {
-            source: Some(self.local_workspace_folder()),
-            // We explicitly use "/" here, instead of PathBuf::join
-            // because we want the remote target to use unix-style filepaths,
-            // even on a Windows host
-            target: format!(
-                "{}/{}",
-                PathBuf::from(DEFAULT_REMOTE_PROJECT_DIR).display(),
-                project_directory_name.display()
-            ),
+            source: Some(self.workspace_mount_directory.display().to_string()),
+            target: self.default_workspace_mount_target()?,
             mount_type: None,
             ..Default::default()
         })
@@ -2787,12 +2924,41 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         Ok(command)
     }
 
-    fn extension_ids(&self) -> Vec<String> {
-        self.dev_container()
+    /// The extensions that the image, whose metadata is given, the Features
+    /// and the configuration ask for, in that order.
+    fn extension_ids(
+        &self,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
+    ) -> Vec<String> {
+        let feature_entries: Vec<_> = self
+            .features
+            .iter()
+            .map(|feature| feature.build_metadata_entry())
+            .collect();
+        let inherited = metadata
+            .iter()
+            .filter_map(|entry| entry.get("customizations"))
+            .chain(
+                feature_entries
+                    .iter()
+                    .filter_map(|entry| entry.get("customizations")),
+            )
+            .filter_map(|customizations| customizations.get("zed")?.get("extensions")?.as_array())
+            .flatten()
+            .filter_map(|extension_id| Some(extension_id.as_str()?.to_string()));
+        let configured = self
+            .dev_container()
             .customizations
-            .as_ref()
-            .map(|c| c.zed.extensions.clone())
-            .unwrap_or_default()
+            .iter()
+            .flat_map(|customizations| customizations.zed.extensions.iter().cloned());
+
+        let mut extension_ids = Vec::new();
+        for extension_id in inherited.chain(configured) {
+            if !extension_ids.contains(&extension_id) {
+                extension_ids.push(extension_id);
+            }
+        }
+        extension_ids
     }
 
     /// Connects to the project's dev container, creating it when needed.
@@ -2957,6 +3123,32 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
     }
 
+    /// Has the git of a new container trust the repository of the project
+    /// when the remote user does not own its files, as when that user is
+    /// root: git otherwise refuses to work in it.
+    async fn trust_repository(&self, devcontainer_up: &DevContainerUp) {
+        let script = format!(
+            r#"directory={folder}
+while [ "$directory" != / ] && [ ! -e "$directory/.git" ]; do
+  directory="$(dirname "$directory")"
+done
+[ -e "$directory/.git" ] || exit 0
+command -v git >/dev/null 2>&1 || exit 0
+owner="$(stat -c %u "$directory" 2>/dev/null)" || exit 0
+user_id="$(id -u {user} 2>/dev/null)" || exit 0
+[ "$owner" = "$user_id" ] || git config --system --add safe.directory "$directory""#,
+            folder = shell_single_quote(&devcontainer_up.remote_workspace_folder),
+            user = shell_single_quote(&devcontainer_up.remote_user),
+        );
+        let trusted = self
+            .docker_client
+            .run_script_in_container(&devcontainer_up.container_id, "root", &script)
+            .await;
+        if let Err(error) = trusted {
+            log::warn!("Failed to have git trust the repository in the dev container: {error}");
+        }
+    }
+
     /// Has the Docker of the container, when it has one, ask Zed for the
     /// logins of registries, which Zed answers with those of the machine it
     /// runs on. A container that already has a Docker configuration keeps it.
@@ -3011,15 +3203,37 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         container_started: bool,
     ) -> Result<(), DevContainerError> {
         self.copy_git_config(devcontainer_up).await;
+        if existing_container.is_none() {
+            self.trust_repository(devcontainer_up).await;
+        }
         self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
-        if existing_container.is_none() {
-            hooks.extend([
-                LifecycleHook::OnCreate,
-                LifecycleHook::UpdateContent,
-                LifecycleHook::PostCreate,
-            ]);
+        match (existing_container, &devcontainer_up.created_at) {
+            (None, _) => hooks.extend(LifecycleHook::CREATION),
+            // The creation of the container may have stopped before the end of
+            // these commands, or been left to this editor by another tool.
+            (Some(_), Some(created_at)) => {
+                let completed = self
+                    .docker_client
+                    .run_script_in_container(
+                        &devcontainer_up.container_id,
+                        &devcontainer_up.remote_user,
+                        &completed_creation_hooks_script(created_at),
+                    )
+                    .await;
+                match completed {
+                    Ok(completed) => {
+                        hooks.extend(LifecycleHook::CREATION.into_iter().filter(|hook| {
+                            !completed.lines().any(|name| name == hook.property_name())
+                        }))
+                    }
+                    Err(error) => log::warn!(
+                        "Failed to read which creation commands have run in the dev container: {error}"
+                    ),
+                }
+            }
+            (Some(_), None) => {}
         }
         if devcontainer_up.started_at.is_some() || container_started {
             hooks.push(LifecycleHook::PostStart);
@@ -3150,9 +3364,10 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         let lifecycle_runner = LifecycleRunner {
             docker_client: self.docker_client.clone(),
             container_id: devcontainer_up.container_id.clone(),
-            remote_folder: self.remote_workspace_folder()?.display().to_string(),
+            remote_folder: devcontainer_up.remote_workspace_folder.clone(),
             remote_user: devcontainer_up.remote_user.clone(),
             remote_env,
+            created_at: devcontainer_up.created_at.clone(),
             creation_log: self.creation_log.clone(),
         };
         lifecycle_runner.run(stages).await?;
@@ -3253,7 +3468,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
 
             let remote_user = get_remote_user_from_config(&docker_inspect, self)?;
 
-            let remote_folder = self.remote_workspace_folder()?;
+            let remote_folder = self.remote_workspace_folder_in(&docker_inspect)?;
 
             let remote_env = self.runtime_remote_env(
                 &docker_inspect.config.env_as_map()?,
@@ -3266,6 +3481,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
             )?;
 
             let dev_container_up = DevContainerUp {
+                created_at: docker_inspect.created.clone(),
                 started_at: docker_inspect
                     .state
                     .as_ref()
@@ -3273,7 +3489,14 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                 container_id: docker_ps.id,
                 remote_user: remote_user,
                 remote_workspace_folder: remote_folder.display().to_string(),
-                extension_ids: self.extension_ids(),
+                extension_ids: self.extension_ids(
+                    docker_inspect
+                        .config
+                        .labels
+                        .metadata
+                        .as_deref()
+                        .unwrap_or_default(),
+                ),
                 remote_env,
             };
 
@@ -4170,6 +4393,40 @@ fn get_remote_user_from_config(
             }
         }
     }
+    // Without `remoteUser`, the user is the one the container runs as: the
+    // one that `runArgs` names, the `containerUser`, or else the user of the
+    // image.
+    let run_arguments = devcontainer
+        .dev_container()
+        .run_args
+        .as_deref()
+        .unwrap_or_default();
+    for (index, argument) in run_arguments.iter().enumerate().rev() {
+        if argument == "-u" || argument == "--user" {
+            if let Some(user) = run_arguments.get(index + 1) {
+                return Ok(user.clone());
+            }
+        } else if let Some(user) = argument
+            .strip_prefix("--user=")
+            .or_else(|| argument.strip_prefix("-u="))
+        {
+            return Ok(user.to_string());
+        }
+    }
+    if let Some(user) = &devcontainer.dev_container().container_user {
+        return Ok(user.clone());
+    }
+    let inherited_container_user = docker_config
+        .config
+        .labels
+        .metadata
+        .iter()
+        .flatten()
+        .rev()
+        .find_map(|entry| entry.get("containerUser")?.as_str());
+    if let Some(user) = inherited_container_user {
+        return Ok(user.to_string());
+    }
     if let Some(image_user) = &docker_config.config.image_user {
         if !image_user.is_empty() {
             return Ok(image_user.to_string());
@@ -4264,22 +4521,47 @@ pub(crate) fn command_to_shell_string(command: &Command) -> String {
         .join(" ")
 }
 
+/// Sets `marker_directory` to where the Dev Containers CLI records, in the
+/// container, which lifecycle commands have run.
+const MARKER_DIRECTORY_SCRIPT: &str = r#"user_id="$(id -u)"
+home_directory="${HOME:-}"
+if [ -z "$home_directory" ]; then
+  home_directory="$( (command -v getent >/dev/null 2>&1 && getent passwd "$user_id" || grep -E "^[^:]*:[^:]*:${user_id}:" /etc/passwd || true) | head -n 1 | cut -d: -f6)"
+fi
+if [ -z "$home_directory" ]; then
+  home_directory=/root
+fi
+marker_directory="$home_directory/.devcontainer"
+"#;
+
+/// Prints the creation commands whose marker says that they have run in the
+/// container created at `created_at`.
+fn completed_creation_hooks_script(created_at: &str) -> String {
+    let created_at = shell_single_quote(created_at);
+    format!(
+        r#"{MARKER_DIRECTORY_SCRIPT}for hook in onCreateCommand updateContentCommand postCreateCommand; do
+  if [ "$(cat "$marker_directory/.${{hook}}Marker" 2>/dev/null)" = {created_at} ]; then
+    echo "$hook"
+  fi
+done"#
+    )
+}
+
+fn mark_creation_hook_script(hook: LifecycleHook, created_at: &str) -> String {
+    let created_at = shell_single_quote(created_at);
+    let hook = hook.property_name();
+    format!(
+        r#"{MARKER_DIRECTORY_SCRIPT}mkdir -p "$marker_directory" && printf '%s' {created_at} > "$marker_directory/.{hook}Marker""#
+    )
+}
+
 fn post_start_marker_script(
     started_at: &str,
     commands: impl IntoIterator<Item = Command>,
 ) -> String {
     let started_at = shell_single_quote(started_at);
     let mut script = format!(
-        r#"user_id="$(id -u)"
-home_directory="${{HOME:-}}"
-if [ -z "$home_directory" ]; then
-  home_directory="$( (command -v getent >/dev/null 2>&1 && getent passwd "$user_id" || grep -E "^[^:]*:[^:]*:${{user_id}}:" /etc/passwd || true) | head -n 1 | cut -d: -f6)"
-fi
-if [ -z "$home_directory" ]; then
-  home_directory=/root
-fi
-marker_directory="$home_directory/.devcontainer"
-marker="$marker_directory/.postStartCommandMarker"
+        r#"{MARKER_DIRECTORY_SCRIPT}marker="$marker_directory/.postStartCommandMarker"
 started_at={started_at}
 marker_available=false
 if mkdir -p "$marker_directory"; then
@@ -4611,6 +4893,7 @@ mod test {
         let (_, devcontainer_manifest) =
             init_default_devcontainer_manifest(cx, "{}").await.unwrap();
         let docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -4634,6 +4917,7 @@ mod test {
         let (_, devcontainer_manifest) =
             init_default_devcontainer_manifest(cx, "{}").await.unwrap();
         let docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4672,6 +4956,7 @@ mod test {
         let (_, devcontainer_manifest) =
             init_default_devcontainer_manifest(cx, "{}").await.unwrap();
         let docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4727,6 +5012,7 @@ mod test {
             serde_json_lenient::Value::String("vsCode".to_string()),
         );
         let given_docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4757,6 +5043,7 @@ mod test {
             serde_json_lenient::Value::String("vsCode".to_string()),
         );
         let given_docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4824,6 +5111,7 @@ mod test {
         .unwrap();
         let build_resources = DockerBuildResources {
             image: DockerInspect {
+                created: None,
                 id: "mcr.microsoft.com/devcontainers/base:ubuntu".to_string(),
                 config: DockerInspectConfig {
                     labels: DockerConfigLabels {
@@ -4922,6 +5210,7 @@ mod test {
         devcontainer_manifest.parse_nonremote_vars().unwrap();
 
         let base_image = DockerInspect {
+            created: None,
             id: "mcr.microsoft.com/devcontainers/base:ubuntu".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -4990,6 +5279,7 @@ mod test {
         )
         .unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5069,6 +5359,7 @@ mod test {
         )
         .unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5100,6 +5391,7 @@ mod test {
         let metadata =
             serde_json_lenient::from_str(r#"[{ "containerUser": "vscode" }, {}]"#).unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5186,6 +5478,7 @@ mod test {
         )
         .unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5471,6 +5764,7 @@ mod test {
         devcontainer_manifest.parse_nonremote_vars().unwrap();
 
         let devcontainer_up = DevContainerUp {
+            created_at: None,
             started_at: Some("2026-06-23T10:00:00Z".to_string()),
             container_id: "container".to_string(),
             remote_user: "root".to_string(),
@@ -5480,6 +5774,7 @@ mod test {
         };
 
         let container_without_metadata = DockerInspect {
+            created: None,
             id: "container".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -5530,6 +5825,258 @@ mod test {
                 .collect::<Vec<_>>(),
             vec![OsStr::new("-c"), OsStr::new("echo post-attach")]
         );
+    }
+
+    #[gpui::test]
+    async fn should_not_set_the_remote_environment_variables_that_are_null(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "remoteEnv": { "FROM_IMAGE": null, "FROM_CONFIG": "config" }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let metadata: Vec<HashMap<String, serde_json_lenient::Value>> =
+            serde_json_lenient::from_str(
+                r#"[{ "remoteEnv": { "FROM_IMAGE": "image", "KEPT": "image", "UNSET": "image" } },
+                { "remoteEnv": { "UNSET": null } }]"#,
+            )
+            .unwrap();
+
+        let remote_env = devcontainer_manifest
+            .runtime_remote_env(&HashMap::new(), &metadata)
+            .unwrap();
+
+        assert_eq!(
+            remote_env,
+            HashMap::from([
+                ("FROM_CONFIG".to_string(), "config".to_string()),
+                ("KEPT".to_string(), "image".to_string()),
+            ])
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_resume_the_creation_commands_that_did_not_complete(cx: &mut TestAppContext) {
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "onCreateCommand": "echo on-create",
+                "updateContentCommand": "echo update-content",
+                "postCreateCommand": "echo post-create"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let created_at = "2026-06-23T09:00:00.123456789Z";
+        let home_directory = temporary_home_directory("creation-markers");
+        let marker_directory = home_directory.join(".devcontainer");
+        // What the Dev Containers CLI leaves in a container whose creation
+        // stopped after `onCreateCommand`.
+        std_fs::create_dir_all(&marker_directory).unwrap();
+        std_fs::write(
+            marker_directory.join(".onCreateCommandMarker"),
+            format!("{created_at}\n"),
+        )
+        .unwrap();
+        *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+
+        let devcontainer_up = DevContainerUp {
+            created_at: Some(created_at.to_string()),
+            started_at: None,
+            container_id: "container".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: "/workspaces/project".to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+        let container = DockerInspect {
+            created: Some(created_at.to_string()),
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+        let commands_run = || {
+            std::mem::take(
+                &mut *test_dependencies
+                    .docker
+                    .exec_commands_recorded
+                    .lock()
+                    .unwrap(),
+            )
+            .iter()
+            .filter_map(|exec| {
+                Some(
+                    exec._inner_command
+                        .get_args()
+                        .last()?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, Some(&container), false)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(commands_run(), ["echo update-content", "echo post-create"]);
+        for marker in [".updateContentCommandMarker", ".postCreateCommandMarker"] {
+            assert_eq!(
+                std_fs::read_to_string(marker_directory.join(marker))
+                    .unwrap()
+                    .trim_end(),
+                created_at
+            );
+        }
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, Some(&container), false)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(commands_run(), Vec::<String>::new());
+
+        std_fs::remove_dir_all(home_directory).unwrap();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_mount_the_git_repository_that_contains_the_project(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(Path::new("/path/to/.git")).await.unwrap();
+        let (_, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            fs,
+            fake_http_client(),
+            Arc::new(FakeDocker::new()),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{ "image": "test_image:latest" }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let mount = devcontainer_manifest.remote_workspace_mount().unwrap();
+        assert_eq!(mount.source.as_deref(), Some("/path/to"));
+        assert_eq!(mount.target, "/workspaces/to");
+        assert_eq!(
+            devcontainer_manifest.remote_workspace_folder().unwrap(),
+            PathBuf::from("/workspaces/to/local/project")
+        );
+
+        // A container that an earlier version created mounts the project alone.
+        let earlier_container = DockerInspect {
+            created: None,
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
+            },
+            mounts: Some(vec![DockerInspectMount {
+                source: "/path/to/local/project".to_string(),
+                destination: "/workspaces/project".to_string(),
+            }]),
+            state: None,
+        };
+        assert_eq!(
+            devcontainer_manifest
+                .remote_workspace_folder_in(&earlier_container)
+                .unwrap(),
+            PathBuf::from("/workspaces/project")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn should_have_git_trust_a_repository_that_the_remote_user_does_not_own(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home_directory = temporary_home_directory("safe-directory");
+        let repository = home_directory.join("repository");
+        let project = repository.join("packages/app");
+        std_fs::create_dir_all(repository.join(".git")).unwrap();
+        std_fs::create_dir_all(&project).unwrap();
+        // Stands for the git of the container, and records what it is asked.
+        let git = home_directory.join("bin/git");
+        let git_calls = home_directory.join("git-calls");
+        std_fs::create_dir_all(home_directory.join("bin")).unwrap();
+        std_fs::write(
+            &git,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", git_calls.display()),
+        )
+        .unwrap();
+        std_fs::set_permissions(&git, std_fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut owner = Command::new("id");
+        owner.arg("-un");
+        let owner = String::from_utf8(gpui::block_on(owner.output()).unwrap().stdout).unwrap();
+        for (remote_user, expected_git_calls) in [
+            (owner.trim(), None),
+            (
+                "nobody",
+                Some(format!(
+                    "config --system --add safe.directory {}\n",
+                    repository.display()
+                )),
+            ),
+        ] {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_default_devcontainer_manifest(cx, r#"{ "image": "test_image:latest" }"#)
+                    .await
+                    .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+            let devcontainer_up = DevContainerUp {
+                created_at: None,
+                started_at: None,
+                container_id: "container".to_string(),
+                remote_user: remote_user.to_string(),
+                remote_workspace_folder: project.display().to_string(),
+                extension_ids: Vec::new(),
+                remote_env: HashMap::new(),
+            };
+
+            devcontainer_manifest
+                .run_remote_scripts(&devcontainer_up, None, true)
+                .await
+                .unwrap();
+            cx.run_until_parked();
+
+            assert_eq!(
+                std_fs::read_to_string(&git_calls).ok(),
+                expected_git_calls,
+                "{remote_user}"
+            );
+        }
+
+        std_fs::remove_dir_all(home_directory).unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -5976,6 +6523,13 @@ mod test {
 
         // ${devcontainerId}
         let devcontainer_id = devcontainer_manifest.devcontainer_id();
+        // What the Dev Containers CLI computes for this folder and this
+        // configuration file, so that both tools name the same volumes.
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(
+            devcontainer_id,
+            "1e5jbac1rssfqal2a6d6sgbn6phc23i7nvg0n8f8eo7kg9p2gsur"
+        );
         assert_eq!(
             variable_replaced_devcontainer.name,
             Some(format!("myDevContainer-{devcontainer_id}"))
@@ -7374,11 +7928,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         assert!(!runtime_config.services.contains_key("db"));
         assert!(app_service.ports.is_empty());
 
-        assert!(
-            runtime_config
-                .volumes
-                .contains_key("dind-var-lib-docker-42dad4b4ca7b8ced")
-        )
+        assert!(runtime_config.volumes.contains_key(
+            "dind-var-lib-docker-1e5jbac1rssfqal2a6d6sgbn6phc23i7nvg0n8f8eo7kg9p2gsur"
+        ))
     }
 
     #[gpui::test]
@@ -9090,6 +9642,81 @@ chmod +x ./install.sh
     }
 
     #[gpui::test]
+    async fn test_installs_the_extensions_that_the_image_asks_for(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "customizations": { "zed": { "extensions": ["toml", "html"] } }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[
+                { "customizations": { "vscode": { "extensions": ["rust-lang.rust-analyzer"] } } },
+                { "customizations": { "zed": { "extensions": ["dockerfile", "toml"] } } }
+            ]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            devcontainer_up.extension_ids,
+            ["dockerfile", "toml", "html"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_the_remote_user_defaults_to_the_user_of_the_container(cx: &mut TestAppContext) {
+        for (config, expected_remote_user) in [
+            (
+                r#"{ "image": "test_image:latest", "containerUser": "node" }"#,
+                "node",
+            ),
+            (
+                r#"{ "image": "test_image:latest", "containerUser": "node", "runArgs": ["--user=app"] }"#,
+                "app",
+            ),
+            (
+                r#"{ "image": "test_image:latest", "runArgs": ["-u", "app", "--init"] }"#,
+                "app",
+            ),
+            (
+                r#"{ "image": "test_image:latest", "containerUser": "node", "remoteUser": "dev" }"#,
+                "dev",
+            ),
+        ] {
+            let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(cx, config)
+                .await
+                .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            let image = DockerInspect {
+                created: None,
+                id: "image".to_string(),
+                config: DockerInspectConfig {
+                    labels: DockerConfigLabels { metadata: None },
+                    image_user: Some("ubuntu".to_string()),
+                    env: Vec::new(),
+                    entrypoint: Vec::new(),
+                    cmd: Vec::new(),
+                },
+                mounts: None,
+                state: None,
+            };
+
+            assert_eq!(
+                get_remote_user_from_config(&image, &devcontainer_manifest).unwrap(),
+                expected_remote_user,
+                "{config}"
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_existing_container_uses_the_remote_env_of_its_metadata(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
@@ -10600,6 +11227,31 @@ chmod +x ./install.sh
 
     #[cfg(not(target_os = "windows"))]
     #[gpui::test]
+    async fn test_keeps_the_user_ids_of_an_image_that_asks_for_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "name": "cli-keep-ids", "image": "test_image:latest" }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[{ "remoteUser": "node", "updateRemoteUserUID": false }]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let writes_uid_dockerfile = test_dependencies.fs.files().iter().any(|file| {
+            file.file_name()
+                .is_some_and(|name| name == "updateUID.Dockerfile")
+        });
+        assert!(!writes_uid_dockerfile);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
     async fn test_spawns_devcontainer_with_plain_image(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         env_logger::try_init().ok();
@@ -11311,6 +11963,9 @@ RUN echo $RUBY_VERSION2
         running_container_ids: Mutex<Vec<String>>,
         user_environment: Mutex<HashMap<String, String>>,
         user_environment_probes: Mutex<Vec<UserEnvProbe>>,
+        /// The directory of this machine that stands for the home directory
+        /// of the user in the container, for the scripts that Zed runs there.
+        container_home: Mutex<Option<PathBuf>>,
         has_buildx: bool,
         gpu_support: bool,
         standalone_compose: bool,
@@ -11346,6 +12001,7 @@ RUN echo $RUBY_VERSION2
                 running_container_ids: Mutex::new(Vec::new()),
                 user_environment: Mutex::new(HashMap::new()),
                 user_environment_probes: Mutex::new(Vec::new()),
+                container_home: Mutex::new(None),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
                 removed_container_ids: Mutex::new(Vec::new()),
@@ -11415,6 +12071,7 @@ RUN echo $RUBY_VERSION2
         fn default_inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc104"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11435,6 +12092,7 @@ RUN echo $RUBY_VERSION2
             }
             if id == "mcr.microsoft.com/devcontainers/rust:2-1-bookworm" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:39ad1c7264794d60e3bc449d9d8877a8e486d19ad8fba80f5369def6a2408392"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11469,6 +12127,7 @@ RUN echo $RUBY_VERSION2
             }
             if id.starts_with("cli_") {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc105"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11489,6 +12148,7 @@ RUN echo $RUBY_VERSION2
             }
             if id == "found_docker_ps" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc105"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11512,6 +12172,7 @@ RUN echo $RUBY_VERSION2
             }
             if id.starts_with("rust_a-") {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:9da65c34ab809e763b13d238fd7a0f129fcabd533627d340f293308cb63620a0"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11546,6 +12207,7 @@ RUN echo $RUBY_VERSION2
             }
             if id == "test_image:latest" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc104"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11847,6 +12509,37 @@ RUN echo $RUBY_VERSION2
         ) -> Result<HashMap<String, String>, DevContainerError> {
             self.user_environment_probes.lock().unwrap().push(probe);
             Ok(self.user_environment.lock().unwrap().clone())
+        }
+        async fn run_script_in_container(
+            &self,
+            container_id: &str,
+            _user: &str,
+            script: &str,
+        ) -> Result<String, DevContainerError> {
+            let Some(container_home) = self.container_home.lock().unwrap().clone() else {
+                return Err(DevContainerError::ContainerNotValid(
+                    container_id.to_string(),
+                ));
+            };
+            // Programs put in `bin` stand for the ones of the container.
+            let path = format!(
+                "{}:{}",
+                container_home.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(script)
+                .env("HOME", container_home)
+                .env("PATH", path);
+            let output = gpui::block_on(command.output()).unwrap();
+            if !output.status.success() {
+                return Err(DevContainerError::ContainerNotValid(
+                    container_id.to_string(),
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
             if self.starts_containers_that_stop {

@@ -269,6 +269,7 @@ Zed leaves containers it did not create as dev containers running.
 
 Zed runs the lifecycle commands of `devcontainer.json`, after the ones declared by the image and by the Features it installs, in the order the specification defines: `initializeCommand` on the host, then `onCreateCommand`, `updateContentCommand`, `postCreateCommand`, `postStartCommand` and `postAttachCommand` in the container.
 A command written as an object runs its named entries in parallel.
+The three commands that follow the creation of the container run once in it. Zed records each one in the container when it finishes, the way the Dev Containers CLI does, so one that did not finish runs the next time you open the container, and a container that another tool created is not set up twice.
 Commands run in the container get the environment of the user's shell, started the way `userEnvProbe` says (a login interactive shell by default), so tools that the shell startup files put on the `PATH` are found. `remoteEnv` overrides it.
 
 Zed connects to the container as soon as the command named by `waitFor` has finished, which is `updateContentCommand` unless you set it.
@@ -295,6 +296,10 @@ Zed fetches the Features of a private registry with the credentials that `docker
 ## Git
 
 When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the project is on into the home directory of the container user, so that git knows who you are there. A container that already has a `~/.gitconfig` keeps its own. Set `dev_container_copy_git_config` to `false` in your settings to keep yours out of the containers.
+
+When the folder you open is inside a git repository, Zed mounts the whole repository in the container, at `/workspaces/<name of the repository>`, and opens the folder there, so that git works in the container as it does on your machine. This does not apply to a configuration that sets `workspaceMount`, nor to Docker Compose, where the Compose file says what is mounted.
+
+When the user of a new container does not own the files of the repository, as when that user is `root`, git would refuse to work in it. Zed then adds the repository to `safe.directory` in the git configuration of the container.
 
 ## Host requirements
 
@@ -354,6 +359,8 @@ You can specify extensions in `.devcontainer/devcontainer.json` under the "custo
 ```
 
 Note that extensions load for the Zed session, so these extensions will exist on your local Zed instances as well.
+
+The extensions that the image or a Feature asks for the same way, in its own `customizations.zed.extensions`, are installed too.
 
 ## Known Limitations
 
