@@ -65,6 +65,10 @@ pub(crate) struct DevContainerUp {
     pub(crate) remote_env: HashMap<String, String>,
     #[serde(default)]
     pub(crate) started_at: Option<String>,
+    /// When the container was created, which tells whether the commands that
+    /// follow its creation have run in it.
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
 }
 
 #[derive(Debug)]
