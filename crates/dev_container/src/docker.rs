@@ -36,6 +36,8 @@ pub(crate) struct DockerState {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct DockerInspect {
     pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) created: Option<String>,
     pub(crate) config: DockerInspectConfig,
     pub(crate) mounts: Option<Vec<DockerInspectMount>>,
     pub(crate) state: Option<DockerState>,
@@ -947,6 +949,30 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
         }
         Ok(environment)
     }
+    async fn run_script_in_container(
+        &self,
+        container_id: &str,
+        user: &str,
+        script: &str,
+    ) -> Result<String, DevContainerError> {
+        let mut command = Command::new(&self.docker_cli);
+        command.args(&["exec", "-u", user, container_id, "sh", "-c", script]);
+
+        let output = command.output().await.map_err(|e| {
+            log::error!("Error running a script in the container: {e}");
+            DevContainerError::ContainerNotValid(container_id.to_string())
+        })?;
+        if !output.status.success() {
+            log::error!(
+                "A script failed in the container: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Err(DevContainerError::ContainerNotValid(
+                container_id.to_string(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
     async fn start_container(&self, id: &str) -> Result<(), DevContainerError> {
         let mut command = Command::new(&self.docker_cli);
 
@@ -1402,6 +1428,14 @@ pub(crate) trait DockerClient: Send + Sync {
         user: &str,
         probe: UserEnvProbe,
     ) -> Result<HashMap<String, String>, DevContainerError>;
+    /// Runs a script of Zed's own in the container and returns what it
+    /// prints. Unlike the commands of the configuration, it is not logged.
+    async fn run_script_in_container(
+        &self,
+        container_id: &str,
+        user: &str,
+        script: &str,
+    ) -> Result<String, DevContainerError>;
     async fn start_container(&self, id: &str) -> Result<(), DevContainerError>;
     async fn remove_container(&self, id: &str) -> Result<(), DevContainerError>;
     async fn find_process_by_filters(

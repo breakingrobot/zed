@@ -497,6 +497,13 @@ pub(crate) enum LifecycleHook {
 }
 
 impl LifecycleHook {
+    /// The hooks that follow the creation of a container, and run once in it.
+    pub(crate) const CREATION: [LifecycleHook; 3] = [
+        LifecycleHook::OnCreate,
+        LifecycleHook::UpdateContent,
+        LifecycleHook::PostCreate,
+    ];
+
     /// The name of the property declaring the commands of this hook.
     pub(crate) fn property_name(&self) -> &'static str {
         match self {

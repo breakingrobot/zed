@@ -142,6 +142,9 @@ struct LifecycleRunner {
     remote_folder: String,
     remote_user: String,
     remote_env: HashMap<String, String>,
+    /// When the container was created, to record in it which of the commands
+    /// that follow its creation have run.
+    created_at: Option<String>,
     creation_log: CreationLog,
 }
 
@@ -174,6 +177,24 @@ impl LifecycleRunner {
                     )
                 });
                 futures::future::try_join_all(commands).await?;
+            }
+            if let Some(created_at) = &self.created_at
+                && LifecycleHook::CREATION.contains(&hook)
+            {
+                let marked = self
+                    .docker_client
+                    .run_script_in_container(
+                        &self.container_id,
+                        &self.remote_user,
+                        &mark_creation_hook_script(hook, created_at),
+                    )
+                    .await;
+                if let Err(error) = marked {
+                    log::warn!(
+                        "Failed to record that the {} ran in the dev container: {error}",
+                        hook.property_name()
+                    );
+                }
             }
         }
         Ok(())
@@ -1520,6 +1541,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         )?;
 
         Ok(DevContainerUp {
+            created_at: running_container.created.clone(),
             started_at: running_container
                 .state
                 .as_ref()
@@ -3014,12 +3036,31 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
-        if existing_container.is_none() {
-            hooks.extend([
-                LifecycleHook::OnCreate,
-                LifecycleHook::UpdateContent,
-                LifecycleHook::PostCreate,
-            ]);
+        match (existing_container, &devcontainer_up.created_at) {
+            (None, _) => hooks.extend(LifecycleHook::CREATION),
+            // The creation of the container may have stopped before the end of
+            // these commands, or been left to this editor by another tool.
+            (Some(_), Some(created_at)) => {
+                let completed = self
+                    .docker_client
+                    .run_script_in_container(
+                        &devcontainer_up.container_id,
+                        &devcontainer_up.remote_user,
+                        &completed_creation_hooks_script(created_at),
+                    )
+                    .await;
+                match completed {
+                    Ok(completed) => {
+                        hooks.extend(LifecycleHook::CREATION.into_iter().filter(|hook| {
+                            !completed.lines().any(|name| name == hook.property_name())
+                        }))
+                    }
+                    Err(error) => log::warn!(
+                        "Failed to read which creation commands have run in the dev container: {error}"
+                    ),
+                }
+            }
+            (Some(_), None) => {}
         }
         if devcontainer_up.started_at.is_some() || container_started {
             hooks.push(LifecycleHook::PostStart);
@@ -3153,6 +3194,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
             remote_folder: self.remote_workspace_folder()?.display().to_string(),
             remote_user: devcontainer_up.remote_user.clone(),
             remote_env,
+            created_at: devcontainer_up.created_at.clone(),
             creation_log: self.creation_log.clone(),
         };
         lifecycle_runner.run(stages).await?;
@@ -3266,6 +3308,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
             )?;
 
             let dev_container_up = DevContainerUp {
+                created_at: docker_inspect.created.clone(),
                 started_at: docker_inspect
                     .state
                     .as_ref()
@@ -4264,22 +4307,47 @@ pub(crate) fn command_to_shell_string(command: &Command) -> String {
         .join(" ")
 }
 
+/// Sets `marker_directory` to where the Dev Containers CLI records, in the
+/// container, which lifecycle commands have run.
+const MARKER_DIRECTORY_SCRIPT: &str = r#"user_id="$(id -u)"
+home_directory="${HOME:-}"
+if [ -z "$home_directory" ]; then
+  home_directory="$( (command -v getent >/dev/null 2>&1 && getent passwd "$user_id" || grep -E "^[^:]*:[^:]*:${user_id}:" /etc/passwd || true) | head -n 1 | cut -d: -f6)"
+fi
+if [ -z "$home_directory" ]; then
+  home_directory=/root
+fi
+marker_directory="$home_directory/.devcontainer"
+"#;
+
+/// Prints the creation commands whose marker says that they have run in the
+/// container created at `created_at`.
+fn completed_creation_hooks_script(created_at: &str) -> String {
+    let created_at = shell_single_quote(created_at);
+    format!(
+        r#"{MARKER_DIRECTORY_SCRIPT}for hook in onCreateCommand updateContentCommand postCreateCommand; do
+  if [ "$(cat "$marker_directory/.${{hook}}Marker" 2>/dev/null)" = {created_at} ]; then
+    echo "$hook"
+  fi
+done"#
+    )
+}
+
+fn mark_creation_hook_script(hook: LifecycleHook, created_at: &str) -> String {
+    let created_at = shell_single_quote(created_at);
+    let hook = hook.property_name();
+    format!(
+        r#"{MARKER_DIRECTORY_SCRIPT}mkdir -p "$marker_directory" && printf '%s' {created_at} > "$marker_directory/.{hook}Marker""#
+    )
+}
+
 fn post_start_marker_script(
     started_at: &str,
     commands: impl IntoIterator<Item = Command>,
 ) -> String {
     let started_at = shell_single_quote(started_at);
     let mut script = format!(
-        r#"user_id="$(id -u)"
-home_directory="${{HOME:-}}"
-if [ -z "$home_directory" ]; then
-  home_directory="$( (command -v getent >/dev/null 2>&1 && getent passwd "$user_id" || grep -E "^[^:]*:[^:]*:${{user_id}}:" /etc/passwd || true) | head -n 1 | cut -d: -f6)"
-fi
-if [ -z "$home_directory" ]; then
-  home_directory=/root
-fi
-marker_directory="$home_directory/.devcontainer"
-marker="$marker_directory/.postStartCommandMarker"
+        r#"{MARKER_DIRECTORY_SCRIPT}marker="$marker_directory/.postStartCommandMarker"
 started_at={started_at}
 marker_available=false
 if mkdir -p "$marker_directory"; then
@@ -4611,6 +4679,7 @@ mod test {
         let (_, devcontainer_manifest) =
             init_default_devcontainer_manifest(cx, "{}").await.unwrap();
         let docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -4634,6 +4703,7 @@ mod test {
         let (_, devcontainer_manifest) =
             init_default_devcontainer_manifest(cx, "{}").await.unwrap();
         let docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4672,6 +4742,7 @@ mod test {
         let (_, devcontainer_manifest) =
             init_default_devcontainer_manifest(cx, "{}").await.unwrap();
         let docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4727,6 +4798,7 @@ mod test {
             serde_json_lenient::Value::String("vsCode".to_string()),
         );
         let given_docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4757,6 +4829,7 @@ mod test {
             serde_json_lenient::Value::String("vsCode".to_string()),
         );
         let given_docker_config = DockerInspect {
+            created: None,
             id: "docker_id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -4824,6 +4897,7 @@ mod test {
         .unwrap();
         let build_resources = DockerBuildResources {
             image: DockerInspect {
+                created: None,
                 id: "mcr.microsoft.com/devcontainers/base:ubuntu".to_string(),
                 config: DockerInspectConfig {
                     labels: DockerConfigLabels {
@@ -4922,6 +4996,7 @@ mod test {
         devcontainer_manifest.parse_nonremote_vars().unwrap();
 
         let base_image = DockerInspect {
+            created: None,
             id: "mcr.microsoft.com/devcontainers/base:ubuntu".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -4990,6 +5065,7 @@ mod test {
         )
         .unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5069,6 +5145,7 @@ mod test {
         )
         .unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5100,6 +5177,7 @@ mod test {
         let metadata =
             serde_json_lenient::from_str(r#"[{ "containerUser": "vscode" }, {}]"#).unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5186,6 +5264,7 @@ mod test {
         )
         .unwrap();
         let base_image = DockerInspect {
+            created: None,
             id: "base-image-id".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels {
@@ -5471,6 +5550,7 @@ mod test {
         devcontainer_manifest.parse_nonremote_vars().unwrap();
 
         let devcontainer_up = DevContainerUp {
+            created_at: None,
             started_at: Some("2026-06-23T10:00:00Z".to_string()),
             container_id: "container".to_string(),
             remote_user: "root".to_string(),
@@ -5480,6 +5560,7 @@ mod test {
         };
 
         let container_without_metadata = DockerInspect {
+            created: None,
             id: "container".to_string(),
             config: DockerInspectConfig {
                 labels: DockerConfigLabels { metadata: None },
@@ -5530,6 +5611,105 @@ mod test {
                 .collect::<Vec<_>>(),
             vec![OsStr::new("-c"), OsStr::new("echo post-attach")]
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_resume_the_creation_commands_that_did_not_complete(cx: &mut TestAppContext) {
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "onCreateCommand": "echo on-create",
+                "updateContentCommand": "echo update-content",
+                "postCreateCommand": "echo post-create"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let created_at = "2026-06-23T09:00:00.123456789Z";
+        let home_directory = temporary_home_directory("creation-markers");
+        let marker_directory = home_directory.join(".devcontainer");
+        // What the Dev Containers CLI leaves in a container whose creation
+        // stopped after `onCreateCommand`.
+        std_fs::create_dir_all(&marker_directory).unwrap();
+        std_fs::write(
+            marker_directory.join(".onCreateCommandMarker"),
+            format!("{created_at}\n"),
+        )
+        .unwrap();
+        *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+
+        let devcontainer_up = DevContainerUp {
+            created_at: Some(created_at.to_string()),
+            started_at: None,
+            container_id: "container".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: "/workspaces/project".to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+        let container = DockerInspect {
+            created: Some(created_at.to_string()),
+            id: "container".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels { metadata: None },
+                image_user: None,
+                env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+        let commands_run = || {
+            std::mem::take(
+                &mut *test_dependencies
+                    .docker
+                    .exec_commands_recorded
+                    .lock()
+                    .unwrap(),
+            )
+            .iter()
+            .filter_map(|exec| {
+                Some(
+                    exec._inner_command
+                        .get_args()
+                        .last()?
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, Some(&container), false)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(commands_run(), ["echo update-content", "echo post-create"]);
+        for marker in [".updateContentCommandMarker", ".postCreateCommandMarker"] {
+            assert_eq!(
+                std_fs::read_to_string(marker_directory.join(marker))
+                    .unwrap()
+                    .trim_end(),
+                created_at
+            );
+        }
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, Some(&container), false)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(commands_run(), Vec::<String>::new());
+
+        std_fs::remove_dir_all(home_directory).unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -11311,6 +11491,9 @@ RUN echo $RUBY_VERSION2
         running_container_ids: Mutex<Vec<String>>,
         user_environment: Mutex<HashMap<String, String>>,
         user_environment_probes: Mutex<Vec<UserEnvProbe>>,
+        /// The directory of this machine that stands for the home directory
+        /// of the user in the container, for the scripts that Zed runs there.
+        container_home: Mutex<Option<PathBuf>>,
         has_buildx: bool,
         gpu_support: bool,
         standalone_compose: bool,
@@ -11346,6 +11529,7 @@ RUN echo $RUBY_VERSION2
                 running_container_ids: Mutex::new(Vec::new()),
                 user_environment: Mutex::new(HashMap::new()),
                 user_environment_probes: Mutex::new(Vec::new()),
+                container_home: Mutex::new(None),
                 duplicate_container_ids: Mutex::new(None),
                 compose_build_services: Mutex::new(Vec::new()),
                 removed_container_ids: Mutex::new(Vec::new()),
@@ -11415,6 +11599,7 @@ RUN echo $RUBY_VERSION2
         fn default_inspect(&self, id: &String) -> Result<DockerInspect, DevContainerError> {
             if id == "mcr.microsoft.com/devcontainers/typescript-node:1-18-bookworm" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc104"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11435,6 +11620,7 @@ RUN echo $RUBY_VERSION2
             }
             if id == "mcr.microsoft.com/devcontainers/rust:2-1-bookworm" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:39ad1c7264794d60e3bc449d9d8877a8e486d19ad8fba80f5369def6a2408392"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11469,6 +11655,7 @@ RUN echo $RUBY_VERSION2
             }
             if id.starts_with("cli_") {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc105"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11489,6 +11676,7 @@ RUN echo $RUBY_VERSION2
             }
             if id == "found_docker_ps" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc105"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11512,6 +11700,7 @@ RUN echo $RUBY_VERSION2
             }
             if id.starts_with("rust_a-") {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:9da65c34ab809e763b13d238fd7a0f129fcabd533627d340f293308cb63620a0"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11546,6 +11735,7 @@ RUN echo $RUBY_VERSION2
             }
             if id == "test_image:latest" {
                 return Ok(DockerInspect {
+                    created: None,
                     id: "sha256:610e6cfca95280188b021774f8cf69dd6f49bdb6eebc34c5ee2010f4d51cc104"
                         .to_string(),
                     config: DockerInspectConfig {
@@ -11847,6 +12037,27 @@ RUN echo $RUBY_VERSION2
         ) -> Result<HashMap<String, String>, DevContainerError> {
             self.user_environment_probes.lock().unwrap().push(probe);
             Ok(self.user_environment.lock().unwrap().clone())
+        }
+        async fn run_script_in_container(
+            &self,
+            container_id: &str,
+            _user: &str,
+            script: &str,
+        ) -> Result<String, DevContainerError> {
+            let Some(container_home) = self.container_home.lock().unwrap().clone() else {
+                return Err(DevContainerError::ContainerNotValid(
+                    container_id.to_string(),
+                ));
+            };
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(script).env("HOME", container_home);
+            let output = gpui::block_on(command.output()).unwrap();
+            if !output.status.success() {
+                return Err(DevContainerError::ContainerNotValid(
+                    container_id.to_string(),
+                ));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
         async fn start_container(&self, _id: &str) -> Result<(), DevContainerError> {
             if self.starts_containers_that_stop {
