@@ -2,7 +2,7 @@
 //! Zed can make the ports of a dev container reachable where it runs.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
     time::Duration,
@@ -21,7 +21,9 @@ const LISTEN: &str = "0A";
 const DOCKER_DNS_ADDRESS: &str = "0B00007F";
 
 /// Writes the listening ports, separated by spaces on one line, each time
-/// they change, until the standard input is closed.
+/// they change, until the standard input is closed. A port whose program
+/// can be told is followed by `=` and the command line of that program in
+/// hexadecimal, for the port attributes that depend on it.
 pub fn report() -> Result<()> {
     std::thread::spawn(|| {
         let mut input = std::io::stdin();
@@ -31,26 +33,26 @@ pub fn report() -> Result<()> {
     });
 
     let editor = std::env::current_exe().ok();
-    let mut hidden_sockets = HashMap::new();
+    let mut known_sockets: HashMap<ListeningSocket, SocketProgram> = HashMap::new();
     let mut reported = None;
     loop {
         let sockets = listening_sockets();
-        hidden_sockets.retain(|socket, _| sockets.contains(socket));
-        let ports: BTreeSet<u16> = sockets
-            .iter()
-            .filter(|socket| {
-                !*hidden_sockets
-                    .entry(**socket)
-                    .or_insert_with(|| serves_the_editor(socket.inode, editor.as_deref()))
-            })
-            .map(|socket| socket.port)
-            .collect();
+        known_sockets.retain(|socket, _| sockets.contains(socket));
+        let mut ports = BTreeMap::new();
+        for socket in &sockets {
+            let program = known_sockets
+                .entry(*socket)
+                .or_insert_with(|| SocketProgram::of(socket.inode, editor.as_deref()));
+            if !program.serves_the_editor {
+                // A port can be listened on for IPv4 and IPv6 by two sockets.
+                let command: &mut Option<String> = ports.entry(socket.port).or_default();
+                if command.is_none() {
+                    *command = program.command.clone();
+                }
+            }
+        }
         if reported.as_ref() != Some(&ports) {
-            let line = ports
-                .iter()
-                .map(|port| port.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let line = report_line(&ports);
             let mut output = std::io::stdout().lock();
             writeln!(output, "{line}")?;
             output.flush()?;
@@ -58,6 +60,45 @@ pub fn report() -> Result<()> {
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn report_line(ports: &BTreeMap<u16, Option<String>>) -> String {
+    ports
+        .iter()
+        .map(|(port, command)| match command {
+            Some(command) => format!("{port}={}", hex::encode(command)),
+            None => port.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What is known of the program that listens on a socket.
+struct SocketProgram {
+    /// Whether the editor started the program for itself, such as a language
+    /// server, rather than the user in a terminal or the container.
+    serves_the_editor: bool,
+    command: Option<String>,
+}
+
+impl SocketProgram {
+    fn of(inode: u64, editor: Option<&Path>) -> Self {
+        let owner = socket_owner(inode);
+        Self {
+            serves_the_editor: owner
+                .zip(editor)
+                .is_some_and(|(owner, editor)| serves_the_editor(owner, editor)),
+            command: owner.and_then(command_line),
+        }
+    }
+}
+
+/// The command line of a process, with its arguments separated by spaces.
+fn command_line(process: u32) -> Option<String> {
+    let command = std::fs::read(process_directory(process).join("cmdline")).ok()?;
+    let command = String::from_utf8_lossy(&command);
+    let command = command.trim_end_matches('\0').replace('\0', " ");
+    (!command.is_empty()).then_some(command)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,16 +139,9 @@ fn parse_socket_table(table: &str) -> Vec<ListeningSocket> {
         .collect()
 }
 
-/// Whether the socket belongs to a program that the editor started for
-/// itself, such as a language server, rather than one the user runs in a
-/// terminal or that the container starts.
-fn serves_the_editor(inode: u64, editor: Option<&Path>) -> bool {
-    let Some(editor) = editor else {
-        return false;
-    };
-    let Some(owner) = socket_owner(inode) else {
-        return false;
-    };
+/// Whether the editor started the process for itself, such as a language
+/// server, rather than the user in a terminal or the container.
+fn serves_the_editor(owner: u32, editor: &Path) -> bool {
     let Some(status) = ProcessStatus::read(owner) else {
         return false;
     };
@@ -179,6 +213,29 @@ impl ProcessStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_a_port_with_the_command_line_of_the_program_that_listens_on_it() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let socket = listening_sockets()
+            .into_iter()
+            .find(|socket| socket.port == port)
+            .expect("the socket of the listener is listed");
+
+        let program = SocketProgram::of(socket.inode, None);
+
+        let arguments: Vec<String> = std::env::args().collect();
+        assert_eq!(program.command, Some(arguments.join(" ")));
+        assert_eq!(
+            report_line(&BTreeMap::from_iter([
+                (3000, Some("node /app/server.js".to_string())),
+                (8080, None),
+            ])),
+            "3000=6e6f6465202f6170702f7365727665722e6a73 8080"
+        );
+        Ok(())
+    }
 
     #[test]
     fn leaves_out_the_dns_server_of_docker() {

@@ -211,8 +211,9 @@ Ports forwarded this way last until you close the project.
 Zed also forwards the ports that programs start listening on in the container, such as the development server you run in a terminal, for as long as they are listened on. They appear in the same list. The ports opened by the programs Zed starts for itself, such as language servers, are left alone.
 Zed tells you when it forwards such a port, and offers to open it in your browser. The `onAutoForward` of the port in `portsAttributes` (or `otherPortsAttributes`) changes this: `"openBrowser"` opens the port in your browser right away, `"silent"` forwards it without telling you, and `"ignore"` does not forward it at all.
 
-The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
-`"openBrowserOnce"` and `"openPreview"` behave as `"openBrowser"`. `elevateIfNeeded` is ignored.
+The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`), a range (`"8000-8999"`) or a port of another Docker Compose service (`"db:5432"`), and opens it with its `protocol`.
+Any other key of `portsAttributes` is a regular expression for the command line of the program that listens on the port (for example `".+/server\\.js"`), which applies to the ports that Zed forwards because a program listens on them.
+`"openBrowserOnce"` opens the port in your browser the first time only, and stays silent when the program listens on it again. `"openPreview"` behaves as `"openBrowser"`. `elevateIfNeeded` is ignored.
 
 ### SSH keys
 
