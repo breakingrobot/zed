@@ -928,6 +928,7 @@ fi"#,
         let script = format!(
             r#"shell=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)
 [ -x "$shell" ] || shell=/bin/sh
+export {CONTAINER_PATH_VARIABLE}="$PATH"
 exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/environ; echo {USER_ENVIRONMENT_MARKER}'"#
         );
         let mut command = Command::new(&self.docker_cli);
@@ -937,7 +938,14 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
             log::error!("Error probing the user environment: {e}");
             DevContainerError::ContainerNotValid(container_id.to_string())
         })?;
-        Ok(parse_user_environment(&output.stdout))
+        let mut environment = parse_user_environment(&output.stdout);
+        // The startup files of the shell may set `PATH` anew, and lose the
+        // directories that the image or the configuration added to it.
+        let container_path = environment.remove(CONTAINER_PATH_VARIABLE);
+        if let Some((path, container_path)) = environment.get_mut("PATH").zip(container_path) {
+            *path = merge_paths(path, &container_path, user == "root" || user == "0");
+        }
+        Ok(environment)
     }
     async fn start_container(&self, id: &str) -> Result<(), DevContainerError> {
         let mut command = Command::new(&self.docker_cli);
@@ -1425,6 +1433,26 @@ pub(crate) fn compose_command(program_and_arguments: &[String]) -> Command {
 }
 
 const USER_ENVIRONMENT_MARKER: &str = "zed-user-environment-73c1f6c2";
+
+/// The variable the probing script keeps the `PATH` of the container in.
+const CONTAINER_PATH_VARIABLE: &str = "ZED_CONTAINER_PATH";
+
+/// The `PATH` of the shell of the user, with the directories of the `PATH`
+/// of the container it lacks, each placed after the directory that precedes
+/// it in the container. Those of the administrator are only added for `root`.
+fn merge_paths(shell_path: &str, container_path: &str, is_root: bool) -> String {
+    let mut merged = shell_path.split(':').collect::<Vec<_>>();
+    let mut insert_at = 0;
+    for directory in container_path.split(':') {
+        if let Some(position) = merged.iter().position(|existing| *existing == directory) {
+            insert_at = position + 1;
+        } else if is_root || !directory.split('/').any(|component| component == "sbin") {
+            merged.insert(insert_at, directory);
+            insert_at += 1;
+        }
+    }
+    merged.join(":")
+}
 
 /// Reads the output of the script run by `probe_user_environment`.
 fn parse_user_environment(output: &[u8]) -> HashMap<String, String> {
@@ -2874,6 +2902,62 @@ mod test {
         assert_eq!(
             error.to_string(),
             "Cannot connect to the Docker daemon at unix:///var/run/docker.sock."
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_the_probed_path_keeps_the_directories_of_the_container_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let marker = super::USER_ENVIRONMENT_MARKER;
+        let directory = tempfile::tempdir().unwrap();
+        let cli = directory.path().join("docker");
+        // What the probe prints in a container whose image adds its tools to
+        // `PATH`, and whose `/etc/profile` sets `PATH` anew.
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = -v ]; then echo 'Docker version 29.0.0'; exit 0; fi\n\
+                 echo 'Welcome'\n\
+                 echo {marker}\n\
+                 printf 'HOME=/root\\0PATH=/home/node/.nvm/bin:/usr/bin\\0ZED_CONTAINER_PATH=/usr/local/go/bin:/usr/bin:/opt/sbin:/opt/tools\\0'\n\
+                 echo {marker}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_of = |user: &'static str| {
+            smol::block_on(async {
+                let docker = Docker::new(&cli.to_string_lossy(), Some(true)).await;
+                docker
+                    .probe_user_environment(
+                        "container",
+                        user,
+                        crate::devcontainer_json::UserEnvProbe::LoginShell,
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+
+        assert_eq!(
+            path_of("root"),
+            HashMap::from_iter([
+                ("HOME".to_string(), "/root".to_string()),
+                (
+                    "PATH".to_string(),
+                    "/usr/local/go/bin:/home/node/.nvm/bin:/usr/bin:/opt/sbin:/opt/tools"
+                        .to_string()
+                ),
+            ])
+        );
+        assert_eq!(
+            path_of("node")["PATH"],
+            "/usr/local/go/bin:/home/node/.nvm/bin:/usr/bin:/opt/tools",
+            "the directories of the administrator are left out for another user"
         );
     }
 }
