@@ -1305,15 +1305,19 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     .find_map(|entry| entry.get("overrideCommand")?.as_bool())
             })
             .unwrap_or_else(|| dev_container.override_command());
-        let entrypoint_script = if override_command {
+        let entrypoints = metadata_entries
+            .iter()
+            .filter_map(|entry| Some(entry.get("entrypoint")?.as_str()?.to_string()))
+            .chain(self.features.iter().filter_map(|f| f.entrypoint()))
+            .collect::<Vec<_>>();
+        // Without entrypoints to run first, a container that keeps its own
+        // command is started as its image or service defines it.
+        let entrypoint_script = if override_command || !entrypoints.is_empty() {
             let mut entrypoint_script_lines = vec![
                 "echo Container started".to_string(),
                 "trap \"exit 0\" 15".to_string(),
             ];
-
-            for entrypoint in self.features.iter().filter_map(|f| f.entrypoint()) {
-                entrypoint_script_lines.push(entrypoint);
-            }
+            entrypoint_script_lines.extend(entrypoints);
             entrypoint_script_lines.append(&mut vec![
                 "exec \"$@\"".to_string(),
                 "while sleep 1 & wait $!; do :; done".to_string(),
@@ -1378,6 +1382,9 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             cap_add,
             security_opt,
             entrypoint_script,
+            overrides_command: override_command,
+            service_entrypoint: None,
+            service_command: None,
             gpu: false,
             container_user,
         })
@@ -1808,6 +1815,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             .build_merged_resources(built_service_image, built_service_image_tag)
             .await?;
         resources.gpu = self.gpu_for_container().await;
+        resources.service_entrypoint = main_service.entrypoint.clone();
+        resources.service_command = main_service.command.clone();
 
         let runtime_override_file = self
             .write_runtime_override_file(&main_service_name, resources)
@@ -1919,13 +1928,39 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
 
         let volumes: Vec<MountDefinition> = mounts;
 
+        // The entrypoint script ends by running its arguments: the entrypoint
+        // and command the service would have run without it.
+        let image = &resources.image.config;
+        let escaped = |arguments: &[String]| {
+            arguments
+                .iter()
+                .map(|argument| escape_compose_interpolation(argument))
+                .collect::<Vec<_>>()
+        };
+        let command = match &resources.entrypoint_script {
+            None => None,
+            Some(_) if resources.overrides_command => Some(Vec::new()),
+            Some(_) if resources.service_command.is_some() => None,
+            // A service that sets its entrypoint does not run the command of
+            // its image.
+            Some(_) if resources.service_entrypoint.is_some() => Some(Vec::new()),
+            Some(_) => Some(escaped(&image.cmd)),
+        };
         let entrypoint = resources.entrypoint_script.map(|script| {
-            vec![
+            let mut entrypoint = vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
                 script,
                 "-".to_string(),
-            ]
+            ];
+            if !resources.overrides_command {
+                entrypoint.extend(
+                    resources
+                        .service_entrypoint
+                        .unwrap_or_else(|| escaped(&image.entrypoint)),
+                );
+            }
+            entrypoint
         });
 
         let cap_add = if resources.cap_add.is_empty() {
@@ -1961,6 +1996,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         let main_service = DockerComposeService {
             deploy,
             entrypoint,
+            command,
             cap_add,
             security_opt,
             labels: Some(runtime_labels),
@@ -2737,6 +2773,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             command.arg("-c");
             command.arg(entrypoint_script);
             command.arg("-");
+            if !build_resources.overrides_command {
+                let image = &build_resources.image.config;
+                command.args(image.entrypoint.iter().chain(&image.cmd));
+            }
         } else {
             command.arg(&build_resources.image_tag);
         }
@@ -3531,6 +3571,13 @@ struct DockerBuildResources {
     cap_add: Vec<String>,
     security_opt: Vec<String>,
     entrypoint_script: Option<String>,
+    /// Whether the container idles instead of running the command of its
+    /// image or service after the entrypoint script.
+    overrides_command: bool,
+    /// The entrypoint and command of the Docker Compose service, when it
+    /// sets them.
+    service_entrypoint: Option<Vec<String>>,
+    service_command: Option<Vec<String>>,
     gpu: bool,
     /// The `containerUser` of the configuration or else of the image, to
     /// run the container as. The user of the image applies without it.
@@ -4566,6 +4613,8 @@ mod test {
                 labels: DockerConfigLabels { metadata: None },
                 image_user: Some(String::new()),
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -4602,6 +4651,8 @@ mod test {
                 },
                 image_user: Some("root".to_string()),
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -4638,6 +4689,8 @@ mod test {
                 },
                 image_user: Some("root".to_string()),
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -4678,6 +4731,8 @@ mod test {
                 },
                 image_user: None,
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -4706,6 +4761,8 @@ mod test {
                 },
                 image_user: None,
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -4771,6 +4828,8 @@ mod test {
                         },
                     image_user: None,
                     env: Vec::new(),
+                    entrypoint: Vec::new(),
+                    cmd: Vec::new(),
                 },
                 mounts: None,
                 state: None,
@@ -4783,6 +4842,9 @@ mod test {
             cap_add: vec!["SYS_PTRACE".to_string()],
             security_opt: vec!["seccomp=unconfined".to_string()],
             entrypoint_script: Some("echo Container started\n    trap \"exit 0\" 15\n    exec \"$@\"\n    while sleep 1 & wait $!; do :; done".to_string()),
+            overrides_command: true,
+            service_entrypoint: None,
+            service_command: None,
             gpu: false,
             container_user: None,
         };
@@ -4862,6 +4924,8 @@ mod test {
                 labels: DockerConfigLabels { metadata: None },
                 image_user: None,
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -4930,6 +4994,8 @@ mod test {
                 },
                 image_user: None,
                 env: vec!["PATH=/usr/local/bin:/usr/bin".to_string()],
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -5007,6 +5073,8 @@ mod test {
                 },
                 image_user: None,
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -5036,6 +5104,8 @@ mod test {
                 },
                 image_user: Some("ubuntu".to_string()),
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -5098,6 +5168,154 @@ mod test {
 
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
         assert_eq!(runtime_override["services"]["app"]["user"], "node");
+    }
+
+    async fn entrypoint_test_resources(
+        cx: &mut TestAppContext,
+        config: &str,
+    ) -> (DevContainerManifest, DockerBuildResources) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(cx, config)
+            .await
+            .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let metadata = serde_json_lenient::from_str(
+            r#"[{ "id": "docker-in-docker", "entrypoint": "/usr/local/share/docker-init.sh" }]"#,
+        )
+        .unwrap();
+        let base_image = DockerInspect {
+            id: "base-image-id".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels {
+                    metadata: Some(metadata),
+                },
+                image_user: None,
+                env: Vec::new(),
+                entrypoint: vec!["/entry.sh".to_string()],
+                cmd: vec!["serve".to_string(), "--price=$5".to_string()],
+            },
+            mounts: None,
+            state: None,
+        };
+        let resources = devcontainer_manifest
+            .build_merged_resources(base_image, "prebuilt:latest")
+            .await
+            .unwrap();
+        (devcontainer_manifest, resources)
+    }
+
+    const DOCKER_INIT_ENTRYPOINT_SCRIPT: &str = "echo Container started\ntrap \"exit 0\" 15\n/usr/local/share/docker-init.sh\nexec \"$@\"\nwhile sleep 1 & wait $!; do :; done";
+
+    #[gpui::test]
+    async fn should_run_the_entrypoints_of_the_image_before_its_own_command(
+        cx: &mut TestAppContext,
+    ) {
+        let (devcontainer_manifest, resources) = entrypoint_test_resources(
+            cx,
+            r#"{ "image": "prebuilt:latest", "overrideCommand": false }"#,
+        )
+        .await;
+
+        let command = devcontainer_manifest
+            .create_docker_run_command(resources)
+            .unwrap();
+
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let image = args
+            .iter()
+            .position(|arg| arg == "prebuilt:latest")
+            .unwrap();
+        assert_eq!(args[image - 2..image], ["--entrypoint", "/bin/sh"]);
+        assert_eq!(
+            args[image + 1..],
+            [
+                "-c",
+                DOCKER_INIT_ENTRYPOINT_SCRIPT,
+                "-",
+                "/entry.sh",
+                "serve",
+                "--price=$5"
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn should_run_the_entrypoints_of_the_image_before_the_command_of_the_service(
+        cx: &mut TestAppContext,
+    ) {
+        let config = r#"{ "dockerComposeFile": "docker-compose.yml", "service": "app" }"#;
+        let wrapped = |original: &str| {
+            Some(
+                [
+                    "/bin/sh",
+                    "-c",
+                    DOCKER_INIT_ENTRYPOINT_SCRIPT,
+                    "-",
+                    original,
+                ]
+                .map(String::from)
+                .to_vec(),
+            )
+        };
+
+        let (devcontainer_manifest, mut resources) = entrypoint_test_resources(cx, config).await;
+        resources.service_command = Some(vec!["npm".to_string(), "start".to_string()]);
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+        let app = &runtime_override.services["app"];
+        assert_eq!(app.entrypoint, wrapped("/entry.sh"));
+        assert_eq!(app.command, None);
+
+        let (devcontainer_manifest, resources) = entrypoint_test_resources(cx, config).await;
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+        let app = &runtime_override.services["app"];
+        assert_eq!(
+            app.command,
+            Some(vec!["serve".to_string(), "--price=$$5".to_string()])
+        );
+
+        let (devcontainer_manifest, mut resources) = entrypoint_test_resources(cx, config).await;
+        resources.service_entrypoint = Some(vec!["/service-entry.sh".to_string()]);
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+        let app = &runtime_override.services["app"];
+        assert_eq!(app.entrypoint, wrapped("/service-entry.sh"));
+        assert_eq!(app.command, Some(Vec::new()));
+    }
+
+    #[gpui::test]
+    async fn should_clear_the_command_of_the_service_when_overriding_it(cx: &mut TestAppContext) {
+        let (devcontainer_manifest, mut resources) = entrypoint_test_resources(
+            cx,
+            r#"{
+                "dockerComposeFile": "docker-compose.yml",
+                "service": "app",
+                "overrideCommand": true
+            }"#,
+        )
+        .await;
+        resources.service_command = Some(vec!["npm".to_string(), "start".to_string()]);
+
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+
+        let app = &runtime_override.services["app"];
+        assert_eq!(
+            app.entrypoint,
+            Some(
+                ["/bin/sh", "-c", DOCKER_INIT_ENTRYPOINT_SCRIPT, "-"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        assert_eq!(app.command, Some(Vec::new()));
     }
 
     #[gpui::test]
@@ -5264,6 +5482,8 @@ mod test {
                 labels: DockerConfigLabels { metadata: None },
                 image_user: None,
                 env: Vec::new(),
+                entrypoint: Vec::new(),
+                cmd: Vec::new(),
             },
             mounts: None,
             state: None,
@@ -7097,7 +7317,15 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             Some(vec!["seccomp=unconfined".to_string()])
         );
         assert_eq!(app_service.privileged, Some(true));
-        assert!(app_service.entrypoint.is_none());
+        assert_eq!(
+            app_service.entrypoint,
+            Some(
+                ["/bin/sh", "-c", DOCKER_INIT_ENTRYPOINT_SCRIPT, "-"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        assert_eq!(app_service.command, Some(Vec::new()));
 
         let labels = app_service.labels.as_ref().unwrap();
         assert_eq!(
@@ -11186,6 +11414,8 @@ RUN echo $RUBY_VERSION2
                             )])]),
                         },
                         env: Vec::new(),
+                        entrypoint: Vec::new(),
+                        cmd: Vec::new(),
                         image_user: Some("root".to_string()),
                     },
                     mounts: None,
@@ -11219,6 +11449,8 @@ RUN echo $RUBY_VERSION2
                         },
                         image_user: Some("root".to_string()),
                         env: Vec::new(),
+                        entrypoint: Vec::new(),
+                        cmd: Vec::new(),
                     },
                     mounts: None,
                     state: None,
@@ -11237,6 +11469,8 @@ RUN echo $RUBY_VERSION2
                         },
                         image_user: Some("root".to_string()),
                         env: vec!["PATH=/initial/path".to_string()],
+                        entrypoint: Vec::new(),
+                        cmd: Vec::new(),
                     },
                     mounts: None,
                     state: None,
@@ -11255,6 +11489,8 @@ RUN echo $RUBY_VERSION2
                         },
                         image_user: Some("root".to_string()),
                         env: vec!["PATH=/initial/path".to_string()],
+                        entrypoint: Vec::new(),
+                        cmd: Vec::new(),
                     },
                     mounts: Some(vec![DockerInspectMount {
                         source: "/path/to/local/project".to_string(),
@@ -11290,6 +11526,8 @@ RUN echo $RUBY_VERSION2
                         },
                         image_user: Some("root".to_string()),
                         env: Vec::new(),
+                        entrypoint: Vec::new(),
+                        cmd: Vec::new(),
                     },
                     mounts: None,
                     state: None,
@@ -11307,6 +11545,8 @@ RUN echo $RUBY_VERSION2
                             )])]),
                         },
                         env: Vec::new(),
+                        entrypoint: Vec::new(),
+                        cmd: Vec::new(),
                         image_user: Some("root".to_string()),
                     },
                     mounts: None,
@@ -11359,7 +11599,7 @@ RUN echo $RUBY_VERSION2
                                     mount_type: Some("bind".to_string()),
                                     ..Default::default()
                                 }],
-                                command: vec!["sleep".to_string(), "infinity".to_string()],
+                                command: Some(vec!["sleep".to_string(), "infinity".to_string()]),
                                 ..Default::default()
                             },
                         ),
@@ -11478,7 +11718,7 @@ RUN echo $RUBY_VERSION2
                         "app".to_string(),
                         DockerComposeService {
                             image: Some("test_image:latest".to_string()),
-                            command: vec!["sleep".to_string(), "infinity".to_string()],
+                            command: Some(vec!["sleep".to_string(), "infinity".to_string()]),
                             ..Default::default()
                         },
                     )]),
