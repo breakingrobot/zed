@@ -346,6 +346,8 @@ You can specify extensions in `.devcontainer/devcontainer.json` under the "custo
 
 Note that extensions load for the Zed session, so these extensions will exist on your local Zed instances as well.
 
+The extensions that the image or a Feature asks for the same way, in its own `customizations.zed.extensions`, are installed too.
+
 ## Known Limitations
 
 > **Note:** This feature is still in development.

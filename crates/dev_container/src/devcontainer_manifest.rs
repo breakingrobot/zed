@@ -1604,7 +1604,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             container_id: running_container.id,
             remote_user,
             remote_workspace_folder: remote_workspace_folder.display().to_string(),
-            extension_ids: self.extension_ids(),
+            extension_ids: self.extension_ids(self.root_image_metadata()),
             remote_env,
         })
     }
@@ -2905,12 +2905,41 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         Ok(command)
     }
 
-    fn extension_ids(&self) -> Vec<String> {
-        self.dev_container()
+    /// The extensions that the image, whose metadata is given, the Features
+    /// and the configuration ask for, in that order.
+    fn extension_ids(
+        &self,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
+    ) -> Vec<String> {
+        let feature_entries: Vec<_> = self
+            .features
+            .iter()
+            .map(|feature| feature.build_metadata_entry())
+            .collect();
+        let inherited = metadata
+            .iter()
+            .filter_map(|entry| entry.get("customizations"))
+            .chain(
+                feature_entries
+                    .iter()
+                    .filter_map(|entry| entry.get("customizations")),
+            )
+            .filter_map(|customizations| customizations.get("zed")?.get("extensions")?.as_array())
+            .flatten()
+            .filter_map(|extension_id| Some(extension_id.as_str()?.to_string()));
+        let configured = self
+            .dev_container()
             .customizations
-            .as_ref()
-            .map(|c| c.zed.extensions.clone())
-            .unwrap_or_default()
+            .iter()
+            .flat_map(|customizations| customizations.zed.extensions.iter().cloned());
+
+        let mut extension_ids = Vec::new();
+        for extension_id in inherited.chain(configured) {
+            if !extension_ids.contains(&extension_id) {
+                extension_ids.push(extension_id);
+            }
+        }
+        extension_ids
     }
 
     /// Connects to the project's dev container, creating it when needed.
@@ -3412,7 +3441,14 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                 container_id: docker_ps.id,
                 remote_user: remote_user,
                 remote_workspace_folder: remote_folder.display().to_string(),
-                extension_ids: self.extension_ids(),
+                extension_ids: self.extension_ids(
+                    docker_inspect
+                        .config
+                        .labels
+                        .metadata
+                        .as_deref()
+                        .unwrap_or_default(),
+                ),
                 remote_env,
             };
 
@@ -9451,6 +9487,35 @@ chmod +x ./install.sh
         assert_eq!(
             devcontainer_up.remote_env.get("TOOLS").map(String::as_str),
             Some("/initial/path:/tools")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_installs_the_extensions_that_the_image_asks_for(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "customizations": { "zed": { "extensions": ["toml", "html"] } }
+            }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[
+                { "customizations": { "vscode": { "extensions": ["rust-lang.rust-analyzer"] } } },
+                { "customizations": { "zed": { "extensions": ["dockerfile", "toml"] } } }
+            ]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = devcontainer_manifest.build_and_run().await.unwrap();
+
+        assert_eq!(
+            devcontainer_up.extension_ids,
+            ["dockerfile", "toml", "html"]
         );
     }
 
