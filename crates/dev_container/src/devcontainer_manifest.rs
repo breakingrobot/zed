@@ -1087,7 +1087,12 @@ impl DevContainerManifest {
                 .write_feature_env(&self.fs, &options)
                 .await?;
 
-            let wrapper_content = generate_install_wrapper(&feature_ref, feature_id, &env_content)?;
+            let wrapper_content = generate_install_wrapper(
+                &feature_ref,
+                feature_id,
+                &feature_manifest.warnings(feature_id),
+                &env_content,
+            )?;
 
             self.fs
                 .write(
@@ -4265,8 +4270,13 @@ fn feature_ref_without_version(feature_ref: &str) -> &str {
 fn generate_install_wrapper(
     feature_ref: &str,
     feature_id: &str,
+    warnings: &[String],
     env_variables: &str,
 ) -> Result<String, DevContainerError> {
+    let warnings = warnings
+        .iter()
+        .map(|warning| format!("echo {}\n", shell_single_quote(warning)))
+        .collect::<String>();
     let escaped_id = shlex::try_quote(feature_ref).map_err(|e| {
         log::error!("Error escaping feature ref {feature_ref}: {e}");
         DevContainerError::DevContainerParseFailed
@@ -4298,7 +4308,7 @@ on_exit () {{
 trap on_exit EXIT
 
 echo ===========================================================================
-echo 'Feature       : {escaped_name}'
+{warnings}echo 'Feature       : {escaped_name}'
 echo 'Id            : {escaped_id}'
 echo 'Options       :'
 echo {escaped_options}
@@ -10410,6 +10420,98 @@ chmod +x ./install.sh
             })
             .collect();
         assert_eq!(installed, ["beta", "zeta", "alpha"]);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_warns_about_deprecated_and_renamed_features_in_the_build_output(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "name": "cli-feature-warnings-test",
+                "image": "test_image:latest",
+                "features": { "./current": {}, "./formerly-new": {}, "./old": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+        let feature = |manifest: serde_json::Value| {
+            serde_json::json!({
+                "devcontainer-feature.json": manifest.to_string(),
+                "install.sh": "#!/bin/sh\nset -e",
+            })
+        };
+        test_dependencies
+            .fs
+            .insert_tree(
+                format!("{TEST_PROJECT_PATH}/.devcontainer"),
+                serde_json::json!({
+                    "current": feature(serde_json::json!({
+                        "id": "current",
+                        "version": "1.0.0",
+                        "legacyIds": ["formerly-current"],
+                    })),
+                    "formerly-new": feature(serde_json::json!({
+                        "id": "new",
+                        "version": "1.0.0",
+                        "legacyIds": ["formerly-new"],
+                    })),
+                    "old": feature(serde_json::json!({
+                        "id": "old",
+                        "version": "1.0.0",
+                        "deprecated": true,
+                    })),
+                }),
+            )
+            .await;
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        let mut warnings = HashMap::new();
+        for file in test_dependencies.fs.files() {
+            if !file.ends_with("devcontainer-features-install.sh") {
+                continue;
+            }
+            let feature = file
+                .parent()
+                .and_then(|directory| directory.file_name())
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.rsplit_once('_'))
+                .map(|(feature, _)| feature.to_string())
+                .unwrap();
+            let wrapper = test_dependencies.fs.load(&file).await.unwrap();
+            let lines = wrapper
+                .lines()
+                .filter(|line| line.contains("WARNING"))
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            warnings.insert(feature, lines);
+        }
+        assert_eq!(
+            warnings,
+            HashMap::from([
+                ("current".to_string(), Vec::new()),
+                (
+                    "formerly-new".to_string(),
+                    vec![
+                        r#"echo '(!) WARNING: This feature has been renamed. Please update the reference in devcontainer.json to "new".'"#
+                            .to_string()
+                    ]
+                ),
+                (
+                    "old".to_string(),
+                    vec![
+                        r#"echo '(!) WARNING: Using the deprecated Feature "old". This Feature will no longer receive any further updates/support.'"#
+                            .to_string()
+                    ]
+                ),
+            ])
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
