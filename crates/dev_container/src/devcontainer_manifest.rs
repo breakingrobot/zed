@@ -3149,6 +3149,45 @@ user_id="$(id -u {user} 2>/dev/null)" || exit 0
         }
     }
 
+    /// Records the environment of the container where login sessions read it,
+    /// as the reference implementation does: a `su -l` or an SSH session in
+    /// the container otherwise loses the `containerEnv` and the `PATH` of the
+    /// image.
+    async fn record_container_environment(&self, devcontainer_up: &DevContainerUp) {
+        let recorded = async {
+            let container = self
+                .docker_client
+                .inspect(&devcontainer_up.container_id)
+                .await?;
+            let lines = container
+                .config
+                .env
+                .iter()
+                .filter_map(|variable| variable.split_once('='))
+                .map(|(name, value)| shell_single_quote(&format!("{name}=\"{value}\"")))
+                .collect::<Vec<_>>();
+            if lines.is_empty() {
+                return Ok(());
+            }
+            // The marker is the one of the reference implementation, so that
+            // neither tool repeats what the other one did.
+            let script = format!(
+                r#"marker=/var/devcontainer/.patchEtcEnvironmentMarker
+[ -e "$marker" ] && exit 0
+mkdir -p /var/devcontainer && : > "$marker" && printf '%s\n' {lines} >> /etc/environment"#,
+                lines = lines.join(" "),
+            );
+            self.docker_client
+                .run_script_in_container(&devcontainer_up.container_id, "root", &script)
+                .await
+                .map(|_| ())
+        }
+        .await;
+        if let Err(error) = recorded {
+            log::warn!("Failed to record the environment of the dev container: {error}");
+        }
+    }
+
     /// Has the Docker of the container, when it has one, ask Zed for the
     /// logins of registries, which Zed answers with those of the machine it
     /// runs on. A container that already has a Docker configuration keeps it.
@@ -3206,6 +3245,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         if existing_container.is_none() {
             self.trust_repository(devcontainer_up).await;
         }
+        self.record_container_environment(devcontainer_up).await;
         self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
@@ -6077,6 +6117,42 @@ mod test {
         }
 
         std_fs::remove_dir_all(home_directory).unwrap();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_record_the_environment_of_the_container_for_login_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let home_directory = temporary_home_directory("etc-environment");
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, r#"{ "image": "test_image:latest" }"#)
+                .await
+                .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+        let devcontainer_up = DevContainerUp {
+            created_at: None,
+            started_at: None,
+            container_id: "cli_environment".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: home_directory.display().to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+
+        // Opening the container again must not record its environment twice.
+        for _ in 0..2 {
+            devcontainer_manifest
+                .run_remote_scripts(&devcontainer_up, None, true)
+                .await
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        let recorded = std_fs::read_to_string(home_directory.join("etc/environment")).ok();
+        std_fs::remove_dir_all(home_directory).unwrap();
+        assert_eq!(recorded.as_deref(), Some("PATH=\"/initial/path\"\n"));
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -12527,6 +12603,13 @@ RUN echo $RUBY_VERSION2
                 container_home.join("bin").display(),
                 std::env::var("PATH").unwrap_or_default()
             );
+            // The system files of the container are kept in the same directory.
+            let mut script = script.to_string();
+            for system_path in ["/etc/environment", "/var/devcontainer"] {
+                let path = container_home.join(system_path.trim_start_matches('/'));
+                script = script.replace(system_path, &path.display().to_string());
+            }
+            std_fs::create_dir_all(container_home.join("etc")).unwrap();
             let mut command = Command::new("sh");
             command
                 .arg("-c")
