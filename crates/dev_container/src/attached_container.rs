@@ -18,6 +18,10 @@ use crate::{
 struct AttachedContainerConfiguration {
     workspace_folder: Option<String>,
     remote_user: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::devcontainer_json::deserialize_environment_without_nulls"
+    )]
     remote_env: Option<HashMap<String, String>>,
     forward_ports: Option<Vec<ForwardPort>>,
     post_attach_command: Option<LifecycleScript>,
@@ -335,7 +339,8 @@ mod tests {
                 "remoteEnv": {
                     "PATH": "${containerEnv:PATH}:/tools",
                     "API_TOKEN": "${localEnv:API_TOKEN}",
-                    "REGION": "${localEnv:REGION:eu-west-1}"
+                    "REGION": "${localEnv:REGION:eu-west-1}",
+                    "NOT_SET": null
                 }
             }"#
             .into(),

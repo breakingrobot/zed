@@ -361,11 +361,29 @@ impl DevContainerManifest {
             self.substitute_nonremote_vars_in_value(&mut entry_remote_env)?;
             if let serde_json_lenient::Value::Object(entry_remote_env) = entry_remote_env {
                 for (name, value) in entry_remote_env {
-                    if let serde_json_lenient::Value::String(value) = value {
-                        remote_env.insert(name, value);
+                    match value {
+                        serde_json_lenient::Value::String(value) => {
+                            remote_env.insert(name, value);
+                        }
+                        serde_json_lenient::Value::Null => {
+                            remote_env.remove(&name);
+                        }
+                        _ => {}
                     }
                 }
             }
+        }
+        // A variable that the configuration gives `null` is not set, whatever
+        // the image and the Features give it.
+        if let Ok(config) = deserialize_devcontainer_json_to_value(&self.raw_config)
+            && let Some(serde_json_lenient::Value::Object(config_remote_env)) =
+                config.get("remoteEnv")
+        {
+            remote_env.retain(|name, _| {
+                !config_remote_env
+                    .get(name)
+                    .is_some_and(|value| value.is_null())
+            });
         }
         remote_env.extend(self.dev_container().remote_env.clone().unwrap_or_default());
 
@@ -5529,6 +5547,40 @@ mod test {
                 .get_args()
                 .collect::<Vec<_>>(),
             vec![OsStr::new("-c"), OsStr::new("echo post-attach")]
+        );
+    }
+
+    #[gpui::test]
+    async fn should_not_set_the_remote_environment_variables_that_are_null(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "remoteEnv": { "FROM_IMAGE": null, "FROM_CONFIG": "config" }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let metadata: Vec<HashMap<String, serde_json_lenient::Value>> =
+            serde_json_lenient::from_str(
+                r#"[{ "remoteEnv": { "FROM_IMAGE": "image", "KEPT": "image", "UNSET": "image" } },
+                { "remoteEnv": { "UNSET": null } }]"#,
+            )
+            .unwrap();
+
+        let remote_env = devcontainer_manifest
+            .runtime_remote_env(&HashMap::new(), &metadata)
+            .unwrap();
+
+        assert_eq!(
+            remote_env,
+            HashMap::from([
+                ("FROM_CONFIG".to_string(), "config".to_string()),
+                ("KEPT".to_string(), "image".to_string()),
+            ])
         );
     }
 

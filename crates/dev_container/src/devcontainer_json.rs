@@ -291,6 +291,7 @@ pub(crate) struct DevContainer {
     pub(crate) ports_attributes: Option<HashMap<String, PortAttributes>>,
     pub(crate) other_ports_attributes: Option<PortAttributes>,
     pub(crate) container_env: Option<HashMap<String, String>>,
+    #[serde(default, deserialize_with = "deserialize_environment_without_nulls")]
     pub(crate) remote_env: Option<HashMap<String, String>>,
     pub(crate) container_user: Option<String>,
     #[serde(rename = "updateRemoteUserUID")]
@@ -771,6 +772,23 @@ where
         AppPort::Single(value) => Ok(vec![normalize_port(value)]),
         AppPort::Array(values) => Ok(values.into_iter().map(normalize_port).collect()),
     }
+}
+
+/// `remoteEnv` may give a variable `null` instead of a value, for the
+/// variable not to be set.
+pub(crate) fn deserialize_environment_without_nulls<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let environment = Option::<HashMap<String, Option<String>>>::deserialize(deserializer)?;
+    Ok(environment.map(|environment| {
+        environment
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect()
+    }))
 }
 
 fn deserialize_string_or_array<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
