@@ -150,6 +150,13 @@ message DevContainerSummary {
   optional string config_file = 6;
 }
 
+// Stops the creation of the dev container of a project directory that
+// `StartDevContainer` started, which the host otherwise carries on with.
+message CancelDevContainerCreation {
+  uint64 project_id = 1;
+  string project_directory = 2;
+}
+
 message StopContainer {
   uint64 project_id = 1;
   bool use_podman = 2;

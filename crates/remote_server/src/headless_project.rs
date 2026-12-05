@@ -15,7 +15,7 @@ use extension::ExtensionHostProxy;
 use extension_host::headless_host::HeadlessExtensionStore;
 use fs::Fs;
 use futures::{
-    Stream,
+    FutureExt as _, Stream,
     channel::{mpsc, oneshot},
     stream::StreamExt as _,
 };
@@ -86,6 +86,11 @@ pub struct HeadlessProject {
     // Local variant is used within LSP store, but that's a separate entity.
     pub _toolchain_store: Entity<ToolchainStore>,
     pub kernels: HashMap<String, Child>,
+    /// What cancels the creation of the dev container of each project
+    /// directory, with a number that tells a creation from the one that
+    /// replaced it.
+    dev_container_creations: HashMap<String, (usize, oneshot::Sender<()>)>,
+    next_dev_container_creation: usize,
     _global_skills: Entity<GlobalSkills>,
     search_buffer_batches: async_channel::Sender<SearchBufferBatch>,
     _search_buffer_sender: Task<()>,
@@ -353,6 +358,7 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_download_file_by_path);
 
         session.add_entity_message_handler(Self::handle_find_search_candidates_cancel);
+        session.add_entity_message_handler(Self::handle_cancel_dev_container_creation);
         session.add_entity_request_handler(BufferStore::handle_update_buffer);
         session.add_entity_message_handler(BufferStore::handle_close_buffer);
 
@@ -455,6 +461,8 @@ impl HeadlessProject {
             profiling_collector: gpui::ProfilingCollector::new(startup_time),
             _toolchain_store: toolchain_store,
             kernels: Default::default(),
+            dev_container_creations: HashMap::default(),
+            next_dev_container_creation: 0,
             _global_skills: global_skills,
             search_buffer_batches,
             _search_buffer_sender: search_buffer_sender,
@@ -1497,13 +1505,53 @@ impl HeadlessProject {
             config_path: PathBuf::from(request.config_path),
         };
         let environment = context.environment(&mut cx).await;
-        let creation = cx.spawn(async move |_| {
-            let creation =
-                dev_container::start_dev_container_with_config(context, Some(config), environment)
-                    .await;
-            // Ends the stream of the output, after which the outcome is sent.
-            creation_log.finish();
-            creation
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let project_directory = request.project_directory;
+        let creation_id = this.update(&mut cx, |this, _| {
+            let creation_id = this.next_dev_container_creation;
+            this.next_dev_container_creation += 1;
+            this.dev_container_creations
+                .insert(project_directory.clone(), (creation_id, cancel_tx));
+            creation_id
+        });
+        let creation = cx.spawn({
+            let this = this.downgrade();
+            async move |cx| {
+                let creation = {
+                    let start = dev_container::start_dev_container_with_config(
+                        context,
+                        Some(config),
+                        environment,
+                    )
+                    .fuse();
+                    // Another creation of the same directory drops what
+                    // cancels this one, which does not cancel it.
+                    let cancelled = async move {
+                        if cancel_rx.await.is_err() {
+                            futures::future::pending::<()>().await;
+                        }
+                    }
+                    .fuse();
+                    futures::pin_mut!(start, cancelled);
+                    futures::select_biased! {
+                        _ = cancelled => None,
+                        creation = start => Some(creation),
+                    }
+                };
+                this.update(cx, |this, _| {
+                    if this
+                        .dev_container_creations
+                        .get(&project_directory)
+                        .is_some_and(|(id, _)| *id == creation_id)
+                    {
+                        this.dev_container_creations.remove(&project_directory);
+                    }
+                })
+                .log_err();
+                // Ends the stream of the output, after which the outcome is sent.
+                creation_log.finish();
+                creation
+            }
         });
 
         let log_output = log_output_rx.map(|log_output| {
@@ -1513,8 +1561,11 @@ impl HeadlessProject {
             })
         });
         let outcome = futures::stream::once(async move {
+            let Some(creation) = creation.await else {
+                anyhow::bail!("The creation of the dev container was cancelled.");
+            };
             let (connection, remote_workspace_folder) =
-                creation.await.map_err(|error| anyhow!("{error}"))?;
+                creation.map_err(|error| anyhow!("{error}"))?;
             Ok(proto::StartDevContainerResponse {
                 name: connection.name,
                 container_id: connection.container_id,
@@ -1526,6 +1577,23 @@ impl HeadlessProject {
             })
         });
         Ok(log_output.chain(outcome))
+    }
+
+    async fn handle_cancel_dev_container_creation(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::CancelDevContainerCreation>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        this.update(&mut cx, |this, _| {
+            if let Some((_, cancel)) = this
+                .dev_container_creations
+                .remove(&envelope.payload.project_directory)
+            {
+                // The creation ended in the meantime when nothing listens.
+                cancel.send(()).ok();
+            }
+        });
+        Ok(())
     }
 
     async fn handle_list_running_containers(

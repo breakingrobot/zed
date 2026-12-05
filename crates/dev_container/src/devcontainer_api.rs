@@ -12,6 +12,7 @@ use project::{Project, Worktree};
 use rpc::proto;
 use serde::Deserialize;
 use settings::{DevContainerConnection, infer_json_indent_size, replace_value_in_json_text};
+use util::ResultExt as _;
 use util::rel_path::RelPath;
 use walkdir::WalkDir;
 use worktree::Snapshot;
@@ -439,11 +440,48 @@ async fn start_dev_container_on_host(
     context: &DevContainerContext,
     config: DevContainerConfig,
 ) -> Result<(DevContainerConnection, String), DevContainerError> {
+    let project_directory = context.project_directory.to_string_lossy().into_owned();
+    // The host carries on with a creation that is no longer waited for, such
+    // as a cancelled one, unless it is told to stop.
+    let cancel_on_host = util::defer({
+        let client = host.client.clone();
+        let project_directory = project_directory.clone();
+        move || {
+            client
+                .send(proto::CancelDevContainerCreation {
+                    project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                    project_directory,
+                })
+                .log_err();
+        }
+    });
+    let response = receive_dev_container_from_host(host, context, config, project_directory).await;
+    cancel_on_host.abort();
+    let response = response?;
+
+    let connection = DevContainerConnection {
+        name: response.name,
+        container_id: response.container_id,
+        use_podman: context.use_podman,
+        engine: context.engine.clone(),
+        remote_user: response.remote_user,
+        extension_ids: response.extension_ids,
+        remote_env: response.remote_env.into_iter().collect(),
+    };
+    Ok((connection, response.remote_workspace_folder))
+}
+
+async fn receive_dev_container_from_host(
+    host: &DevContainerHost,
+    context: &DevContainerContext,
+    config: DevContainerConfig,
+    project_directory: String,
+) -> Result<proto::StartDevContainerResponse, DevContainerError> {
     let mut responses = host
         .client
         .request_stream(proto::StartDevContainer {
             project_id: proto::REMOTE_SERVER_PROJECT_ID,
-            project_directory: context.project_directory.to_string_lossy().into_owned(),
+            project_directory,
             config_name: config.name,
             config_path: config.config_path.to_string_lossy().into_owned(),
             use_podman: context.use_podman,
@@ -472,7 +510,7 @@ async fn start_dev_container_on_host(
         })
         .await
         .map_err(remote_host_failed)?;
-    let response = loop {
+    loop {
         let response = responses
             .next()
             .await
@@ -483,21 +521,10 @@ async fn start_dev_container_on_host(
             })?
             .map_err(remote_host_failed)?;
         if response.log_output.is_empty() {
-            break response;
+            return Ok(response);
         }
         context.creation_log.write(&response.log_output);
-    };
-
-    let connection = DevContainerConnection {
-        name: response.name,
-        container_id: response.container_id,
-        use_podman: context.use_podman,
-        engine: context.engine.clone(),
-        remote_user: response.remote_user,
-        extension_ids: response.extension_ids,
-        remote_env: response.remote_env.into_iter().collect(),
-    };
-    Ok((connection, response.remote_workspace_folder))
+    }
 }
 
 /// Attaching to a container builds nothing, so there is no need to ask the
