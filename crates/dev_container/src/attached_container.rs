@@ -160,11 +160,13 @@ fn substitute_environment_variables(
         use serde_json_lenient::Value;
         match value {
             Value::String(string) => {
-                *string = DevContainerManifest::replace_environment_variables(
-                    string,
-                    "localEnv",
-                    local_environment,
-                );
+                for source in ["localEnv", "env"] {
+                    *string = DevContainerManifest::replace_environment_variables(
+                        string,
+                        source,
+                        local_environment,
+                    );
+                }
                 *string = DevContainerManifest::replace_environment_variables(
                     string,
                     "containerEnv",

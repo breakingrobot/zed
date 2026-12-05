@@ -309,11 +309,14 @@ impl DevContainerManifest {
                             "${localWorkspaceFolder}",
                             &self.local_workspace_folder().replace('\\', "/"),
                         );
-                    *string = Self::replace_environment_variables(
-                        string,
-                        "localEnv",
-                        &self.local_environment,
-                    );
+                    // `env` is another name of `localEnv`.
+                    for source in ["localEnv", "env"] {
+                        *string = Self::replace_environment_variables(
+                            string,
+                            source,
+                            &self.local_environment,
+                        );
+                    }
                 }
 
                 Value::Array(array) => to_visit.extend(array.iter_mut()),
@@ -5942,7 +5945,8 @@ mod test {
         "LOCAL_ENV_VAR_1": "${localEnv:local_env_1}",
         "LOCAL_ENV_VAR_2": "${localEnv:my_other_env}",
         "LOCAL_ENV_VAR_3": "before-${localEnv:missing_local_env}-after",
-        "LOCAL_ENV_VAR_4": "${localEnv:with_defaults:default}"
+        "LOCAL_ENV_VAR_4": "${localEnv:with_defaults:default}",
+        "LOCAL_ENV_VAR_5": "${env:my_other_env}"
 
     }
 }
@@ -6042,6 +6046,13 @@ mod test {
                 .as_ref()
                 .and_then(|env| env.get("LOCAL_ENV_VAR_3")),
             Some(&"before--after".to_string())
+        );
+        assert_eq!(
+            variable_replaced_devcontainer
+                .remote_env
+                .as_ref()
+                .and_then(|env| env.get("LOCAL_ENV_VAR_5")),
+            Some(&"THISVALUEHERE".to_string())
         );
         assert_eq!(
             variable_replaced_devcontainer
