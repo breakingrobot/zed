@@ -1173,7 +1173,7 @@ impl DevContainerManifest {
         use_buildkit: bool,
     ) -> String {
         #[cfg(not(target_os = "windows"))]
-        let update_remote_user_uid = self.dev_container().update_remote_user_uid.unwrap_or(true);
+        let update_remote_user_uid = self.updates_remote_user_uid(self.root_image_metadata());
         #[cfg(target_os = "windows")]
         let update_remote_user_uid = false;
         let use_podman = self.docker_client.engine_kind() == EngineKind::Podman;
@@ -2165,6 +2165,24 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         Ok(image)
     }
 
+    /// Whether `updateRemoteUserUID` is on: what the configuration says, or
+    /// else the last layer of the image that says it. It is on by default.
+    #[cfg(not(target_os = "windows"))]
+    fn updates_remote_user_uid(
+        &self,
+        metadata: &[HashMap<String, serde_json_lenient::Value>],
+    ) -> bool {
+        self.dev_container()
+            .update_remote_user_uid
+            .or_else(|| {
+                metadata
+                    .iter()
+                    .rev()
+                    .find_map(|entry| entry.get("updateRemoteUserUID")?.as_bool())
+            })
+            .unwrap_or(true)
+    }
+
     #[cfg(target_os = "windows")]
     fn should_update_remote_user_uid(
         &self,
@@ -2190,7 +2208,8 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         if self.features_build_info.is_none() {
             return Ok(false);
         }
-        if self.dev_container().update_remote_user_uid == Some(false) {
+        let metadata = image.config.labels.metadata.as_deref().unwrap_or_default();
+        if !self.updates_remote_user_uid(metadata) {
             return Ok(false);
         }
         let remote_user = get_remote_user_from_config(image, self)?;
@@ -11107,6 +11126,31 @@ chmod +x ./install.sh
             "install.sh should have the original content. Got:\n{}",
             install_sh
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn test_keeps_the_user_ids_of_an_image_that_asks_for_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "name": "cli-keep-ids", "image": "test_image:latest" }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies.docker.set_metadata(
+            "test_image:latest",
+            r#"[{ "remoteUser": "node", "updateRemoteUserUID": false }]"#,
+        );
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let writes_uid_dockerfile = test_dependencies.fs.files().iter().any(|file| {
+            file.file_name()
+                .is_some_and(|name| name == "updateUID.Dockerfile")
+        });
+        assert!(!writes_uid_dockerfile);
     }
 
     #[cfg(not(target_os = "windows"))]
