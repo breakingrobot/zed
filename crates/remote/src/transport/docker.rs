@@ -538,6 +538,8 @@ struct PortForwards {
     served_locally: BTreeSet<u16>,
     /// The ports that were forwarded because a program listens on them.
     detected: BTreeSet<u16>,
+    /// The ports that were opened in the browser, for those to open only once.
+    opened_in_browser: BTreeSet<u16>,
     detection: Option<Task<()>>,
     detected_ports_sender: Option<UnboundedSender<DetectedPort>>,
     /// Kept until it is asked for, so that the ports detected before then
@@ -1584,9 +1586,12 @@ impl DockerExecConnection {
                             log::info!(
                                 "Forwarding port {port} of the dev container to local port {local_port}"
                             );
-                            if let Some(detected_port) =
-                                ports_attributes.describe_detected(port, local_port)
-                            {
+                            let detected_port = ports_attributes.describe_detected(
+                                port,
+                                local_port,
+                                &mut port_forwards.lock().opened_in_browser,
+                            );
+                            if let Some(detected_port) = detected_port {
                                 // Nobody may be listening, which is fine.
                                 detected_ports.unbounded_send(detected_port).ok();
                             }
@@ -2565,6 +2570,7 @@ enum OnDetected {
     #[default]
     Notify,
     OpenBrowser,
+    OpenBrowserOnce,
     Silent,
     Ignore,
 }
@@ -2612,18 +2618,29 @@ impl PortsAttributes {
         self.attributes(port).on_detected != OnDetected::Ignore
     }
 
-    /// What to tell the user about a port that was forwarded because a
-    /// program listens on it, unless `onAutoForward` asks for silence.
     /// Whether `requireLocalPort` keeps the port from being forwarded from
     /// another port of this machine.
     fn requires_local_port(&self, port: u16) -> bool {
         self.attributes(port).requires_local_port
     }
 
-    fn describe_detected(&self, port: u16, local_port: u16) -> Option<DetectedPort> {
+    /// What to tell the user about a port that was forwarded because a
+    /// program listens on it, unless `onAutoForward` asks for silence.
+    fn describe_detected(
+        &self,
+        port: u16,
+        local_port: u16,
+        opened_in_browser: &mut BTreeSet<u16>,
+    ) -> Option<DetectedPort> {
         let open_in_browser = match self.attributes(port).on_detected {
             OnDetected::Notify => false,
             OnDetected::OpenBrowser => true,
+            OnDetected::OpenBrowserOnce => {
+                if !opened_in_browser.insert(port) {
+                    return None;
+                }
+                true
+            }
             OnDetected::Silent | OnDetected::Ignore => return None,
         };
         Some(DetectedPort {
@@ -2654,7 +2671,8 @@ impl PortAttributes {
                 _ => PortProtocol::Http,
             },
             on_detected: match text("onAutoForward") {
-                Some("openBrowser" | "openBrowserOnce" | "openPreview") => OnDetected::OpenBrowser,
+                Some("openBrowser" | "openPreview") => OnDetected::OpenBrowser,
+                Some("openBrowserOnce") => OnDetected::OpenBrowserOnce,
                 Some("silent") => OnDetected::Silent,
                 Some("ignore") => OnDetected::Ignore,
                 _ => OnDetected::Notify,
@@ -4654,6 +4672,68 @@ esac"#,
                 },
             ]
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_a_port_in_the_browser_once_when_asked_to_open_it_only_once() -> Result<()> {
+        let free_port = || -> Result<u16> {
+            Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port())
+        };
+        let (once, always, last) = (free_port()?, free_port()?, free_port()?);
+        let directory = tempfile::tempdir()?;
+        // The programs stop and start listening anew twice.
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!(
+                "case \"$*\" in *listening-ports*) echo '{once} {always}'; echo; echo '{once} {always}'; echo; echo '{once} {always}'; echo '{once} {always} {last}'; cat > /dev/null ;; esac\nexit 0"
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.ports_attributes = PortsAttributes::from_labels(&HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            serde_json::json!([{
+                "portsAttributes": {
+                    once.to_string(): { "onAutoForward": "openBrowserOnce" },
+                    always.to_string(): { "onAutoForward": "openBrowser" }
+                }
+            }])
+            .to_string(),
+        )]));
+        let mut detected_ports = connection
+            .detected_ports()
+            .context("the connection tells about detected ports")?;
+
+        connection.forward_detected_ports()?;
+
+        let mut opened_in_browser = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            dispatcher.run_until_parked();
+            match detected_ports.try_recv() {
+                Ok(detected) if detected.port.port == last => break,
+                Ok(detected) => {
+                    assert!(detected.open_in_browser);
+                    opened_in_browser.push(detected.port.port);
+                }
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the last port is forwarded"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+        opened_in_browser.retain(|port| *port == once);
+        assert_eq!(opened_in_browser, [once]);
         Ok(())
     }
 

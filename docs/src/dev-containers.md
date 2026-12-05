@@ -200,7 +200,7 @@ Zed also forwards the ports that programs start listening on in the container, s
 Zed tells you when it forwards such a port, and offers to open it in your browser. The `onAutoForward` of the port in `portsAttributes` (or `otherPortsAttributes`) changes this: `"openBrowser"` opens the port in your browser right away, `"silent"` forwards it without telling you, and `"ignore"` does not forward it at all.
 
 The list names each port with the `label` that `portsAttributes` (or `otherPortsAttributes`) gives it, for a single port (`"3000"`) or a range (`"8000-8999"`), and opens it with its `protocol`.
-`"openBrowserOnce"` and `"openPreview"` behave as `"openBrowser"`. `elevateIfNeeded` is ignored.
+`"openBrowserOnce"` opens the port in your browser the first time only, and stays silent when the program listens on it again. `"openPreview"` behaves as `"openBrowser"`. `elevateIfNeeded` is ignored.
 
 ### SSH keys
 
