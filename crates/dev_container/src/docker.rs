@@ -182,6 +182,8 @@ pub(crate) struct DockerComposeService {
         deserialize_with = "deserialize_environment"
     )]
     pub(crate) environment: Option<HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) user: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, Default)]

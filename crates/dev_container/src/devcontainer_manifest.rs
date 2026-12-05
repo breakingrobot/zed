@@ -1360,6 +1360,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             );
         }
 
+        let container_user = dev_container.container_user.clone().or_else(|| {
+            metadata_entries
+                .iter()
+                .rev()
+                .find_map(|entry| entry.get("containerUser")?.as_str())
+                .map(String::from)
+        });
+
         Ok(DockerBuildResources {
             image: base_image,
             image_tag: image_tag.to_string(),
@@ -1371,6 +1379,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             security_opt,
             entrypoint_script,
             gpu: false,
+            container_user,
         })
     }
 
@@ -1959,6 +1968,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             privileged,
             init,
             environment,
+            user: resources.container_user,
             ..Default::default()
         };
         // `forwardPorts` are not published: the connection relays them, those
@@ -2597,6 +2607,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
         if build_resources.gpu {
             command.args(["--gpus", "all"]);
+        }
+
+        // Before `runArgs`, whose `--user` takes precedence.
+        if let Some(container_user) = &build_resources.container_user {
+            command.args(["-u", container_user]);
         }
 
         let run_args = match &self.dev_container().run_args {
@@ -3517,6 +3532,9 @@ struct DockerBuildResources {
     security_opt: Vec<String>,
     entrypoint_script: Option<String>,
     gpu: bool,
+    /// The `containerUser` of the configuration or else of the image, to
+    /// run the container as. The user of the image applies without it.
+    container_user: Option<String>,
 }
 
 #[derive(Debug)]
@@ -4766,6 +4784,7 @@ mod test {
             security_opt: vec!["seccomp=unconfined".to_string()],
             entrypoint_script: Some("echo Container started\n    trap \"exit 0\" 15\n    exec \"$@\"\n    while sleep 1 & wait $!; do :; done".to_string()),
             gpu: false,
+            container_user: None,
         };
         let docker_run_command = devcontainer_manifest.create_docker_run_command(build_resources);
 
@@ -4997,6 +5016,88 @@ mod test {
             .await
             .unwrap();
         (devcontainer_manifest, resources)
+    }
+
+    async fn container_user_test_resources(
+        cx: &mut TestAppContext,
+        config: &str,
+    ) -> (DevContainerManifest, DockerBuildResources) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(cx, config)
+            .await
+            .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let metadata =
+            serde_json_lenient::from_str(r#"[{ "containerUser": "vscode" }, {}]"#).unwrap();
+        let base_image = DockerInspect {
+            id: "base-image-id".to_string(),
+            config: DockerInspectConfig {
+                labels: DockerConfigLabels {
+                    metadata: Some(metadata),
+                },
+                image_user: Some("ubuntu".to_string()),
+                env: Vec::new(),
+            },
+            mounts: None,
+            state: None,
+        };
+        let resources = devcontainer_manifest
+            .build_merged_resources(base_image, "mcr.microsoft.com/devcontainers/base:ubuntu")
+            .await
+            .unwrap();
+        (devcontainer_manifest, resources)
+    }
+
+    #[gpui::test]
+    async fn should_run_the_container_as_the_container_user(cx: &mut TestAppContext) {
+        let user_of = |command: &Command| {
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            args.iter()
+                .position(|arg| arg == "-u")
+                .and_then(|position| args.get(position + 1).cloned())
+        };
+
+        let (devcontainer_manifest, resources) = container_user_test_resources(
+            cx,
+            r#"{ "image": "mcr.microsoft.com/devcontainers/base:ubuntu", "containerUser": "node" }"#,
+        )
+        .await;
+        let command = devcontainer_manifest
+            .create_docker_run_command(resources)
+            .unwrap();
+        assert_eq!(user_of(&command), Some("node".to_string()));
+
+        let (devcontainer_manifest, resources) = container_user_test_resources(
+            cx,
+            r#"{ "image": "mcr.microsoft.com/devcontainers/base:ubuntu" }"#,
+        )
+        .await;
+        let command = devcontainer_manifest
+            .create_docker_run_command(resources)
+            .unwrap();
+        assert_eq!(user_of(&command), Some("vscode".to_string()));
+    }
+
+    #[gpui::test]
+    async fn should_run_the_compose_service_as_the_container_user(cx: &mut TestAppContext) {
+        let (devcontainer_manifest, resources) = container_user_test_resources(
+            cx,
+            r#"{
+                "dockerComposeFile": "docker-compose.yml",
+                "service": "app",
+                "containerUser": "node"
+            }"#,
+        )
+        .await;
+
+        let runtime_override = devcontainer_manifest
+            .build_runtime_override("app", resources)
+            .unwrap();
+
+        let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
+        assert_eq!(runtime_override["services"]["app"]["user"], "node");
     }
 
     #[gpui::test]
