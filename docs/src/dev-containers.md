@@ -287,6 +287,8 @@ When a dev container is opened, Zed copies the `~/.gitconfig` of the machine the
 
 When the folder you open is inside a git repository, Zed mounts the whole repository in the container, at `/workspaces/<name of the repository>`, and opens the folder there, so that git works in the container as it does on your machine. This does not apply to a configuration that sets `workspaceMount`, nor to Docker Compose, where the Compose file says what is mounted.
 
+When the user of a new container does not own the files of the repository, as when that user is `root`, git would refuse to work in it. Zed then adds the repository to `safe.directory` in the git configuration of the container.
+
 ## Host requirements
 
 When `hostRequirements` asks for a GPU (`"gpu": true`, `"gpu": "optional"`, or the cores and memory it needs), Zed gives the container all the GPUs of the machine, provided that the container engine can: Docker needs the NVIDIA Container Toolkit for that. Without it the container is created without a GPU, and Zed says so in its log when the GPU is not optional.
