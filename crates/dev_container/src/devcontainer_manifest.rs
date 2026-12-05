@@ -3123,6 +3123,32 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
         }
     }
 
+    /// Has the git of a new container trust the repository of the project
+    /// when the remote user does not own its files, as when that user is
+    /// root: git otherwise refuses to work in it.
+    async fn trust_repository(&self, devcontainer_up: &DevContainerUp) {
+        let script = format!(
+            r#"directory={folder}
+while [ "$directory" != / ] && [ ! -e "$directory/.git" ]; do
+  directory="$(dirname "$directory")"
+done
+[ -e "$directory/.git" ] || exit 0
+command -v git >/dev/null 2>&1 || exit 0
+owner="$(stat -c %u "$directory" 2>/dev/null)" || exit 0
+user_id="$(id -u {user} 2>/dev/null)" || exit 0
+[ "$owner" = "$user_id" ] || git config --system --add safe.directory "$directory""#,
+            folder = shell_single_quote(&devcontainer_up.remote_workspace_folder),
+            user = shell_single_quote(&devcontainer_up.remote_user),
+        );
+        let trusted = self
+            .docker_client
+            .run_script_in_container(&devcontainer_up.container_id, "root", &script)
+            .await;
+        if let Err(error) = trusted {
+            log::warn!("Failed to have git trust the repository in the dev container: {error}");
+        }
+    }
+
     /// Has the Docker of the container, when it has one, ask Zed for the
     /// logins of registries, which Zed answers with those of the machine it
     /// runs on. A container that already has a Docker configuration keeps it.
@@ -3177,6 +3203,9 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         container_started: bool,
     ) -> Result<(), DevContainerError> {
         self.copy_git_config(devcontainer_up).await;
+        if existing_container.is_none() {
+            self.trust_repository(devcontainer_up).await;
+        }
         self.install_docker_credential_helper(devcontainer_up).await;
 
         let mut hooks = Vec::new();
@@ -5980,6 +6009,74 @@ mod test {
                 .unwrap(),
             PathBuf::from("/workspaces/project")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn should_have_git_trust_a_repository_that_the_remote_user_does_not_own(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home_directory = temporary_home_directory("safe-directory");
+        let repository = home_directory.join("repository");
+        let project = repository.join("packages/app");
+        std_fs::create_dir_all(repository.join(".git")).unwrap();
+        std_fs::create_dir_all(&project).unwrap();
+        // Stands for the git of the container, and records what it is asked.
+        let git = home_directory.join("bin/git");
+        let git_calls = home_directory.join("git-calls");
+        std_fs::create_dir_all(home_directory.join("bin")).unwrap();
+        std_fs::write(
+            &git,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", git_calls.display()),
+        )
+        .unwrap();
+        std_fs::set_permissions(&git, std_fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut owner = Command::new("id");
+        owner.arg("-un");
+        let owner = String::from_utf8(gpui::block_on(owner.output()).unwrap().stdout).unwrap();
+        for (remote_user, expected_git_calls) in [
+            (owner.trim(), None),
+            (
+                "nobody",
+                Some(format!(
+                    "config --system --add safe.directory {}\n",
+                    repository.display()
+                )),
+            ),
+        ] {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_default_devcontainer_manifest(cx, r#"{ "image": "test_image:latest" }"#)
+                    .await
+                    .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+            let devcontainer_up = DevContainerUp {
+                created_at: None,
+                started_at: None,
+                container_id: "container".to_string(),
+                remote_user: remote_user.to_string(),
+                remote_workspace_folder: project.display().to_string(),
+                extension_ids: Vec::new(),
+                remote_env: HashMap::new(),
+            };
+
+            devcontainer_manifest
+                .run_remote_scripts(&devcontainer_up, None, true)
+                .await
+                .unwrap();
+            cx.run_until_parked();
+
+            assert_eq!(
+                std_fs::read_to_string(&git_calls).ok(),
+                expected_git_calls,
+                "{remote_user}"
+            );
+        }
+
+        std_fs::remove_dir_all(home_directory).unwrap();
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -12424,8 +12521,18 @@ RUN echo $RUBY_VERSION2
                     container_id.to_string(),
                 ));
             };
+            // Programs put in `bin` stand for the ones of the container.
+            let path = format!(
+                "{}:{}",
+                container_home.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
             let mut command = Command::new("sh");
-            command.arg("-c").arg(script).env("HOME", container_home);
+            command
+                .arg("-c")
+                .arg(script)
+                .env("HOME", container_home)
+                .env("PATH", path);
             let output = gpui::block_on(command.output()).unwrap();
             if !output.status.success() {
                 return Err(DevContainerError::ContainerNotValid(
