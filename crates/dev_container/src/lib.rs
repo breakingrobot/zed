@@ -1035,6 +1035,47 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_a_missing_container_engine_is_named_in_the_failure(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let context = DevContainerContext {
+            project_directory: Arc::from(Path::new("/project")),
+            use_podman: false,
+            engine: Some("no-such-container-engine".to_string()),
+            build_mode: Default::default(),
+            use_buildkit: None,
+            compose: None,
+            copy_git_config: true,
+            mount_wayland_socket: true,
+            docker_credential_helper: true,
+            gpu_available: None,
+            creation_log: Default::default(),
+            dotfiles: None,
+            default_features: Default::default(),
+            fs: FakeFs::new(cx.executor()),
+            http_client: FakeHttpClient::with_404_response(),
+            environment: WeakEntity::new_invalid(),
+            host: None,
+            background_executor: cx.executor(),
+            lifecycle_credentials: None,
+            workspace_volume: None,
+        };
+
+        let failure = crate::start_dev_container_with_config(
+            context,
+            Some(crate::DevContainerConfig::default_config()),
+            Default::default(),
+        )
+        .await
+        .expect_err("an engine that is not installed creates nothing");
+
+        assert_eq!(
+            failure.to_string(),
+            "The container engine `no-such-container-engine` was not found. Install it, or \
+             choose another one with the `dev_container_engine` setting."
+        );
+    }
+
+    #[gpui::test]
     async fn test_get_devcontainer_templates() {
         let client = FakeHttpClient::create(|request| async move {
             let host = request.uri().host();

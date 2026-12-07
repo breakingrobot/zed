@@ -9439,7 +9439,10 @@ RUN apt-get update && export DEBIAN_FRONTEND=noninteractive \
         // `FakeDocker` fails every start, so `touch` is recorded only if it runs first.
         let result = manifest.check_for_existing_devcontainer().await;
 
-        assert!(matches!(result, Err(DevContainerError::DockerNotAvailable)));
+        assert!(matches!(
+            result,
+            Err(DevContainerError::EngineNotAvailable(_))
+        ));
         let commands = dependencies.command_runner.commands_by_program("touch");
         assert_eq!(commands.len(), 1);
     }
@@ -12888,7 +12891,7 @@ RUN echo $RUBY_VERSION2
                 });
             }
 
-            Err(DevContainerError::DockerNotAvailable)
+            Err(DevContainerError::EngineNotAvailable(self.docker_cli()))
         }
     }
 
@@ -13059,7 +13062,7 @@ RUN echo $RUBY_VERSION2
                     ..Default::default()
                 }));
             }
-            Err(DevContainerError::DockerNotAvailable)
+            Err(DevContainerError::EngineNotAvailable(self.docker_cli()))
         }
         async fn docker_compose_build(
             &self,
@@ -13224,7 +13227,7 @@ RUN echo $RUBY_VERSION2
             if self.starts_containers_that_stop {
                 return Ok(());
             }
-            Err(DevContainerError::DockerNotAvailable)
+            Err(DevContainerError::EngineNotAvailable(self.docker_cli()))
         }
         async fn remove_container(&self, id: &str) -> Result<(), DevContainerError> {
             self.removed_container_ids
