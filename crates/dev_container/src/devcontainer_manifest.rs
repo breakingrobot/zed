@@ -1305,7 +1305,13 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             }
             ConfigStatus::VariableParsed(dev_container) => dev_container,
         };
-        let mut mounts = Vec::new();
+        // The mounts that follow replace this one when they have its target.
+        let mut mounts = vec![MountDefinition {
+            source: Some(SERVER_VOLUME.to_string()),
+            target: SERVER_VOLUME_DIRECTORY.to_string(),
+            mount_type: Some("volume".to_string()),
+            ..Default::default()
+        }];
         let mut cap_add = Vec::new();
         let mut security_opt = Vec::new();
         let mut privileged = false;
@@ -3213,6 +3219,21 @@ sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1${PATH:-\3}/g' /etc/profile || true"#;
         }
     }
 
+    /// Lets every user of the container make a directory in the volume for
+    /// the server, which belongs to root when the engine creates it.
+    async fn share_server_volume(&self, devcontainer_up: &DevContainerUp) {
+        let script = format!(
+            "[ -d {SERVER_VOLUME_DIRECTORY} ] || exit 0\nchmod 1777 {SERVER_VOLUME_DIRECTORY}"
+        );
+        let shared = self
+            .docker_client
+            .run_script_in_container(&devcontainer_up.container_id, "root", &script)
+            .await;
+        if let Err(error) = shared {
+            log::warn!("Failed to share the server volume of the dev container: {error}");
+        }
+    }
+
     /// Has the Docker of the container, when it has one, ask Zed for the
     /// logins of registries, which Zed answers with those of the machine it
     /// runs on. A container that already has a Docker configuration keeps it.
@@ -3270,6 +3291,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         if existing_container.is_none() {
             self.trust_repository(devcontainer_up).await;
         }
+        self.share_server_volume(devcontainer_up).await;
         self.record_container_environment(devcontainer_up).await;
         self.keep_container_path_in_login_shells(devcontainer_up)
             .await;
@@ -3841,6 +3863,12 @@ pub(crate) async fn spawn_dev_container(
 }
 
 const CONTAINER_WAYLAND_SOCKET: &str = "/tmp/zed-wayland.sock";
+
+/// The volume the dev containers share for the server of the editor, which
+/// is installed there when the home directory of the user cannot hold it, as
+/// in a container with a read-only file system.
+const SERVER_VOLUME: &str = "zed-server";
+const SERVER_VOLUME_DIRECTORY: &str = "/zed-server";
 
 /// The credential helper of the container. Zed tells the programs it starts
 /// there where its remote server is; for the others, Docker goes on without
@@ -5373,15 +5401,23 @@ mod test {
 
         assert_eq!(
             resources.additional_mounts,
-            vec![MountDefinition {
-                source: Some(format!(
-                    "dind-var-lib-docker-{}",
-                    devcontainer_manifest.devcontainer_id()
-                )),
-                target: "/var/lib/docker".to_string(),
-                mount_type: Some("volume".to_string()),
-                ..Default::default()
-            }]
+            vec![
+                MountDefinition {
+                    source: Some("zed-server".to_string()),
+                    target: "/zed-server".to_string(),
+                    mount_type: Some("volume".to_string()),
+                    ..Default::default()
+                },
+                MountDefinition {
+                    source: Some(format!(
+                        "dind-var-lib-docker-{}",
+                        devcontainer_manifest.devcontainer_id()
+                    )),
+                    target: "/var/lib/docker".to_string(),
+                    mount_type: Some("volume".to_string()),
+                    ..Default::default()
+                }
+            ]
         );
         assert_eq!(
             resources.container_env.get("PATH").map(String::as_str),
@@ -5705,6 +5741,7 @@ mod test {
         assert_eq!(
             mounts,
             vec![
+                "type=volume,source=zed-server,target=/zed-server,consistency=cached",
                 "type=bind,source=/host/metadata,target=/metadata,readonly,consistency=cached",
                 "type=bind,source=/host/hooks,target=/hooks,readonly,consistency=cached",
                 "type=bind,source=/host/cache,target=/cache,bind-propagation=rslave,consistency=cached",
@@ -5723,6 +5760,7 @@ mod test {
         let runtime_override = serde_json_lenient::to_value(&runtime_override).unwrap();
         let volumes: Vec<Value> = serde_json_lenient::from_str(
             r#"[
+                { "source": "zed-server", "target": "/zed-server", "type": "volume" },
                 { "source": "/host/metadata", "target": "/metadata", "type": "bind", "read_only": true },
                 { "source": "/host/hooks", "target": "/hooks", "type": "bind", "read_only": true },
                 { "source": "/host/cache", "target": "/cache", "type": "bind" }
@@ -6149,6 +6187,93 @@ mod test {
         }
 
         std_fs::remove_dir_all(home_directory).unwrap();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_mount_a_volume_for_the_server_of_the_editor(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server_mounts_for = async |mounts: &str, cx: &mut TestAppContext| {
+            let (test_dependencies, mut devcontainer_manifest) =
+                init_default_devcontainer_manifest(
+                    cx,
+                    &format!(
+                        r#"{{
+                            "name": "cli-server-volume-test",
+                            "image": "test_image:latest",
+                            "mounts": {mounts}
+                        }}"#
+                    ),
+                )
+                .await
+                .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+            devcontainer_manifest.build_and_run().await.unwrap();
+            cx.run_until_parked();
+            test_dependencies
+                .command_runner
+                .commands_by_program("docker")
+                .into_iter()
+                .find(|command| {
+                    command
+                        .args
+                        .first()
+                        .is_some_and(|argument| argument == "run")
+                })
+                .expect("docker run command recorded")
+                .args
+                .into_iter()
+                .filter(|argument| {
+                    argument.starts_with("type=") && argument.contains("target=/zed-server")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            server_mounts_for("[]", cx).await,
+            ["type=volume,source=zed-server,target=/zed-server,consistency=cached"]
+        );
+        // A configuration that mounts something there itself is left alone.
+        assert_eq!(
+            server_mounts_for(r#"["type=tmpfs,target=/zed-server"]"#, cx).await,
+            ["type=tmpfs,target=/zed-server,consistency=cached"]
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_let_every_user_of_the_container_use_the_server_volume(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home_directory = temporary_home_directory("server-volume");
+        let volume = home_directory.join("zed-server");
+        std_fs::create_dir_all(&volume).unwrap();
+        std_fs::set_permissions(&volume, std_fs::Permissions::from_mode(0o755)).unwrap();
+        let (test_dependencies, mut devcontainer_manifest) =
+            init_default_devcontainer_manifest(cx, r#"{ "image": "test_image:latest" }"#)
+                .await
+                .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        *test_dependencies.docker.container_home.lock().unwrap() = Some(home_directory.clone());
+        let devcontainer_up = DevContainerUp {
+            created_at: None,
+            started_at: None,
+            container_id: "cli_server_volume".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: home_directory.display().to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, None, true)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let mode = std_fs::metadata(&volume).unwrap().permissions().mode() & 0o7777;
+        std_fs::remove_dir_all(home_directory).unwrap();
+        assert_eq!(mode, 0o1777);
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -7551,6 +7676,7 @@ chmod +x ./install.sh
             volumes,
             [
                 "/path/to/local/project:/workspaces/project",
+                "zed-server:/zed-server",
                 "cache:/cache",
                 "/host/config:/config:ro",
             ]
@@ -8069,8 +8195,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             "metadata should include devcontainer.json config entry with forwardPorts"
         );
 
-        assert_eq!(app_service.volumes.len(), 1);
-        assert_eq!(app_service.volumes[0].target, "/var/lib/docker");
+        assert_eq!(
+            app_service
+                .volumes
+                .iter()
+                .map(|volume| volume.target.as_str())
+                .collect::<Vec<_>>(),
+            ["/zed-server", "/var/lib/docker"]
+        );
 
         // The forwarded ports are relayed by the connection, not published.
         assert!(!runtime_config.services.contains_key("db"));
@@ -10067,7 +10199,10 @@ chmod +x ./install.sh
             .collect();
         assert_eq!(
             mounts,
-            ["type=volume,source=project-1a2b3c,target=/workspaces,consistency=cached"],
+            [
+                "type=volume,source=project-1a2b3c,target=/workspaces,consistency=cached",
+                "type=volume,source=zed-server,target=/zed-server,consistency=cached"
+            ],
             "the volume replaces the folder of the project"
         );
         assert_eq!(
@@ -12769,7 +12904,12 @@ RUN echo $RUBY_VERSION2
             );
             // The system files of the container are kept in the same directory.
             let mut script = script.to_string();
-            for system_path in ["/etc/environment", "/etc/profile", "/var/devcontainer"] {
+            for system_path in [
+                "/etc/environment",
+                "/etc/profile",
+                "/var/devcontainer",
+                "/zed-server",
+            ] {
                 let path = container_home.join(system_path.trim_start_matches('/'));
                 script = script.replace(system_path, &path.display().to_string());
             }
