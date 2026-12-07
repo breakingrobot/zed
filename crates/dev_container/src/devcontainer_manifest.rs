@@ -3486,6 +3486,9 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                     let _credentials_forwarding = credentials_forwarding;
                     if let Err(error) = lifecycle_runner.run(deferred_stages).await {
                         log::error!("Dev container lifecycle command failed: {error}");
+                        lifecycle_runner
+                            .creation_log
+                            .write(format!("\n{error}\n").as_bytes());
                     }
                 })
                 .detach();
