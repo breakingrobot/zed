@@ -683,9 +683,15 @@ pub(crate) fn show_dev_container_modal(
         Some(configs) => Task::ready(configs),
         None => remote_servers::dev_container_configs(workspace.project(), cx),
     };
+    // Without a folder, the modal says that one has to be opened.
+    let has_project_directory = workspace
+        .project()
+        .read(cx)
+        .active_project_directory(cx)
+        .is_some();
     cx.spawn_in(window, async move |workspace, cx| {
         let configs = configs.await;
-        if configs.is_empty() {
+        if configs.is_empty() && has_project_directory {
             offer_to_create_dev_container_configuration(cx)
                 .await
                 .log_err();
