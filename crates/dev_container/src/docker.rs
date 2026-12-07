@@ -1078,6 +1078,21 @@ exec "$shell" {shell_flags} 'echo {USER_ENVIRONMENT_MARKER}; cat /proc/self/envi
             }
         }
     }
+
+    async fn labels_with_selinux(&self) -> bool {
+        if !self.is_podman() {
+            return false;
+        }
+        let mut command = Command::new(&self.docker_cli);
+        command.args(["info", "--format", "{{.Host.Security.SELinuxEnabled}}"]);
+        match command.output().await {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).trim() == "true",
+            Err(error) => {
+                log::warn!("Failed to ask the container engine about SELinux: {error}");
+                false
+            }
+        }
+    }
 }
 
 /// Parses output of `docker ps -a --format={{ json . }}`. When a single
@@ -1446,6 +1461,8 @@ pub(crate) trait DockerClient: Send + Sync {
     fn engine_kind(&self) -> EngineKind;
     /// Whether containers can be given the GPUs of the machine.
     async fn supports_gpu(&self) -> bool;
+    /// Whether the engine labels the files of containers for SELinux.
+    async fn labels_with_selinux(&self) -> bool;
     /// This operates as an escape hatch for more custom uses of the docker API.
     /// See DevContainerManifest::create_docker_build as an example
     fn docker_cli(&self) -> String;
