@@ -137,9 +137,19 @@ fn new_docker_command(
     Ok(command)
 }
 
+/// Where the server is installed in a container.
+#[derive(Debug, PartialEq, Eq)]
+struct ServerInstallDirectory {
+    directory: String,
+    /// Where the server keeps its state and logs when the home directory of
+    /// the user, where it keeps them otherwise, cannot be written.
+    data_directory: Option<String>,
+}
+
 pub(crate) struct DockerExecConnection {
     host: Option<Arc<dyn RemoteConnection>>,
     remote_dir_for_server: String,
+    server_data_directory: Option<String>,
     remote_binary_relpath: Option<Arc<RelPath>>,
     connection_options: DockerConnectionOptions,
     remote_platform: Option<RemotePlatform>,
@@ -605,6 +615,7 @@ impl DockerExecConnection {
         let mut this = Self {
             host,
             remote_dir_for_server: "/".to_string(),
+            server_data_directory: None,
             remote_binary_relpath: None,
             connection_options,
             remote_platform: None,
@@ -658,7 +669,9 @@ impl DockerExecConnection {
         this.shell = this.discover_shell().await;
         log::info!("Remote shell discovered: {}", this.shell);
 
-        this.remote_dir_for_server = this.docker_user_home_dir().await?.trim().to_string();
+        let install_directory = this.server_install_directory().await?;
+        this.remote_dir_for_server = install_directory.directory;
+        this.server_data_directory = install_directory.data_directory;
 
         this.remote_binary_relpath = Some(
             this.ensure_server_binary(
@@ -907,8 +920,41 @@ impl DockerExecConnection {
         Ok(dst_path.into())
     }
 
-    async fn docker_user_home_dir(&self) -> Result<String> {
-        self.run_docker_exec_delimited("echo $HOME").await
+    /// The directory of the container the server is installed under: the
+    /// home directory of the user, or another one when that one cannot hold
+    /// programs, as in a container with a read-only file system or whose user
+    /// has no home directory.
+    async fn server_install_directory(&self) -> Result<ServerInstallDirectory> {
+        // Temporary directories are often mounted so that nothing in them can
+        // be run, hence running a file and not only writing one.
+        let script = r#"(for directory in "$HOME" "$XDG_CACHE_HOME" "${TMPDIR:-/tmp}" /var/tmp /dev/shm; do
+  [ -n "$directory" ] || continue
+  probe="$directory/.zed_server/.probe-$$"
+  if mkdir -p "$directory/.zed_server" 2>/dev/null && printf '#!/bin/sh\n' > "$probe" 2>/dev/null && chmod +x "$probe" 2>/dev/null && "$probe" 2>/dev/null; then
+    rm -f "$probe"
+    printf '%s\n%s' "$directory" "$HOME"
+    exit 0
+  fi
+  rm -f "$probe" 2>/dev/null
+done
+printf '\n%s' "$HOME")"#;
+        let output = self.run_docker_exec_delimited(script).await?;
+        let (directory, home_directory) = output
+            .split_once('\n')
+            .context("finding where to install the server in the container")?;
+        let (directory, home_directory) = (directory.trim(), home_directory.trim());
+        anyhow::ensure!(
+            !directory.is_empty(),
+            "Zed found no directory in the container to install its server in: neither the home \
+             directory of the user ({home_directory}) nor a temporary directory can be written to \
+             and run programs. Mount a volume there, or connect as a user whose home directory \
+             can be written to."
+        );
+        Ok(ServerInstallDirectory {
+            directory: directory.to_string(),
+            data_directory: (directory != home_directory)
+                .then(|| format!("{}/.zed_server/data", directory.trim_end_matches('/'))),
+        })
     }
 
     async fn extract_server_binary(
@@ -1865,6 +1911,11 @@ impl RemoteConnection for DockerExecConnection {
                 docker_args.push("-e".to_string());
                 docker_args.push(format!("{env_var}={value}"));
             }
+        }
+
+        if let Some(data_directory) = &self.server_data_directory {
+            docker_args.push("-e".to_string());
+            docker_args.push(format!("XDG_DATA_HOME={data_directory}"));
         }
 
         docker_args.extend([
@@ -3226,6 +3277,48 @@ mod tests {
             assert_eq!(template.args, expected_args);
             assert_eq!(template.env, HashMap::default());
             assert_eq!(payload, expected_payload);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_the_server_elsewhere_when_the_home_directory_cannot_be_written() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // A directory cannot be made under a file, whoever runs the test.
+        let unwritable_home = directory.path().join("home");
+        std::fs::write(&unwritable_home, "")?;
+        let writable_home = directory.path().join("writable home");
+        std::fs::create_dir_all(&writable_home)?;
+        let temporary = directory.path().join("temporary");
+        std::fs::create_dir_all(&temporary)?;
+
+        let relocated_data = temporary.join(".zed_server").join("data");
+        for (home, expected_directory, expected_data_directory) in [
+            (&writable_home, &writable_home, None),
+            (&unwritable_home, &temporary, Some(&relocated_data)),
+        ] {
+            let docker_cli = fake_docker_cli(
+                &directory
+                    .path()
+                    .join(format!("engine-{}", expected_data_directory.is_some())),
+                &format!(
+                    "shift\nshift 3\nexport HOME='{}' TMPDIR='{}'\nunset XDG_CACHE_HOME\nexec \"$@\"\n",
+                    home.display(),
+                    temporary.display()
+                ),
+            )?;
+            let mut connection = connection(&[]);
+            connection.connection_options.engine = Some(docker_cli);
+            assert_eq!(
+                smol::block_on(connection.server_install_directory())
+                    .map_err(|error| format!("{error:#}")),
+                Ok(ServerInstallDirectory {
+                    directory: expected_directory.to_string_lossy().into_owned(),
+                    data_directory: expected_data_directory
+                        .map(|directory| directory.to_string_lossy().into_owned()),
+                }),
+            );
         }
         Ok(())
     }
@@ -5186,6 +5279,7 @@ esac"#,
         DockerExecConnection {
             host: None,
             remote_dir_for_server: "/tmp/zed".to_string(),
+            server_data_directory: None,
             remote_binary_relpath: None,
             connection_options: DockerConnectionOptions {
                 name: "container".to_string(),
