@@ -3535,6 +3535,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         if !deferred_stages.is_empty() {
             // Commands after `waitFor` must not hold up the connection: they are
             // often long, and some never return, like a development server.
+            self.creation_log.defer_commands();
             self.background_executor
                 .spawn(async move {
                     let _credentials_forwarding = credentials_forwarding;
@@ -3545,6 +3546,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                             hook.property_name()
                         ));
                     }
+                    lifecycle_runner.creation_log.finish_deferred_commands();
                 })
                 .detach();
         }
@@ -5948,7 +5950,8 @@ mod test {
         .await
         .unwrap();
         devcontainer_manifest.parse_nonremote_vars().unwrap();
-        let mut late_failures = devcontainer_manifest.creation_log.late_failures();
+        devcontainer_manifest.creation_log = crate::CreationLog::without_file();
+        let mut late_events = devcontainer_manifest.creation_log.late_events();
         let devcontainer_up = DevContainerUp {
             created_at: None,
             started_at: None,
@@ -5966,8 +5969,10 @@ mod test {
         cx.run_until_parked();
 
         assert_eq!(
-            late_failures.try_recv().ok(),
-            Some("The postCreateCommand of the dev container failed".to_string())
+            late_events.try_recv().ok(),
+            Some(crate::LateEvent::Failure(
+                "The postCreateCommand of the dev container failed".to_string()
+            ))
         );
     }
 

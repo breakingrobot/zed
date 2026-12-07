@@ -33,7 +33,14 @@ pub fn creation_log_path() -> PathBuf {
 #[derive(Clone, Default)]
 pub struct CreationLog {
     state: Arc<Mutex<Option<CreationLogState>>>,
-    late_failures: Arc<Mutex<Option<UnboundedSender<String>>>>,
+}
+
+/// What happens once the creation is over, while the commands that follow
+/// `waitFor` run.
+#[derive(Debug, PartialEq)]
+pub enum LateEvent {
+    Output(Vec<u8>),
+    Failure(String),
 }
 
 struct CreationLogState {
@@ -44,6 +51,9 @@ struct CreationLogState {
     /// Where the output is sent as well, when the container is created for
     /// another machine, whose user follows the creation there.
     forward: Option<UnboundedSender<Vec<u8>>>,
+    finished: bool,
+    commands_deferred: bool,
+    late_events: Option<UnboundedSender<LateEvent>>,
 }
 
 static LAST_CREATION: AtomicUsize = AtomicUsize::new(0);
@@ -62,27 +72,73 @@ impl CreationLog {
                 file,
                 generation,
                 forward,
+                finished: false,
+                commands_deferred: false,
+                late_events: None,
             }))),
-            late_failures: Arc::default(),
         }
     }
 
-    /// What fails once the creation is over, when the commands that follow
-    /// `waitFor` run. Only the receiver asked for last gets it.
-    pub fn late_failures(&self) -> futures::channel::mpsc::UnboundedReceiver<String> {
+    #[cfg(test)]
+    pub(crate) fn without_file() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(Some(CreationLogState {
+                file: None,
+                generation: 0,
+                forward: None,
+                finished: false,
+                commands_deferred: false,
+                late_events: None,
+            }))),
+        }
+    }
+
+    /// What happens once the creation is over, until the commands that
+    /// follow `waitFor` are over as well, which closes the channel. Only the
+    /// receiver asked for last gets it.
+    pub fn late_events(&self) -> futures::channel::mpsc::UnboundedReceiver<LateEvent> {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
-        if let Ok(mut late_failures) = self.late_failures.lock() {
-            *late_failures = Some(sender);
+        if let Ok(mut state) = self.state.lock()
+            && let Some(state) = state.as_mut()
+        {
+            state.late_events = Some(sender);
         }
         receiver
     }
 
+    /// Keeps the channel of the late events open past the creation, until
+    /// [`CreationLog::finish_deferred_commands`].
+    pub(crate) fn defer_commands(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(state) = state.as_mut()
+        {
+            state.commands_deferred = true;
+        }
+    }
+
+    pub(crate) fn finish_deferred_commands(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(state) = state.as_mut()
+        {
+            state.commands_deferred = false;
+            if state.finished {
+                state.late_events.take();
+            }
+        }
+    }
+
     pub(crate) fn report_late_failure(&self, failure: String) {
         self.write(format!("\n{failure}\n").as_bytes());
-        if let Ok(late_failures) = self.late_failures.lock()
-            && let Some(late_failures) = late_failures.as_ref()
+        self.notify_of_late_failure(failure);
+    }
+
+    /// Tells of a failure that the output already shows.
+    pub(crate) fn notify_of_late_failure(&self, failure: String) {
+        if let Ok(state) = self.state.lock()
+            && let Some(state) = state.as_ref()
+            && let Some(late_events) = &state.late_events
         {
-            late_failures.unbounded_send(failure).ok();
+            late_events.unbounded_send(LateEvent::Failure(failure)).ok();
         }
     }
 
@@ -94,6 +150,10 @@ impl CreationLog {
             && let Some(state) = state.as_mut()
         {
             state.forward.take();
+            state.finished = true;
+            if !state.commands_deferred {
+                state.late_events.take();
+            }
         }
     }
 
@@ -108,6 +168,12 @@ impl CreationLog {
             }
             if let Some(forward) = &state.forward {
                 forward.unbounded_send(bytes.to_vec()).ok();
+            } else if state.finished
+                && let Some(late_events) = &state.late_events
+            {
+                late_events
+                    .unbounded_send(LateEvent::Output(bytes.to_vec()))
+                    .ok();
             }
         }
     }
@@ -379,8 +445,10 @@ mod tests {
                 file: Some(std::fs::File::create(&path).unwrap()),
                 generation: LAST_CREATION.load(Ordering::SeqCst),
                 forward: Some(sender),
+                finished: false,
+                commands_deferred: false,
+                late_events: None,
             }))),
-            late_failures: Arc::default(),
         };
 
         creation_log.write(b"created\n");
@@ -407,8 +475,10 @@ mod tests {
                 file: None,
                 generation: 0,
                 forward: Some(sender),
+                finished: false,
+                commands_deferred: false,
+                late_events: None,
             }))),
-            late_failures: Arc::default(),
         };
         let mut command = Command::new("/bin/sh");
         command.args([

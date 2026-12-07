@@ -1445,7 +1445,8 @@ impl HeadlessProject {
     }
 
     /// Creates the dev container, while sending the output of the commands it
-    /// runs, before the description of the container.
+    /// runs: before the description of the container, then for the commands
+    /// that follow `waitFor`.
     async fn handle_start_dev_container(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::StartDevContainer>,
@@ -1460,6 +1461,7 @@ impl HeadlessProject {
             ),
             Some(log_output_tx),
         );
+        let late_events = creation_log.late_events();
         let context = this.read_with(&cx, |this, cx| DevContainerContext {
             background_executor: cx.background_executor().clone(),
             project_directory: Arc::from(Path::new(&request.project_directory)),
@@ -1574,9 +1576,24 @@ impl HeadlessProject {
                 extension_ids: connection.extension_ids,
                 remote_env: connection.remote_env.into_iter().collect(),
                 log_output: Vec::new(),
+                late_failure: None,
             })
         });
-        Ok(log_output.chain(outcome))
+        // The commands that follow `waitFor` run once the container is
+        // described, and the stream ends with them.
+        let late_events = late_events.map(|late_event| {
+            Ok(match late_event {
+                dev_container::LateEvent::Output(log_output) => proto::StartDevContainerResponse {
+                    log_output,
+                    ..proto::StartDevContainerResponse::default()
+                },
+                dev_container::LateEvent::Failure(failure) => proto::StartDevContainerResponse {
+                    late_failure: Some(failure),
+                    ..proto::StartDevContainerResponse::default()
+                },
+            })
+        });
+        Ok(log_output.chain(outcome).chain(late_events))
     }
 
     async fn handle_cancel_dev_container_creation(

@@ -8,9 +8,10 @@ use crate::{
 mod filter;
 
 use dev_container::{
-    DevContainerBuildMode, DevContainerConfig, DevContainerContext, ForwardedCredentials,
-    LifecycleCredentials, find_devcontainer_configs, find_repository_configurations,
-    repository_configuration_paths, start_dev_container_with_config,
+    DevContainerBuildMode, DevContainerConfig, DevContainerContext, DevContainerHost,
+    ForwardedCredentials, LateEvent, LifecycleCredentials, find_devcontainer_configs,
+    find_repository_configurations, repository_configuration_paths,
+    start_dev_container_with_config,
 };
 use editor::Editor;
 use extension_host::ExtensionStore;
@@ -2539,7 +2540,7 @@ impl RemoteServerProjects {
             ),
         };
         let creation_log = dev_container::CreationLog::start(&log_header, None);
-        let mut late_failures = creation_log.late_failures();
+        let mut late_events = creation_log.late_events();
         context.creation_log = creation_log.clone();
 
         // The lifecycle commands run on a container whose engine is on this
@@ -2572,6 +2573,13 @@ impl RemoteServerProjects {
             let _serve_lifecycle_credentials = _serve_lifecycle_credentials;
             let environment = context.environment(cx).await;
             let host = context.host.as_ref().map(|host| host.options.clone());
+            // The window of the container replaces this one, whose project
+            // shuts its remote server down, while that of the host has to go
+            // on with the commands that follow `waitFor`.
+            let host_client = match &mut context.host {
+                Some(host) => connect_to_host_of_creation(host, cx).await,
+                None => None,
+            };
 
             let creation = {
                 let start = start_dev_container_with_config(context, config, environment).fuse();
@@ -2701,8 +2709,25 @@ impl RemoteServerProjects {
                         // of them failed.
                         let container_workspace = workspace.downgrade();
                         cx.spawn(async move |_, cx| {
-                            while let Some(failure) = late_failures.next().await {
-                                show_dev_container_late_failure(&container_workspace, failure, cx);
+                            while let Some(late_event) = late_events.next().await {
+                                if let LateEvent::Failure(failure) = late_event {
+                                    show_dev_container_late_failure(
+                                        &container_workspace,
+                                        failure,
+                                        cx,
+                                    );
+                                }
+                            }
+                            if let Some(host_client) = host_client {
+                                let shutdown = host_client.update(cx, |host_client, cx| {
+                                    host_client.shutdown_processes(
+                                        Some(rpc::proto::ShutdownRemoteServer {}),
+                                        cx.background_executor().clone(),
+                                    )
+                                });
+                                if let Some(shutdown) = shutdown {
+                                    shutdown.await;
+                                }
                             }
                         })
                         .detach();
@@ -3553,6 +3578,26 @@ fn cancel_dev_container_creation(workspace: &WeakEntity<Workspace>, cx: &mut App
         // The creation is over when nothing listens anymore.
         cancel.send(()).ok();
     }
+}
+
+/// Opens a connection to the remote server of the host that is only used to
+/// create the dev container, and makes the creation go through it. The
+/// connection of the project is used when that fails.
+async fn connect_to_host_of_creation(
+    host: &mut DevContainerHost,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Option<Entity<RemoteClient>> {
+    let connection_options = host.options.connection_options();
+    let connecting = cx
+        .update(|_, cx| remote_connection::connect_reusing_pool(connection_options, cx))
+        .log_err()?;
+    let host_client = connecting
+        .await
+        .map_err(|error| error.context("connecting to the host of the dev container"))
+        .log_err()
+        .flatten()?;
+    host.client = host_client.read_with(cx, |host_client, _| host_client.proto_client());
+    Some(host_client)
 }
 
 fn show_dev_container_late_failure(

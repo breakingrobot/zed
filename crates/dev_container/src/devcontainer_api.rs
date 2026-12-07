@@ -6,7 +6,7 @@ use std::{
 };
 
 use fs::{Fs, RemoveOptions, RenameOptions};
-use futures::{StreamExt as _, TryFutureExt};
+use futures::{StreamExt as _, TryFutureExt, stream::BoxStream};
 use gpui::{AsyncWindowContext, Entity};
 use project::{Project, Worktree};
 use rpc::proto;
@@ -526,10 +526,42 @@ async fn receive_dev_container_from_host(
             })?
             .map_err(remote_host_failed)?;
         if response.log_output.is_empty() {
+            follow_late_events_of_host(responses, context);
             return Ok(response);
         }
         context.creation_log.write(&response.log_output);
     }
+}
+
+/// The host goes on with the commands that follow `waitFor` once it described
+/// the container, and sends what they write and which of them fails until
+/// they are over.
+fn follow_late_events_of_host(
+    mut responses: BoxStream<'static, anyhow::Result<proto::StartDevContainerResponse>>,
+    context: &DevContainerContext,
+) {
+    let creation_log = context.creation_log.clone();
+    creation_log.defer_commands();
+    context
+        .background_executor
+        .spawn(async move {
+            while let Some(response) = responses.next().await {
+                match response {
+                    Ok(response) => match response.late_failure {
+                        Some(failure) => creation_log.notify_of_late_failure(failure),
+                        None => creation_log.write(&response.log_output),
+                    },
+                    Err(error) => {
+                        log::error!(
+                            "Failed to follow the lifecycle commands of the remote host: {error:#}"
+                        );
+                        break;
+                    }
+                }
+            }
+            creation_log.finish_deferred_commands();
+        })
+        .detach();
 }
 
 /// Attaching to a container builds nothing, so there is no need to ask the

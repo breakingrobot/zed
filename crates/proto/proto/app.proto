@@ -113,6 +113,10 @@ message StartDevContainerResponse {
   // The output of the commands run to create the container. The responses
   // that carry it come before the one that describes the container.
   bytes log_output = 7;
+  // A command that follows `waitFor` failed. The responses that carry it, and
+  // the output of those commands, come after the one that describes the
+  // container, which the versions that ran these commands unseen ended with.
+  optional string late_failure = 8;
 }
 
 message ListRunningContainers {

@@ -4831,6 +4831,201 @@ async fn test_creating_a_dev_container_streams_the_output_of_its_commands(
 
 #[cfg(unix)]
 #[gpui::test]
+async fn test_creating_a_dev_container_streams_what_its_commands_do_after_wait_for(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".devcontainer": {
+                    "devcontainer.json": r#"{ "image": "debian", "postCreateCommand": "fails-late" }"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    let created = engine_directory.path().join("created");
+    let described = engine_directory.path().join("described");
+    // The container is created, and the command that follows `waitFor` fails
+    // after writing some output, once the container was described.
+    std::fs::write(
+        &engine,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\ninspect) echo '{{\"Id\":\"abc123\",\"Config\":{{\"User\":\"root\"}}}}' ;;\nrun) touch '{created}' ;;\nps) test -e '{created}' && echo '{{\"ID\":\"abc123\"}}' ;;\nexec) case \"$*\" in *fails-late*) until test -e '{described}'; do sleep 0.02; done; echo 'output of the late command'; exit 3 ;; esac ;;\nesac\nexit 0\n",
+            created = created.display(),
+            described = described.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let proto_client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("project should have a remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let mut responses = proto_client
+        .request_stream(proto::StartDevContainer {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            project_directory: path!("/code/project1").to_string(),
+            config_name: "default".to_string(),
+            config_path: path!("/code/project1/.devcontainer/devcontainer.json").to_string(),
+            engine: Some(engine.to_string_lossy().into_owned()),
+            ..proto::StartDevContainer::default()
+        })
+        .await
+        .expect("the creation should start");
+
+    let mut container_id = None;
+    let mut late_output = Vec::new();
+    let mut late_failures = Vec::new();
+    while let Some(response) = futures::StreamExt::next(&mut responses).await {
+        let response = response.expect("the creation should succeed");
+        if let Some(late_failure) = response.late_failure {
+            late_failures.push(late_failure);
+        } else if response.log_output.is_empty() {
+            container_id = Some(response.container_id);
+            std::fs::write(&described, "").unwrap();
+        } else if container_id.is_some() {
+            late_output.extend(response.log_output);
+        }
+    }
+
+    assert_eq!(container_id.as_deref(), Some("abc123"));
+    assert!(
+        String::from_utf8_lossy(&late_output).contains("output of the late command"),
+        "{}",
+        String::from_utf8_lossy(&late_output)
+    );
+    assert_eq!(
+        late_failures,
+        ["The postCreateCommand of the dev container failed"]
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_the_machine_that_asks_for_a_dev_container_follows_its_commands_after_wait_for(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".devcontainer": {
+                    "devcontainer.json": r#"{ "image": "debian", "postCreateCommand": "fails-late" }"#,
+                },
+            },
+        }),
+    )
+    .await;
+    let engine_directory = tempfile::tempdir().unwrap();
+    let engine = engine_directory.path().join("docker");
+    let created = engine_directory.path().join("created");
+    let described = engine_directory.path().join("described");
+    // The container is created, and the command that follows `waitFor` fails
+    // after writing some output, once the container was described.
+    std::fs::write(
+        &engine,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\ninspect) echo '{{\"Id\":\"abc123\",\"Config\":{{\"User\":\"root\"}}}}' ;;\nrun) touch '{created}' ;;\nps) test -e '{created}' && echo '{{\"ID\":\"abc123\"}}' ;;\nexec) case \"$*\" in *fails-late*) until test -e '{described}'; do sleep 0.02; done; echo 'output of the late command'; exit 3 ;; esac ;;\nesac\nexit 0\n",
+            created = created.display(),
+            described = described.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    cx.executor().allow_parking();
+    server_cx.executor().allow_parking();
+    let creation_log = dev_container::CreationLog::start("Creating the dev container", None);
+    let mut late_events = creation_log.late_events();
+    let context = project.read_with(cx, |project, cx| dev_container::DevContainerContext {
+        project_directory: Arc::from(Path::new(path!("/code/project1"))),
+        use_podman: false,
+        engine: Some(engine.to_string_lossy().into_owned()),
+        compose: None,
+        copy_git_config: true,
+        mount_wayland_socket: false,
+        docker_credential_helper: false,
+        gpu_available: None,
+        creation_log: creation_log.clone(),
+        build_mode: dev_container::DevContainerBuildMode::Reuse,
+        use_buildkit: None,
+        dotfiles: None,
+        default_features: Default::default(),
+        fs: project.fs().clone(),
+        http_client: cx.http_client(),
+        environment: project.environment().downgrade(),
+        host: Some(dev_container::DevContainerHost {
+            options: remote::DockerHost::Wsl(remote::WslConnectionOptions {
+                distro_name: "Ubuntu".to_string(),
+                user: None,
+            }),
+            client: project
+                .remote_client()
+                .expect("project should have a remote client")
+                .read(cx)
+                .proto_client(),
+        }),
+        background_executor: cx.background_executor().clone(),
+        lifecycle_credentials: None,
+        workspace_volume: None,
+    });
+
+    let (connection, _) = dev_container::start_dev_container_with_config(
+        context,
+        Some(dev_container::DevContainerConfig {
+            name: "default".to_string(),
+            config_path: PathBuf::from(path!("/code/project1/.devcontainer/devcontainer.json")),
+        }),
+        Default::default(),
+    )
+    .await
+    .expect("the creation should succeed");
+    creation_log.finish();
+    std::fs::write(&described, "").unwrap();
+
+    let mut late_output = Vec::new();
+    let mut late_failures = Vec::new();
+    while let Some(late_event) = futures::StreamExt::next(&mut late_events).await {
+        match late_event {
+            dev_container::LateEvent::Output(output) => late_output.extend(output),
+            dev_container::LateEvent::Failure(failure) => late_failures.push(failure),
+        }
+    }
+
+    assert_eq!(connection.container_id, "abc123");
+    assert!(
+        String::from_utf8_lossy(&late_output).contains("output of the late command"),
+        "{}",
+        String::from_utf8_lossy(&late_output)
+    );
+    assert_eq!(
+        late_failures,
+        ["The postCreateCommand of the dev container failed"]
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
 async fn test_a_dev_container_that_cannot_be_created_says_why(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
