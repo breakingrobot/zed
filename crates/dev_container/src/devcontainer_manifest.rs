@@ -900,7 +900,7 @@ impl DevContainerManifest {
         let root_image_tag = self.get_base_image_from_config().await?;
         let root_image = self.docker_client.inspect(&root_image_tag).await?;
 
-        let temp_base = std::env::temp_dir().join("devcontainer-zed");
+        let temp_base = self.temporary_folder();
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -1756,7 +1756,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                 volumes: HashMap::new(),
             };
 
-            let temp_base = std::env::temp_dir().join("devcontainer-zed");
+            let temp_base = self.temporary_folder();
             let config_location = temp_base.join("docker_compose_build.json");
 
             let config_json = serde_json_lenient::to_string(&build_override).map_err(|e| {
@@ -1856,7 +1856,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
                     volumes: HashMap::new(),
                 };
 
-                let temp_base = std::env::temp_dir().join("devcontainer-zed");
+                let temp_base = self.temporary_folder();
                 let config_location = temp_base.join("docker_compose_build.json");
 
                 let config_json = serde_json_lenient::to_string(&build_override).map_err(|e| {
@@ -1924,7 +1924,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
         resources: DockerBuildResources,
     ) -> Result<PathBuf, DevContainerError> {
         let config = self.build_runtime_override(main_service_name, resources)?;
-        let temp_base = std::env::temp_dir().join("devcontainer-zed");
+        let temp_base = self.temporary_folder();
         let config_location = temp_base.join("docker_compose_runtime.json");
 
         let config_json = serde_json_lenient::to_string(&config).map_err(|e| {
@@ -3217,6 +3217,20 @@ sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1${PATH:-\3}/g' /etc/profile || true"#;
         if let Err(error) = patched {
             log::warn!("Failed to keep the path of the dev container in login shells: {error}");
         }
+    }
+
+    fn temporary_folder(&self) -> PathBuf {
+        // Linux has one temporary directory for every user of the machine,
+        // where a folder belongs to the first user who creates it.
+        let user = ["USER", "LOGNAME"]
+            .into_iter()
+            .filter_map(|name| self.local_environment.get(name))
+            .find(|user| !user.is_empty() && !user.contains(['/', '\\']));
+        let name = match user {
+            Some(user) if cfg!(target_os = "linux") => format!("devcontainer-zed-{user}"),
+            _ => "devcontainer-zed".to_string(),
+        };
+        std::env::temp_dir().join(name)
     }
 
     /// Lets every user of the container make a directory in the volume for
@@ -6190,6 +6204,53 @@ mod test {
     }
 
     #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    async fn should_keep_its_temporary_files_in_a_folder_of_the_user(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(FakeDocker::new()),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::from([("USER".to_string(), "alice".to_string())]),
+            r#"{
+                "name": "cli-temporary-folder-test",
+                "image": "test_image:latest"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+        cx.run_until_parked();
+
+        // Another user of this machine cannot write to a folder that the
+        // first one to create a dev container owns.
+        let shared_folder = std::env::temp_dir().join("devcontainer-zed");
+        let folder_of_the_user = std::env::temp_dir().join("devcontainer-zed-alice");
+        let build = test_dependencies
+            .command_runner
+            .commands_by_program("docker")
+            .into_iter()
+            .find(|command| command.args.iter().any(|argument| argument == "build"))
+            .expect("docker build command recorded");
+        let temporary_paths = build
+            .args
+            .iter()
+            .filter(|argument| argument.contains("devcontainer-zed"))
+            .collect::<Vec<_>>();
+        assert!(!temporary_paths.is_empty(), "{:?}", build.args);
+        for path in temporary_paths {
+            assert!(
+                path.contains(&*folder_of_the_user.to_string_lossy())
+                    && !Path::new(path).starts_with(&shared_folder),
+                "{path} is outside {folder_of_the_user:?}"
+            );
+        }
+    }
+
     #[gpui::test]
     async fn should_mount_a_volume_for_the_server_of_the_editor(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
