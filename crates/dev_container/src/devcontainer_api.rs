@@ -126,7 +126,8 @@ impl Display for DevContainerError {
                 DevContainerError::CommandFailed(program) =>
                     format!("Running {program} failed. The log has its output."),
                 DevContainerError::FilesystemError =>
-                    "Error downloading resources locally".to_string(),
+                    "Failed to read or write the files of the dev container on this machine"
+                        .to_string(),
                 DevContainerError::ResourceFetchFailed =>
                     "Failed to fetch resources from template or feature repository".to_string(),
                 DevContainerError::DevContainerValidationFailed(failure) => failure.to_string(),
