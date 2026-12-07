@@ -172,11 +172,12 @@ struct LifecycleRunner {
 
 impl LifecycleRunner {
     /// Runs stages one after the other. A stage is the list of scripts of one
-    /// lifecycle hook, and a script is a list of commands.
+    /// lifecycle hook, and a script is a list of commands. The error comes
+    /// with the hook whose command failed.
     async fn run(
         &self,
         stages: Vec<(LifecycleHook, Vec<Vec<LifecycleCommand>>)>,
-    ) -> Result<(), DevContainerError> {
+    ) -> Result<(), (LifecycleHook, DevContainerError)> {
         for (hook, scripts) in stages {
             log::debug!("Running {hook:?} commands");
             self.creation_log.write(
@@ -201,7 +202,9 @@ impl LifecycleRunner {
                         )
                         .await
                 });
-                futures::future::try_join_all(commands).await?;
+                futures::future::try_join_all(commands)
+                    .await
+                    .map_err(|error| (hook, error))?;
             }
             if let Some(created_at) = &self.created_at
                 && LifecycleHook::CREATION.contains(&hook)
@@ -3524,7 +3527,10 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
             created_at: devcontainer_up.created_at.clone(),
             creation_log: self.creation_log.clone(),
         };
-        lifecycle_runner.run(stages).await?;
+        lifecycle_runner
+            .run(stages)
+            .await
+            .map_err(|(_, error)| error)?;
 
         if !deferred_stages.is_empty() {
             // Commands after `waitFor` must not hold up the connection: they are
@@ -3532,11 +3538,12 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
             self.background_executor
                 .spawn(async move {
                     let _credentials_forwarding = credentials_forwarding;
-                    if let Err(error) = lifecycle_runner.run(deferred_stages).await {
+                    if let Err((hook, error)) = lifecycle_runner.run(deferred_stages).await {
                         log::error!("Dev container lifecycle command failed: {error}");
-                        lifecycle_runner
-                            .creation_log
-                            .write(format!("\n{error}\n").as_bytes());
+                        lifecycle_runner.creation_log.report_late_failure(format!(
+                            "The {} of the dev container failed",
+                            hook.property_name()
+                        ));
                     }
                 })
                 .detach();
@@ -5922,6 +5929,45 @@ mod test {
             serde_json_lenient::json!({
                 "resources": { "reservations": { "devices": [{ "capabilities": ["gpu"] }] } }
             })
+        );
+    }
+
+    #[gpui::test]
+    async fn should_report_the_failure_of_a_command_that_runs_after_wait_for(
+        cx: &mut TestAppContext,
+    ) {
+        let (_test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "onCreateCommand": "echo created",
+                "postCreateCommand": "fails-on-purpose",
+                "postAttachCommand": "echo attached"
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let mut late_failures = devcontainer_manifest.creation_log.late_failures();
+        let devcontainer_up = DevContainerUp {
+            created_at: None,
+            started_at: None,
+            container_id: "container".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: "/workspaces/project".to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, None, true)
+            .await
+            .expect("the window connects before the commands that follow waitFor run");
+        cx.run_until_parked();
+
+        assert_eq!(
+            late_failures.try_recv().ok(),
+            Some("The postCreateCommand of the dev container failed".to_string())
         );
     }
 
@@ -13023,8 +13069,9 @@ RUN echo $RUBY_VERSION2
             inner_command: Command,
             description: Option<&str>,
         ) -> Result<(), DevContainerError> {
-            let never_finishes =
-                super::command_to_shell_string(&inner_command).contains("never-finishes");
+            let script = super::command_to_shell_string(&inner_command);
+            let never_finishes = script.contains("never-finishes");
+            let fails = script.contains("fails-on-purpose");
             self.exec_commands_recorded
                 .lock()
                 .expect("should be available")
@@ -13037,6 +13084,9 @@ RUN echo $RUBY_VERSION2
                     description: description.map(str::to_string),
                 });
 
+            if fails {
+                return Err(DevContainerError::DevContainerScriptsFailed);
+            }
             if never_finishes {
                 futures::future::pending::<()>().await;
             }
