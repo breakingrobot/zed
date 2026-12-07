@@ -137,6 +137,10 @@ fn new_docker_command(
     Ok(command)
 }
 
+/// Where the dev containers Zed creates have a volume for its server, which
+/// can hold it when nothing else in the container can.
+const SERVER_VOLUME_DIRECTORY: &str = "/zed-server";
+
 /// Where the server is installed in a container.
 #[derive(Debug, PartialEq, Eq)]
 struct ServerInstallDirectory {
@@ -669,7 +673,9 @@ impl DockerExecConnection {
         this.shell = this.discover_shell().await;
         log::info!("Remote shell discovered: {}", this.shell);
 
-        let install_directory = this.server_install_directory().await?;
+        let install_directory = this
+            .server_install_directory(SERVER_VOLUME_DIRECTORY)
+            .await?;
         this.remote_dir_for_server = install_directory.directory;
         this.server_environment = install_directory.environment;
 
@@ -924,38 +930,56 @@ impl DockerExecConnection {
     /// home directory of the user, or another one when that one cannot hold
     /// programs, as in a container with a read-only file system or whose user
     /// has no home directory.
-    async fn server_install_directory(&self) -> Result<ServerInstallDirectory> {
+    async fn server_install_directory(
+        &self,
+        volume_directory: &str,
+    ) -> Result<ServerInstallDirectory> {
+        let quoted_volume_directory = ShellKind::Posix
+            .try_quote(volume_directory)
+            .context("shell quoting")?;
         // Temporary directories are often mounted so that nothing in them can
-        // be run, hence running a file and not only writing one.
-        let script = r#"(for directory in "$HOME" "$XDG_CACHE_HOME" "${TMPDIR:-/tmp}" /var/tmp /dev/shm; do
+        // be run, hence running a file and not only writing one. The volume
+        // is shared by the users of every dev container, hence a directory
+        // for each of them.
+        let script = format!(
+            r#"(volume={quoted_volume_directory}
+user_volume=
+[ -d "$volume" ] && user_volume="$volume/$(id -u)"
+for directory in "$HOME" "$user_volume" "$XDG_CACHE_HOME" "${{TMPDIR:-/tmp}}" /var/tmp /dev/shm; do
   [ -n "$directory" ] || continue
   probe="$directory/.zed_server/.probe-$$"
   if mkdir -p "$directory/.zed_server" 2>/dev/null && printf '#!/bin/sh\n' > "$probe" 2>/dev/null && chmod +x "$probe" 2>/dev/null && "$probe" 2>/dev/null; then
     rm -f "$probe"
-    printf '%s\n%s' "$directory" "$HOME"
+    printf '%s\n%s\n%s' "$directory" "$HOME" "${{HOSTNAME:-$(cat /etc/hostname 2>/dev/null)}}"
     exit 0
   fi
   rm -f "$probe" 2>/dev/null
 done
-printf '\n%s' "$HOME")"#;
-        let output = self.run_docker_exec_delimited(script).await?;
-        let (directory, home_directory) = output
-            .split_once('\n')
-            .context("finding where to install the server in the container")?;
-        let (directory, home_directory) = (directory.trim(), home_directory.trim());
+printf '\n%s\n' "$HOME")"#
+        );
+        let output = self.run_docker_exec_delimited(&script).await?;
+        let mut lines = output.lines().map(str::trim);
+        let directory = lines.next().unwrap_or_default();
+        let home_directory = lines.next().unwrap_or_default();
+        let host_name = lines.next().unwrap_or_default();
         anyhow::ensure!(
             !directory.is_empty(),
             "Zed found no directory in the container to install its server in: neither the home \
              directory of the user ({home_directory}) nor a temporary directory can be written to \
-             and run programs. Mount a volume there, or connect as a user whose home directory \
-             can be written to."
+             and run programs. Rebuild the dev container, which mounts a volume for the server, \
+             or connect as a user whose home directory can be written to."
         );
+        let mut state_directory = format!("{}/.zed_server", directory.trim_end_matches('/'));
+        // The state of a server is the one of a container, while the volume
+        // outlives the containers and is mounted in all of them.
+        if Path::new(directory).starts_with(volume_directory) && !host_name.is_empty() {
+            state_directory = format!("{state_directory}/containers/{host_name}");
+        }
         Ok(ServerInstallDirectory {
             directory: directory.to_string(),
             environment: if directory == home_directory {
                 Vec::new()
             } else {
-                let relocated = format!("{}/.zed_server", directory.trim_end_matches('/'));
                 [
                     ("XDG_DATA_HOME", "data"),
                     ("XDG_CONFIG_HOME", "config"),
@@ -963,7 +987,10 @@ printf '\n%s' "$HOME")"#;
                 ]
                 .into_iter()
                 .map(|(name, subdirectory)| {
-                    (name.to_string(), format!("{relocated}/{subdirectory}"))
+                    (
+                        name.to_string(),
+                        format!("{state_directory}/{subdirectory}"),
+                    )
                 })
                 .collect()
             },
@@ -3321,16 +3348,48 @@ mod tests {
                 relocated.join("cache").to_string_lossy().into_owned(),
             ),
         ];
-        for (home, expected_directory, expected_environment) in [
-            (&writable_home, &writable_home, Vec::new()),
-            (&unwritable_home, &temporary, relocated_environment),
+        let volume = directory.path().join("volume");
+        std::fs::create_dir_all(&volume)?;
+        let user_id = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&volume)?);
+        let in_volume = volume.join(user_id.to_string());
+        let container_state = in_volume
+            .join(".zed_server")
+            .join("containers")
+            .join("container-host");
+        let volume_environment = vec![
+            (
+                "XDG_DATA_HOME".to_string(),
+                container_state.join("data").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                container_state
+                    .join("config")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "XDG_CACHE_HOME".to_string(),
+                container_state.join("cache").to_string_lossy().into_owned(),
+            ),
+        ];
+        let missing_volume = unwritable_home.join("volume");
+        for (home, volume, expected_directory, expected_environment) in [
+            (&writable_home, &volume, &writable_home, Vec::new()),
+            (
+                &unwritable_home,
+                &missing_volume,
+                &temporary,
+                relocated_environment,
+            ),
+            (&unwritable_home, &volume, &in_volume, volume_environment),
         ] {
             let docker_cli = fake_docker_cli(
                 &directory
                     .path()
-                    .join(format!("engine-{}", expected_environment.len())),
+                    .join(format!("engine-{}", expected_directory.display()).replace('/', "-")),
                 &format!(
-                    "shift\nshift 3\nexport HOME='{}' TMPDIR='{}'\nunset XDG_CACHE_HOME\nexec \"$@\"\n",
+                    "shift\nshift 3\nexport HOME='{}' TMPDIR='{}' HOSTNAME=container-host\nunset XDG_CACHE_HOME\nexec \"$@\"\n",
                     home.display(),
                     temporary.display()
                 ),
@@ -3338,7 +3397,7 @@ mod tests {
             let mut connection = connection(&[]);
             connection.connection_options.engine = Some(docker_cli);
             assert_eq!(
-                smol::block_on(connection.server_install_directory())
+                smol::block_on(connection.server_install_directory(&volume.to_string_lossy()))
                     .map_err(|error| format!("{error:#}")),
                 Ok(ServerInstallDirectory {
                     directory: expected_directory.to_string_lossy().into_owned(),
