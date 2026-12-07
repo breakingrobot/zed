@@ -576,23 +576,7 @@ fn open_dev_container_configuration(cx: &mut App) {
         let app_state = workspace.app_state().clone();
         cx.spawn_in(window, async move |workspace, cx| {
             let Some((config_file, opens_on_this_machine)) = config_file.await else {
-                let answer = cx.update(|window, cx| {
-                    window.prompt(
-                        gpui::PromptLevel::Info,
-                        "This project has no dev container configuration",
-                        None,
-                        &["Create One", "Cancel"],
-                        cx,
-                    )
-                })?;
-                if answer.await == Ok(0) {
-                    cx.update(|window, cx| {
-                        let create = cx.build_action("projects::InitializeDevContainer", None)?;
-                        window.dispatch_action(create, cx);
-                        anyhow::Ok(())
-                    })??;
-                }
-                return anyhow::Ok(());
+                return offer_to_create_dev_container_configuration(cx).await;
             };
             if opens_on_this_machine {
                 let open_options = OpenOptions {
@@ -627,6 +611,28 @@ fn open_dev_container_configuration(cx: &mut App) {
             |error, _, _| Some(format!("{error:#}")),
         );
     });
+}
+
+async fn offer_to_create_dev_container_configuration(
+    cx: &mut gpui::AsyncWindowContext,
+) -> anyhow::Result<()> {
+    let answer = cx.update(|window, cx| {
+        window.prompt(
+            gpui::PromptLevel::Info,
+            "This project has no dev container configuration",
+            None,
+            &["Create One", "Cancel"],
+            cx,
+        )
+    })?;
+    if answer.await == Ok(0) {
+        cx.update(|window, cx| {
+            let create = cx.build_action("projects::InitializeDevContainer", None)?;
+            window.dispatch_action(create, cx);
+            anyhow::Ok(())
+        })??;
+    }
+    Ok(())
 }
 
 fn open_dev_container_modal(build_mode: DevContainerBuildMode, cx: &mut App) {
@@ -677,8 +683,20 @@ pub(crate) fn show_dev_container_modal(
         Some(configs) => Task::ready(configs),
         None => remote_servers::dev_container_configs(workspace.project(), cx),
     };
+    // Without a folder, the modal says that one has to be opened.
+    let has_project_directory = workspace
+        .project()
+        .read(cx)
+        .active_project_directory(cx)
+        .is_some();
     cx.spawn_in(window, async move |workspace, cx| {
         let configs = configs.await;
+        if configs.is_empty() && has_project_directory {
+            offer_to_create_dev_container_configuration(cx)
+                .await
+                .log_err();
+            return;
+        }
         workspace
             .update_in(cx, |workspace, window, cx| {
                 toggle_dev_container_modal(workspace, build_mode, configs, window, cx)
