@@ -701,6 +701,7 @@ impl DockerClient for Docker {
         user: &str,
         env: &HashMap<String, String>,
         inner_command: Command,
+        description: Option<&str>,
     ) -> Result<(), DevContainerError> {
         let mut command = Command::new(&self.docker_cli);
 
@@ -723,12 +724,9 @@ impl DockerClient for Docker {
         };
         command.args(&["-c", &inner_program_script]);
 
-        // A lifecycle command written as a string is run by a shell, and is
-        // logged as it is written.
-        let inner_arguments: Vec<_> = inner_command.get_args().collect();
-        let description = match inner_arguments.as_slice() {
-            [flag, script] if *flag == "-c" => script.to_string_lossy().into_owned(),
-            _ => inner_program_script.clone(),
+        let description = match description {
+            Some(description) => description.to_string(),
+            None => describe_lifecycle_command(&inner_command),
         };
         let output = run_logged_command(&self.creation_log, &mut command, &description, None)
             .await
@@ -1416,6 +1414,7 @@ pub(crate) trait DockerClient: Send + Sync {
         user: &str,
         env: &HashMap<String, String>,
         inner_command: Command,
+        description: Option<&str>,
     ) -> Result<(), DevContainerError>;
     /// Copies the contents of a directory of this machine into an empty
     /// directory of the container, which `user` then owns. A directory that
@@ -1469,6 +1468,17 @@ pub(crate) trait DockerClient: Send + Sync {
     /// The program that runs Docker Compose, followed by the arguments that
     /// select Compose when it is a command of the engine.
     fn compose_command(&self) -> Vec<String>;
+}
+
+/// How a lifecycle command is shown in the creation log: one written as a
+/// string is run by a shell, and is shown as it is written.
+pub(crate) fn describe_lifecycle_command(command: &Command) -> String {
+    let arguments: Vec<_> = command.get_args().collect();
+    match arguments.as_slice() {
+        [] => command.get_program().display().to_string(),
+        [flag, script] if *flag == "-c" => script.to_string_lossy().into_owned(),
+        _ => command_to_shell_string(command),
+    }
 }
 
 /// Starts a Docker Compose invocation from what `DockerClient::compose_command`
@@ -2353,6 +2363,7 @@ mod test {
             "root",
             &HashMap::new(),
             Command::new("true"),
+            None,
         ));
 
         assert!(matches!(
