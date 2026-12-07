@@ -141,15 +141,15 @@ fn new_docker_command(
 #[derive(Debug, PartialEq, Eq)]
 struct ServerInstallDirectory {
     directory: String,
-    /// Where the server keeps its state and logs when the home directory of
-    /// the user, where it keeps them otherwise, cannot be written.
-    data_directory: Option<String>,
+    /// What points the server at directories for its state, settings and
+    /// caches when it cannot keep them in the home directory of the user.
+    environment: Vec<(String, String)>,
 }
 
 pub(crate) struct DockerExecConnection {
     host: Option<Arc<dyn RemoteConnection>>,
     remote_dir_for_server: String,
-    server_data_directory: Option<String>,
+    server_environment: Vec<(String, String)>,
     remote_binary_relpath: Option<Arc<RelPath>>,
     connection_options: DockerConnectionOptions,
     remote_platform: Option<RemotePlatform>,
@@ -615,7 +615,7 @@ impl DockerExecConnection {
         let mut this = Self {
             host,
             remote_dir_for_server: "/".to_string(),
-            server_data_directory: None,
+            server_environment: Vec::new(),
             remote_binary_relpath: None,
             connection_options,
             remote_platform: None,
@@ -671,7 +671,7 @@ impl DockerExecConnection {
 
         let install_directory = this.server_install_directory().await?;
         this.remote_dir_for_server = install_directory.directory;
-        this.server_data_directory = install_directory.data_directory;
+        this.server_environment = install_directory.environment;
 
         this.remote_binary_relpath = Some(
             this.ensure_server_binary(
@@ -952,8 +952,21 @@ printf '\n%s' "$HOME")"#;
         );
         Ok(ServerInstallDirectory {
             directory: directory.to_string(),
-            data_directory: (directory != home_directory)
-                .then(|| format!("{}/.zed_server/data", directory.trim_end_matches('/'))),
+            environment: if directory == home_directory {
+                Vec::new()
+            } else {
+                let relocated = format!("{}/.zed_server", directory.trim_end_matches('/'));
+                [
+                    ("XDG_DATA_HOME", "data"),
+                    ("XDG_CONFIG_HOME", "config"),
+                    ("XDG_CACHE_HOME", "cache"),
+                ]
+                .into_iter()
+                .map(|(name, subdirectory)| {
+                    (name.to_string(), format!("{relocated}/{subdirectory}"))
+                })
+                .collect()
+            },
         })
     }
 
@@ -1913,9 +1926,9 @@ impl RemoteConnection for DockerExecConnection {
             }
         }
 
-        if let Some(data_directory) = &self.server_data_directory {
+        for (name, value) in &self.server_environment {
             docker_args.push("-e".to_string());
-            docker_args.push(format!("XDG_DATA_HOME={data_directory}"));
+            docker_args.push(format!("{name}={value}"));
         }
 
         docker_args.extend([
@@ -3293,15 +3306,29 @@ mod tests {
         let temporary = directory.path().join("temporary");
         std::fs::create_dir_all(&temporary)?;
 
-        let relocated_data = temporary.join(".zed_server").join("data");
-        for (home, expected_directory, expected_data_directory) in [
-            (&writable_home, &writable_home, None),
-            (&unwritable_home, &temporary, Some(&relocated_data)),
+        let relocated = temporary.join(".zed_server");
+        let relocated_environment = vec![
+            (
+                "XDG_DATA_HOME".to_string(),
+                relocated.join("data").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_string(),
+                relocated.join("config").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CACHE_HOME".to_string(),
+                relocated.join("cache").to_string_lossy().into_owned(),
+            ),
+        ];
+        for (home, expected_directory, expected_environment) in [
+            (&writable_home, &writable_home, Vec::new()),
+            (&unwritable_home, &temporary, relocated_environment),
         ] {
             let docker_cli = fake_docker_cli(
                 &directory
                     .path()
-                    .join(format!("engine-{}", expected_data_directory.is_some())),
+                    .join(format!("engine-{}", expected_environment.len())),
                 &format!(
                     "shift\nshift 3\nexport HOME='{}' TMPDIR='{}'\nunset XDG_CACHE_HOME\nexec \"$@\"\n",
                     home.display(),
@@ -3315,8 +3342,7 @@ mod tests {
                     .map_err(|error| format!("{error:#}")),
                 Ok(ServerInstallDirectory {
                     directory: expected_directory.to_string_lossy().into_owned(),
-                    data_directory: expected_data_directory
-                        .map(|directory| directory.to_string_lossy().into_owned()),
+                    environment: expected_environment,
                 }),
             );
         }
@@ -5279,7 +5305,7 @@ esac"#,
         DockerExecConnection {
             host: None,
             remote_dir_for_server: "/tmp/zed".to_string(),
-            server_data_directory: None,
+            server_environment: Vec::new(),
             remote_binary_relpath: None,
             connection_options: DockerConnectionOptions {
                 name: "container".to_string(),
