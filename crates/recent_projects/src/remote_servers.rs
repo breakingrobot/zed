@@ -2539,6 +2539,7 @@ impl RemoteServerProjects {
             ),
         };
         let creation_log = dev_container::CreationLog::start(&log_header, None);
+        let mut late_failures = creation_log.late_failures();
         context.creation_log = creation_log.clone();
 
         // The lifecycle commands run on a container whose engine is on this
@@ -2694,6 +2695,17 @@ impl RemoteServerProjects {
                         let workspace = multi_workspace.workspace().clone();
                         let project = workspace.read(cx).project().clone();
                         trust_project_directory(&project, PathBuf::from(&starting_dir), cx);
+
+                        // The commands that follow `waitFor` run while the
+                        // project is open, where nothing else shows that one
+                        // of them failed.
+                        let container_workspace = workspace.downgrade();
+                        cx.spawn(async move |_, cx| {
+                            while let Some(failure) = late_failures.next().await {
+                                show_dev_container_late_failure(&container_workspace, failure, cx);
+                            }
+                        })
+                        .detach();
 
                         let replaced =
                             replaced_dev_container_workspaces(multi_workspace, &workspace, cx);
@@ -3541,6 +3553,33 @@ fn cancel_dev_container_creation(workspace: &WeakEntity<Workspace>, cx: &mut App
         // The creation is over when nothing listens anymore.
         cancel.send(()).ok();
     }
+}
+
+fn show_dev_container_late_failure(
+    workspace: &WeakEntity<Workspace>,
+    failure: String,
+    cx: &mut gpui::AsyncApp,
+) {
+    struct DevContainerLateFailureNotification;
+
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.show_notification(
+                NotificationId::unique::<DevContainerLateFailureNotification>(),
+                cx,
+                |cx| {
+                    cx.new(|cx| {
+                        MessageNotification::new(failure, cx)
+                            .primary_message("Show Log")
+                            .primary_icon(IconName::File)
+                            .primary_on_click(|window, cx| {
+                                window.dispatch_action(Box::new(ShowDevContainerLog), cx);
+                            })
+                    })
+                },
+            );
+        })
+        .ok();
 }
 
 fn dev_container_creation_notification_id() -> NotificationId {

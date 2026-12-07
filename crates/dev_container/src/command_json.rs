@@ -33,6 +33,7 @@ pub fn creation_log_path() -> PathBuf {
 #[derive(Clone, Default)]
 pub struct CreationLog {
     state: Arc<Mutex<Option<CreationLogState>>>,
+    late_failures: Arc<Mutex<Option<UnboundedSender<String>>>>,
 }
 
 struct CreationLogState {
@@ -62,6 +63,26 @@ impl CreationLog {
                 generation,
                 forward,
             }))),
+            late_failures: Arc::default(),
+        }
+    }
+
+    /// What fails once the creation is over, when the commands that follow
+    /// `waitFor` run. Only the receiver asked for last gets it.
+    pub fn late_failures(&self) -> futures::channel::mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        if let Ok(mut late_failures) = self.late_failures.lock() {
+            *late_failures = Some(sender);
+        }
+        receiver
+    }
+
+    pub(crate) fn report_late_failure(&self, failure: String) {
+        self.write(format!("\n{failure}\n").as_bytes());
+        if let Ok(late_failures) = self.late_failures.lock()
+            && let Some(late_failures) = late_failures.as_ref()
+        {
+            late_failures.unbounded_send(failure).ok();
         }
     }
 
@@ -359,6 +380,7 @@ mod tests {
                 generation: LAST_CREATION.load(Ordering::SeqCst),
                 forward: Some(sender),
             }))),
+            late_failures: Arc::default(),
         };
 
         creation_log.write(b"created\n");
@@ -386,6 +408,7 @@ mod tests {
                 generation: 0,
                 forward: Some(sender),
             }))),
+            late_failures: Arc::default(),
         };
         let mut command = Command::new("/bin/sh");
         command.args([
