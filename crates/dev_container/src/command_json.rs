@@ -65,10 +65,14 @@ impl CreationLog {
         }
     }
 
-    /// Stops keeping the output, which closes the channel it is sent to.
+    /// Stops sending the output, which closes the channel it is sent to. The
+    /// file still gets what is written afterwards, as the commands that
+    /// follow `waitFor` run once the creation is over.
     pub fn finish(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.take();
+        if let Ok(mut state) = self.state.lock()
+            && let Some(state) = state.as_mut()
+        {
+            state.forward.take();
         }
     }
 
@@ -342,6 +346,34 @@ mod tests {
     #[derive(Debug, Deserialize, PartialEq)]
     struct TestItem {
         id: String,
+    }
+
+    #[test]
+    fn should_keep_in_the_file_what_is_written_once_the_creation_is_over() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dev_container.log");
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+        let creation_log = CreationLog {
+            state: Arc::new(Mutex::new(Some(CreationLogState {
+                file: Some(std::fs::File::create(&path).unwrap()),
+                generation: LAST_CREATION.load(Ordering::SeqCst),
+                forward: Some(sender),
+            }))),
+        };
+
+        creation_log.write(b"created\n");
+        creation_log.finish();
+        creation_log.write(b"output of the postCreateCommand\n");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "created\noutput of the postCreateCommand\n"
+        );
+        assert_eq!(receiver.try_recv().unwrap(), b"created\n".to_vec());
+        assert!(
+            matches!(receiver.try_recv(), Err(error) if error.is_closed()),
+            "the output stops being sent when the creation is over"
+        );
     }
 
     #[cfg(unix)]
