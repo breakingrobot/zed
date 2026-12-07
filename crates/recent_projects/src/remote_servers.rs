@@ -2576,7 +2576,7 @@ impl RemoteServerProjects {
             // The window of the container replaces this one, whose project
             // shuts its remote server down, while that of the host has to go
             // on with the commands that follow `waitFor`.
-            let host_client = match &mut context.host {
+            let mut host_client = match &mut context.host {
                 Some(host) => connect_to_host_of_creation(host, cx).await,
                 None => None,
             };
@@ -2594,6 +2594,9 @@ impl RemoteServerProjects {
                 creation_log.write("\nThe creation was cancelled.\n".as_bytes());
             }
             creation_log.finish();
+            if !matches!(creation, Some(Ok(_))) {
+                shut_down_host_of_creation(host_client.take(), cx).await;
+            }
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.dismiss_notification(&dev_container_creation_notification_id(), cx);
@@ -2673,6 +2676,7 @@ impl RemoteServerProjects {
                 .ok();
 
             let Some(app_state) = app_state.upgrade() else {
+                shut_down_host_of_creation(host_client.take(), cx).await;
                 return;
             };
             let result = open_remote_project(
@@ -2708,6 +2712,7 @@ impl RemoteServerProjects {
                         // project is open, where nothing else shows that one
                         // of them failed.
                         let container_workspace = workspace.downgrade();
+                        let host_client = host_client.take();
                         cx.spawn(async move |_, cx| {
                             while let Some(late_event) = late_events.next().await {
                                 if let LateEvent::Failure(failure) = late_event {
@@ -2718,17 +2723,7 @@ impl RemoteServerProjects {
                                     );
                                 }
                             }
-                            if let Some(host_client) = host_client {
-                                let shutdown = host_client.update(cx, |host_client, cx| {
-                                    host_client.shutdown_processes(
-                                        Some(rpc::proto::ShutdownRemoteServer {}),
-                                        cx.background_executor().clone(),
-                                    )
-                                });
-                                if let Some(shutdown) = shutdown {
-                                    shutdown.await;
-                                }
-                            }
+                            shut_down_host_of_creation(host_client, cx).await;
                         })
                         .detach();
 
@@ -2742,6 +2737,8 @@ impl RemoteServerProjects {
                     })
                     .log_err();
             }
+            // Still there when no window follows the commands after `waitFor`.
+            shut_down_host_of_creation(host_client.take(), cx).await;
             if let Err(e) = result {
                 log::error!("Failed to connect: {e:#}");
                 cx.prompt(
@@ -3598,6 +3595,26 @@ async fn connect_to_host_of_creation(
         .flatten()?;
     host.client = host_client.read_with(cx, |host_client, _| host_client.proto_client());
     Some(host_client)
+}
+
+/// Stops the remote server that [`connect_to_host_of_creation`] started,
+/// which otherwise waits for its idle timeout as nothing reconnects to it.
+async fn shut_down_host_of_creation(
+    host_client: Option<Entity<RemoteClient>>,
+    cx: &mut gpui::AsyncApp,
+) {
+    let Some(host_client) = host_client else {
+        return;
+    };
+    let shutdown = host_client.update(cx, |host_client, cx| {
+        host_client.shutdown_processes(
+            Some(rpc::proto::ShutdownRemoteServer {}),
+            cx.background_executor().clone(),
+        )
+    });
+    if let Some(shutdown) = shutdown {
+        shutdown.await;
+    }
 }
 
 fn show_dev_container_late_failure(
