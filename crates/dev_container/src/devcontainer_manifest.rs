@@ -6007,17 +6007,30 @@ mod test {
             .unwrap();
         cx.run_until_parked();
 
-        let descriptions: Vec<Option<String>> = test_dependencies
+        // The commands of an object run in parallel, in no particular order.
+        let descriptions: Vec<Option<Vec<String>>> = test_dependencies
             .docker
             .exec_commands_recorded
             .lock()
             .unwrap()
             .iter()
-            .map(|command| command.description.clone())
+            .map(|command| {
+                let mut lines: Vec<String> = command
+                    .description
+                    .as_ref()?
+                    .lines()
+                    .map(str::to_string)
+                    .collect();
+                lines.sort();
+                Some(lines)
+            })
             .collect();
         assert_eq!(
             descriptions,
-            [Some("npm start\n'npm' 'run' 'watch'".to_string())]
+            [Some(vec![
+                "'npm' 'run' 'watch'".to_string(),
+                "npm start".to_string()
+            ])]
         );
     }
 
