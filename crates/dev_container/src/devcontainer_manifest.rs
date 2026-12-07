@@ -29,6 +29,7 @@ use crate::{
     docker::{
         Docker, DockerClient, DockerComposeConfig, DockerComposeService, DockerComposeServiceBuild,
         DockerComposeVolume, DockerInspect, DockerPs, EngineKind, compose_command,
+        describe_lifecycle_command,
     },
     features::{DevContainerFeatureJson, FeatureManifest, dockerfile_env, parse_oci_feature_ref},
     oci::{
@@ -141,6 +142,22 @@ fn dotfiles_install_command(dotfiles: &DotfilesSettings) -> Command {
     command
 }
 
+/// A command of a lifecycle hook, and how the creation log shows it when
+/// what runs is more than what the dev container configuration says.
+struct LifecycleCommand {
+    command: Command,
+    description: Option<String>,
+}
+
+impl From<Command> for LifecycleCommand {
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            description: None,
+        }
+    }
+}
+
 struct LifecycleRunner {
     docker_client: Arc<dyn DockerClient>,
     container_id: String,
@@ -158,7 +175,7 @@ impl LifecycleRunner {
     /// lifecycle hook, and a script is a list of commands.
     async fn run(
         &self,
-        stages: Vec<(LifecycleHook, Vec<Vec<Command>>)>,
+        stages: Vec<(LifecycleHook, Vec<Vec<LifecycleCommand>>)>,
     ) -> Result<(), DevContainerError> {
         for (hook, scripts) in stages {
             log::debug!("Running {hook:?} commands");
@@ -172,14 +189,17 @@ impl LifecycleRunner {
             for commands in scripts {
                 // The named commands of one script are independent of each other
                 // and run in parallel; scripts run one after the other.
-                let commands = commands.into_iter().map(|command| {
-                    self.docker_client.run_docker_exec(
-                        &self.container_id,
-                        &self.remote_folder,
-                        &self.remote_user,
-                        &self.remote_env,
-                        command,
-                    )
+                let commands = commands.into_iter().map(|command| async move {
+                    self.docker_client
+                        .run_docker_exec(
+                            &self.container_id,
+                            &self.remote_folder,
+                            &self.remote_user,
+                            &self.remote_env,
+                            command.command,
+                            command.description.as_deref(),
+                        )
+                        .await
                 });
                 futures::future::try_join_all(commands).await?;
             }
@@ -3130,6 +3150,7 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                 &devcontainer_up.remote_user,
                 &HashMap::default(),
                 command,
+                Some("Copying the git configuration of this machine"),
             )
             .await;
         if let Err(error) = copied {
@@ -3275,9 +3296,17 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         ]);
         // Only root can add a program to the `PATH` of everyone, and the
         // Docker configuration is the one of the user of the container.
-        for (user, command) in [
-            ("root", install_helper),
-            (devcontainer_up.remote_user.as_str(), configure_docker),
+        for (user, command, description) in [
+            (
+                "root",
+                install_helper,
+                "Installing the Docker credential helper",
+            ),
+            (
+                devcontainer_up.remote_user.as_str(),
+                configure_docker,
+                "Configuring Docker to use the credential helper",
+            ),
         ] {
             let installed = self
                 .docker_client
@@ -3287,6 +3316,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                     user,
                     &HashMap::default(),
                     command,
+                    Some(description),
                 )
                 .await;
             if let Err(error) = installed {
@@ -3349,7 +3379,7 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         let mut stages = Vec::new();
         for hook in hooks {
             let scripts = self.lifecycle_scripts(hook, existing_container)?;
-            let commands: Vec<Vec<Command>> = match &devcontainer_up.started_at {
+            let commands: Vec<Vec<LifecycleCommand>> = match &devcontainer_up.started_at {
                 Some(started_at) if hook == LifecycleHook::PostStart => {
                     let commands: Vec<Command> = scripts
                         .iter()
@@ -3358,14 +3388,26 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                     if commands.is_empty() {
                         Vec::new()
                     } else {
-                        vec![vec![Command::new(post_start_marker_script(
-                            started_at, commands,
-                        ))]]
+                        let description = commands
+                            .iter()
+                            .map(describe_lifecycle_command)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        vec![vec![LifecycleCommand {
+                            command: Command::new(post_start_marker_script(started_at, commands)),
+                            description: Some(description),
+                        }]]
                     }
                 }
                 _ => scripts
                     .iter()
-                    .map(|script| script.script_commands().into_values().collect())
+                    .map(|script| {
+                        script
+                            .script_commands()
+                            .into_values()
+                            .map(LifecycleCommand::from)
+                            .collect()
+                    })
                     .collect(),
             };
             if !commands.is_empty() {
@@ -3386,7 +3428,13 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                 position,
                 (
                     LifecycleHook::PostStart,
-                    vec![vec![dotfiles_install_command(dotfiles)]],
+                    vec![vec![LifecycleCommand {
+                        command: dotfiles_install_command(dotfiles),
+                        description: Some(format!(
+                            "Installing the dotfiles of {}",
+                            dotfiles.repository
+                        )),
+                    }]],
                 ),
             );
         }
@@ -5871,6 +5919,51 @@ mod test {
             serde_json_lenient::json!({
                 "resources": { "reservations": { "devices": [{ "capabilities": ["gpu"] }] } }
             })
+        );
+    }
+
+    #[gpui::test]
+    async fn should_log_the_post_start_commands_as_they_are_written(cx: &mut TestAppContext) {
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "postStartCommand": {
+                    "server": "npm start",
+                    "watch": ["npm", "run", "watch"]
+                }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        let devcontainer_up = DevContainerUp {
+            created_at: None,
+            started_at: Some("2026-06-23T10:00:00Z".to_string()),
+            container_id: "container".to_string(),
+            remote_user: "root".to_string(),
+            remote_workspace_folder: "/workspaces/project".to_string(),
+            extension_ids: Vec::new(),
+            remote_env: HashMap::new(),
+        };
+
+        devcontainer_manifest
+            .run_remote_scripts(&devcontainer_up, None, false)
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let descriptions: Vec<Option<String>> = test_dependencies
+            .docker
+            .exec_commands_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|command| command.description.clone())
+            .collect();
+        assert_eq!(
+            descriptions,
+            [Some("npm start\n'npm' 'run' 'watch'".to_string())]
         );
     }
 
@@ -12430,6 +12523,7 @@ RUN echo $RUBY_VERSION2
         pub(crate) _user: String,
         pub(crate) env: HashMap<String, String>,
         pub(crate) _inner_command: Command,
+        pub(crate) description: Option<String>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -12924,6 +13018,7 @@ RUN echo $RUBY_VERSION2
             user: &str,
             env: &HashMap<String, String>,
             inner_command: Command,
+            description: Option<&str>,
         ) -> Result<(), DevContainerError> {
             let never_finishes =
                 super::command_to_shell_string(&inner_command).contains("never-finishes");
@@ -12936,6 +13031,7 @@ RUN echo $RUBY_VERSION2
                     _user: user.to_string(),
                     env: env.clone(),
                     _inner_command: inner_command,
+                    description: description.map(str::to_string),
                 });
 
             if never_finishes {
