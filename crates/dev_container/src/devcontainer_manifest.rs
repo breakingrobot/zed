@@ -1181,7 +1181,6 @@ impl DevContainerManifest {
         let update_remote_user_uid = self.updates_remote_user_uid(self.root_image_metadata());
         #[cfg(target_os = "windows")]
         let update_remote_user_uid = false;
-        let use_podman = self.docker_client.engine_kind() == EngineKind::Podman;
         let feature_layers: String = self
             .features
             .iter()
@@ -1191,7 +1190,6 @@ impl DevContainerManifest {
                 let environment = manifest.generate_dockerfile_env();
                 let layer = manifest.generate_dockerfile_feature_layer(
                     use_buildkit,
-                    use_podman,
                     FEATURES_CONTAINER_TEMP_DEST_FOLDER,
                 );
                 format!("{environment}{layer}")
@@ -2145,6 +2143,11 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${{PATH:-\3}}/g' /etc/profile || true
             self.build_feature_content_image().await?;
         }
         let mut command = self.create_docker_build()?;
+        // Podman cannot relabel the content of the Features, which comes
+        // from another build stage.
+        if self.docker_client.labels_with_selinux().await {
+            command.args(["--security-opt", "label=disable"]);
+        }
 
         let output = self
             .command_runner
@@ -7898,6 +7901,7 @@ chmod +x ./install.sh
 
         let mut fake_docker = FakeDocker::new();
         fake_docker.set_podman(true);
+        fake_docker.labels_with_selinux = true;
         let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
             cx,
             FakeFs::new(cx.executor()),
@@ -7929,8 +7933,66 @@ chmod +x ./install.sh
                 .filter(|line| line.starts_with("RUN --mount="))
                 .collect::<Vec<_>>(),
             [
-                r"RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_0,target=/tmp/build-features-src/docker-in-docker_0,Z \"
+                r"RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./docker-in-docker_0,target=/tmp/build-features-src/docker-in-docker_0 \"
             ]
+        );
+
+        // Podman cannot relabel the content of the Features, which comes
+        // from another build stage, so the build runs without labels.
+        let build = test_dependencies
+            .command_runner
+            .commands_by_program("podman")
+            .into_iter()
+            .find(|command| command.args.iter().any(|argument| argument == "build"))
+            .expect("podman build command recorded");
+        assert!(
+            build
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--security-opt", "label=disable"]),
+            "{:?}",
+            build.args
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    async fn should_build_with_labels_when_podman_runs_without_selinux(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut fake_docker = FakeDocker::new();
+        fake_docker.set_podman(true);
+        let (test_dependencies, mut devcontainer_manifest) = init_devcontainer_manifest(
+            cx,
+            FakeFs::new(cx.executor()),
+            fake_http_client(),
+            Arc::new(fake_docker),
+            Arc::new(TestCommandRunner::new()),
+            HashMap::new(),
+            r#"{
+                "name": "cli-podman-without-selinux-test",
+                "image": "test_image:latest",
+                "features": { "ghcr.io/devcontainers/features/docker-in-docker:2": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+        devcontainer_manifest.build_and_run().await.unwrap();
+
+        let build = test_dependencies
+            .command_runner
+            .commands_by_program("podman")
+            .into_iter()
+            .find(|command| command.args.iter().any(|argument| argument == "build"))
+            .expect("podman build command recorded");
+        assert!(
+            !build
+                .args
+                .iter()
+                .any(|argument| argument == "--security-opt"),
+            "{:?}",
+            build.args
         );
     }
 
@@ -12404,6 +12466,7 @@ RUN echo $RUBY_VERSION2
         container_home: Mutex<Option<PathBuf>>,
         has_buildx: bool,
         gpu_support: bool,
+        labels_with_selinux: bool,
         standalone_compose: bool,
         /// When `Some`, `find_process_by_filters` returns
         /// `MultipleMatchingContainers` with these IDs. Used to exercise the
@@ -12426,6 +12489,7 @@ RUN echo $RUBY_VERSION2
                 engine_kind: EngineKind::Docker,
                 has_buildx: true,
                 gpu_support: false,
+                labels_with_selinux: false,
                 standalone_compose: false,
                 exec_commands_recorded: Mutex::new(Vec::new()),
                 copied_directories: Mutex::new(Vec::new()),
@@ -13023,6 +13087,9 @@ RUN echo $RUBY_VERSION2
         }
         async fn supports_gpu(&self) -> bool {
             self.gpu_support
+        }
+        async fn labels_with_selinux(&self) -> bool {
+            self.labels_with_selinux
         }
         fn docker_cli(&self) -> String {
             self.engine_cli.clone()
