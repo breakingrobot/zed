@@ -60,7 +60,7 @@ pub(crate) struct DockerInspectConfig {
     pub(crate) image_user: Option<String>,
     #[serde(default)]
     pub(crate) env: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_nullable_vec")]
+    #[serde(default, deserialize_with = "deserialize_entrypoint")]
     pub(crate) entrypoint: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_vec")]
     pub(crate) cmd: Vec<String>,
@@ -1644,6 +1644,26 @@ where
     Option::<Vec<T>>::deserialize(deserializer).map(|opt| opt.unwrap_or_default())
 }
 
+/// Podman reported the entrypoint of a container as one string until
+/// version 5.
+fn deserialize_entrypoint<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entrypoint {
+        List(Vec<String>),
+        Single(String),
+    }
+
+    Ok(match Option::<Entrypoint>::deserialize(deserializer)? {
+        Some(Entrypoint::List(entrypoint)) => entrypoint,
+        Some(Entrypoint::Single(entrypoint)) if !entrypoint.is_empty() => vec![entrypoint],
+        Some(Entrypoint::Single(_)) | None => Vec::new(),
+    })
+}
+
 fn deserialize_nullable_labels<'de, D>(deserializer: D) -> Result<DockerConfigLabels, D::Error>
 where
     D: Deserializer<'de>,
@@ -2812,6 +2832,30 @@ mod test {
         let inspect: DockerInspect = serde_json_lenient::from_str(given_config).unwrap();
         assert!(inspect.config.labels.metadata.is_none());
         assert!(inspect.config.image_user.is_none());
+    }
+
+    #[test]
+    fn should_deserialize_the_entrypoint_of_a_podman_4_container() {
+        // Podman reported the entrypoint of a container as one string until
+        // version 5, and as a list since, like Docker.
+        let entrypoint_of = |entrypoint: &str| {
+            let given_config = format!(
+                r#"{{
+                    "Id": "469e3ba390c8",
+                    "State": {{ "Running": true }},
+                    "Config": {{ "User": "1000:1000", "Entrypoint": {entrypoint}, "Cmd": ["-c", "true"] }}
+                }}"#
+            );
+            serde_json_lenient::from_str::<DockerInspect>(&given_config)
+                .unwrap()
+                .config
+                .entrypoint
+        };
+
+        assert_eq!(entrypoint_of(r#""/bin/sh""#), ["/bin/sh"]);
+        assert_eq!(entrypoint_of(r#""""#), Vec::<String>::new());
+        assert_eq!(entrypoint_of(r#"["/bin/sh", "-e"]"#), ["/bin/sh", "-e"]);
+        assert_eq!(entrypoint_of("null"), Vec::<String>::new());
     }
 
     #[test]
