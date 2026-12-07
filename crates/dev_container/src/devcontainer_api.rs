@@ -81,7 +81,9 @@ pub enum DevContainerError {
     CommandFailed(String),
     /// The container engine refused a command. Carries what it printed.
     EngineFailed(String),
-    DockerNotAvailable,
+    /// The program of the container engine could not be run. Carries its
+    /// name or path.
+    EngineNotAvailable(String),
     ContainerNotValid(String),
     DevContainerTemplateApplyFailed(String),
     DevContainerScriptsFailed,
@@ -107,8 +109,10 @@ impl Display for DevContainerError {
             f,
             "{}",
             match self {
-                DevContainerError::DockerNotAvailable =>
-                    "docker CLI not found on $PATH".to_string(),
+                DevContainerError::EngineNotAvailable(engine) => format!(
+                    "The container engine `{engine}` was not found. Install it, or choose \
+                     another one with the `dev_container_engine` setting."
+                ),
                 DevContainerError::ContainerNotValid(id) => format!(
                     "docker image {id} did not have expected configuration for a dev container"
                 ),
@@ -827,8 +831,10 @@ async fn check_for_docker(engine_cli: &str) -> Result<(), DevContainerError> {
     match command.output().await {
         Ok(_) => Ok(()),
         Err(e) => {
-            log::error!("Unable to find docker in $PATH: {:?}", e);
-            Err(DevContainerError::DockerNotAvailable)
+            log::error!("Unable to run {engine_cli}: {:?}", e);
+            Err(DevContainerError::EngineNotAvailable(
+                engine_cli.to_string(),
+            ))
         }
     }
 }
