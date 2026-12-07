@@ -5272,9 +5272,20 @@ async fn test_cancelling_the_creation_of_a_dev_container_stops_the_command_of_th
         "{outcome}"
     );
     // A killed process stays as a zombie until it is reaped.
-    let is_running = std::fs::read_to_string(format!("/proc/{process_id}/stat"))
-        .is_ok_and(|stat| !stat.contains(") Z "));
-    assert!(!is_running, "pulling the image should have been stopped");
+    let is_running = || {
+        std::fs::read_to_string(format!("/proc/{process_id}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    // The process ends some time after the signal that kills it is sent.
+    for _ in 0..250 {
+        if !is_running() {
+            break;
+        }
+        cx.executor()
+            .timer(std::time::Duration::from_millis(20))
+            .await;
+    }
+    assert!(!is_running(), "pulling the image should have been stopped");
 }
 
 #[cfg(unix)]
