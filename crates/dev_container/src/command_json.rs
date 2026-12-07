@@ -145,14 +145,58 @@ async fn read_logged(
         return Ok(Vec::new());
     };
     let mut collected = Vec::new();
+    let mut escape_sequences = EscapeSequenceFilter::default();
     let mut buffer = [0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
         let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
             return Ok(collected);
         };
-        creation_log.write(chunk);
+        creation_log.write(&escape_sequences.strip(chunk));
         collected.extend_from_slice(chunk);
+    }
+}
+
+/// Removes the terminal escape sequences from output that comes in chunks,
+/// where a sequence can start in one chunk and end in a later one.
+///
+/// Programs such as `podman compose` write them even when asked for no
+/// color, and the log is read as text, where they would show as noise.
+#[derive(Default)]
+enum EscapeSequenceFilter {
+    #[default]
+    Text,
+    Escape,
+    ControlSequence,
+    OperatingSystemCommand,
+    OperatingSystemCommandEscape,
+}
+
+impl EscapeSequenceFilter {
+    fn strip(&mut self, bytes: &[u8]) -> Vec<u8> {
+        const ESCAPE: u8 = 0x1b;
+        const BELL: u8 = 0x07;
+        let mut text = Vec::with_capacity(bytes.len());
+        for &byte in bytes {
+            *self = match (&*self, byte) {
+                (Self::Text, ESCAPE) => Self::Escape,
+                (Self::Text, _) => {
+                    text.push(byte);
+                    Self::Text
+                }
+                (Self::Escape, b'[') => Self::ControlSequence,
+                (Self::Escape, b']') => Self::OperatingSystemCommand,
+                (Self::Escape, _) => Self::Text,
+                (Self::ControlSequence, 0x40..=0x7e) => Self::Text,
+                (Self::ControlSequence, _) => Self::ControlSequence,
+                (Self::OperatingSystemCommand, BELL) => Self::Text,
+                (Self::OperatingSystemCommand, ESCAPE) => Self::OperatingSystemCommandEscape,
+                (Self::OperatingSystemCommand, _) => Self::OperatingSystemCommand,
+                (Self::OperatingSystemCommandEscape, b'\\') => Self::Text,
+                (Self::OperatingSystemCommandEscape, _) => Self::OperatingSystemCommand,
+            };
+        }
+        text
     }
 }
 
@@ -298,6 +342,47 @@ mod tests {
     #[derive(Debug, Deserialize, PartialEq)]
     struct TestItem {
         id: String,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn should_log_the_output_of_a_command_without_terminal_escape_sequences() {
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+        let creation_log = CreationLog {
+            state: Arc::new(Mutex::new(Some(CreationLogState {
+                file: None,
+                generation: 0,
+                forward: Some(sender),
+            }))),
+        };
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            // The pause makes the two halves of one sequence arrive apart.
+            r#"printf '\033[4m>>>> provider <<<<\033[0m\n\033]0;title\007\033[1;3'; sleep 0.3; printf '2mdone\033[0m\n'"#,
+        ]);
+
+        let output = smol::block_on(run_logged_command(
+            &creation_log,
+            &mut command,
+            "print",
+            None,
+        ))
+        .unwrap();
+        creation_log.finish();
+
+        let mut logged = Vec::new();
+        while let Ok(chunk) = receiver.try_recv() {
+            logged.extend(chunk);
+        }
+        assert_eq!(
+            String::from_utf8(logged).unwrap(),
+            "\n$ print\n>>>> provider <<<<\ndone\n"
+        );
+        assert!(
+            output.stdout.starts_with(b"\x1b[4m"),
+            "the caller still gets the output as the command wrote it"
+        );
     }
 
     #[cfg(unix)]
