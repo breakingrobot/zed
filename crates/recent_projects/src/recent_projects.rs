@@ -1167,7 +1167,7 @@ fn show_dev_container_log(cx: &mut App) {
             if !fs.is_file(&path).await {
                 anyhow::bail!("No dev container has been created on this machine yet.");
             }
-            workspace
+            let log = workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.with_local_workspace(window, cx, move |workspace, window, cx| {
                         workspace.open_abs_path(
@@ -1183,6 +1183,12 @@ fn show_dev_container_log(cx: &mut App) {
                 })?
                 .await?
                 .await?;
+            // What a creation did last, and what made it fail, is at the end.
+            if let Some(editor) = log.downcast::<editor::Editor>() {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                })?;
+            }
             anyhow::Ok(())
         })
         .detach_and_prompt_err(
