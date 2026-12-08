@@ -526,10 +526,11 @@ pub struct DevContainerFeature {
 
 impl DevContainerFeature {
     pub fn major_version(&self) -> String {
-        let Some(mv) = self.version.get(..1) else {
-            return "".to_string();
-        };
-        mv.to_string()
+        self.version
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_string()
     }
 }
 
