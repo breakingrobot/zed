@@ -662,7 +662,12 @@ impl RemoteConnection for WslRemoteConnection {
         )
     }
 
-    fn build_piped_command(&self, program: String, args: &[String]) -> Result<CommandTemplate> {
+    fn build_program_command(
+        &self,
+        program: String,
+        args: &[String],
+        _interactive: Interactive,
+    ) -> Result<CommandTemplate> {
         // An interactive shell runs the startup files of the user, and what
         // they print would come before the output of the program. The default
         // shell of the distribution would expand the arguments once more,
@@ -881,7 +886,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_piped_command_keeps_the_shell_startup_out_of_the_output() -> Result<()> {
+    fn test_build_program_command_keeps_the_shell_startup_out_of_the_output() -> Result<()> {
         let connection = WslRemoteConnection {
             remote_binary_path: None,
             platform: RemotePlatform {
@@ -900,7 +905,7 @@ mod tests {
             },
         };
 
-        let command = connection.build_piped_command(
+        let command = connection.build_program_command(
             String::from("podman"),
             &[
                 String::from("inspect"),
@@ -908,6 +913,7 @@ mod tests {
                 String::from("{{json .}}"),
                 String::from("abc123"),
             ],
+            Interactive::No,
         )?;
 
         assert_eq!(command.program, "wsl.exe");
@@ -930,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_piped_command_keeps_the_default_shell_from_expanding_arguments() -> Result<()> {
+    fn test_build_program_command_keeps_the_default_shell_from_expanding_arguments() -> Result<()> {
         let connection = WslRemoteConnection {
             remote_binary_path: None,
             platform: RemotePlatform {
@@ -949,33 +955,33 @@ mod tests {
             },
         };
 
-        let command = connection.build_piped_command(
-            String::from("podman"),
-            &[
-                String::from("exec"),
-                String::from("abc123"),
-                String::from("sh"),
-                String::from("-c"),
-                String::from(r#"mkdir -p "$HOME/.zed_server""#),
-            ],
-        )?;
-
+        let expected_arguments = [
+            "--distribution",
+            "Ubuntu",
+            "--cd",
+            "~",
+            "--exec",
+            "/bin/bash",
+            "-c",
+            r#"exec env podman exec abc123 sh -c 'mkdir -p "$HOME/.zed_server"'"#,
+        ];
         // Without `--exec`, WSL hands the command line to the default shell
         // of the distribution, which expands `$HOME` before the container
-        // sees it.
-        assert_eq!(
-            command.args,
-            [
-                "--distribution",
-                "Ubuntu",
-                "--cd",
-                "~",
-                "--exec",
-                "/bin/bash",
-                "-c",
-                r#"exec env podman exec abc123 sh -c 'mkdir -p "$HOME/.zed_server"'"#,
-            ]
-        );
+        // sees it, in a terminal of the container as much as in a script.
+        for interactive in [Interactive::No, Interactive::Yes] {
+            let command = connection.build_program_command(
+                String::from("podman"),
+                &[
+                    String::from("exec"),
+                    String::from("abc123"),
+                    String::from("sh"),
+                    String::from("-c"),
+                    String::from(r#"mkdir -p "$HOME/.zed_server""#),
+                ],
+                interactive,
+            )?;
+            assert_eq!(command.args, expected_arguments);
+        }
         Ok(())
     }
 

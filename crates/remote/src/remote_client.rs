@@ -1583,17 +1583,23 @@ pub trait RemoteConnection: Send + Sync {
         port_forward: Option<(u16, String, u16)>,
         interactive: Interactive,
     ) -> Result<CommandTemplate>;
-    /// Builds the command that runs `program` on the remote for a caller
-    /// that reads its output or exchanges data with it, so that nothing but
-    /// the program may write to that output.
-    fn build_piped_command(&self, program: String, args: &[String]) -> Result<CommandTemplate> {
+    /// Builds the command that runs `program` on the remote with exactly
+    /// these arguments, for a caller that hands them to another machine or
+    /// reads the output of the program: no shell of the remote may expand
+    /// them once more, nor write to that output.
+    fn build_program_command(
+        &self,
+        program: String,
+        args: &[String],
+        interactive: Interactive,
+    ) -> Result<CommandTemplate> {
         self.build_command(
             Some(program),
             args,
             &HashMap::default(),
             None,
             None,
-            Interactive::No,
+            interactive,
         )
     }
     fn build_stdio_command(&self, _command: RemoteCommand) -> Result<(CommandTemplate, Vec<u8>)> {
