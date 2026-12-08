@@ -1231,8 +1231,35 @@ impl Focusable for DevContainerModal {
 }
 impl ModalView for DevContainerModal {}
 
+impl DevContainerModal {
+    /// The entry that the keyboard acts on when a step is shown, for the
+    /// steps that are made of entries.
+    fn first_entry_of_step(&self) -> Option<FocusHandle> {
+        match &self.state {
+            DevContainerState::Initial => Some(self.confirm_entry.focus_handle.clone()),
+            DevContainerState::UserOptionsSpecifying(template_entry) => template_entry
+                .current_option
+                .as_ref()
+                .and_then(|option| option.navigable_options.first())
+                .map(|(_, entry)| entry.focus_handle.clone()),
+            // Enter must not overwrite a configuration by default.
+            DevContainerState::ConfirmingWriteDevContainer(_) => {
+                Some(self.back_entry.focus_handle.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Render for DevContainerModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The modal gets the focus when it opens and when its step changes,
+        // which leaves Enter and the arrows without an entry to act on.
+        if self.focus_handle.is_focused(window)
+            && let Some(first_entry) = self.first_entry_of_step()
+        {
+            first_entry.focus(window, cx);
+        }
         self.render_inner(window, cx)
     }
 }
