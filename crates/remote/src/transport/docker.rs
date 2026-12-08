@@ -107,17 +107,7 @@ fn docker_command_template(
     interactive: Interactive,
 ) -> Result<CommandTemplate> {
     match host {
-        Some(host) if interactive == Interactive::No => {
-            host.build_piped_command(docker_cli.to_string(), &args)
-        }
-        Some(host) => host.build_command(
-            Some(docker_cli.to_string()),
-            &args,
-            &HashMap::default(),
-            None,
-            None,
-            interactive,
-        ),
+        Some(host) => host.build_program_command(docker_cli.to_string(), &args, interactive),
         None => Ok(CommandTemplate {
             program: docker_cli.to_string(),
             args,
