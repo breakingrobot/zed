@@ -11,7 +11,10 @@ use gpui::{AsyncWindowContext, Entity};
 use project::{Project, Worktree};
 use rpc::proto;
 use serde::Deserialize;
-use settings::{DevContainerConnection, infer_json_indent_size, replace_value_in_json_text};
+use settings::{
+    DevContainerConnection, find_value_range_in_json_text, infer_json_indent_size,
+    replace_value_in_json_text,
+};
 use util::ResultExt as _;
 use util::rel_path::RelPath;
 use walkdir::WalkDir;
@@ -956,31 +959,37 @@ fn insert_features_into_devcontainer_json(
         return content.to_string();
     }
 
-    let features_value: serde_json::Value = features
+    let mut feature_ids = features
         .iter()
-        .map(|f| {
-            let key = format!(
+        .map(|feature| {
+            format!(
                 "{}/{}:{}",
-                f.source_repository.as_deref().unwrap_or(""),
-                f.id,
-                f.major_version()
-            );
-            (key, serde_json::Value::Object(Default::default()))
+                feature.source_repository.as_deref().unwrap_or(""),
+                feature.id,
+                feature.major_version()
+            )
         })
-        .collect::<serde_json::Map<String, serde_json::Value>>()
-        .into();
+        .collect::<Vec<_>>();
+    feature_ids.sort();
 
     let tab_size = infer_json_indent_size(content);
-    let (range, replacement) = replace_value_in_json_text(
-        content,
-        &["features"],
-        tab_size,
-        Some(&features_value),
-        None,
-    );
-
+    let no_options = serde_json::Value::Object(Default::default());
     let mut result = content.to_string();
-    result.replace_range(range, &replacement);
+    for feature_id in feature_ids {
+        // A template can come with Features of its own, which a selection
+        // adds to: only the ones it already lists are left as they are.
+        if find_value_range_in_json_text(&result, &["features", feature_id.as_str()]).is_some() {
+            continue;
+        }
+        let (range, replacement) = replace_value_in_json_text(
+            &result,
+            &["features", feature_id.as_str()],
+            tab_size,
+            Some(&no_options),
+            None,
+        );
+        result.replace_range(range, &replacement);
+    }
     result
 }
 
@@ -1002,10 +1011,12 @@ pub(crate) fn get_backup_project_name(remote_workspace_folder: &str, container_i
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::HashSet, path::PathBuf};
 
+    use crate::DevContainerFeature;
     use crate::devcontainer_api::{
         DevContainerConfig, find_configs_in_snapshot, find_repository_configurations,
+        insert_features_into_devcontainer_json,
     };
     use fs::FakeFs;
     use gpui::TestAppContext;
@@ -1019,6 +1030,46 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    #[test]
+    fn test_selected_features_are_added_to_those_of_the_template() {
+        let template = r#"// For format details, see https://aka.ms/devcontainer.json.
+{
+	"name": "Docker in Docker",
+	// Or use a Dockerfile or Docker Compose file.
+	"image": "mcr.microsoft.com/devcontainers/base:bullseye",
+
+	"features": {
+		"ghcr.io/devcontainers/features/docker-in-docker:2": {
+			"version": "latest",
+			"moby": "true"
+		}
+	}
+}
+"#;
+        let selected = HashSet::from_iter([DevContainerFeature {
+            id: "node".to_string(),
+            version: "1.6.3".to_string(),
+            name: "Node.js".to_string(),
+            source_repository: Some("ghcr.io/devcontainers/features".to_string()),
+        }]);
+
+        let written = insert_features_into_devcontainer_json(template, &selected);
+
+        let configuration: serde_json::Value =
+            serde_json_lenient::from_str(&written).expect("the result is still JSONC");
+        assert_eq!(
+            configuration["features"],
+            json!({
+                "ghcr.io/devcontainers/features/docker-in-docker:2": {
+                    "version": "latest",
+                    "moby": "true"
+                },
+                "ghcr.io/devcontainers/features/node:1": {}
+            })
+        );
+        assert!(written.contains("// Or use a Dockerfile or Docker Compose file."));
     }
 
     #[gpui::test]
