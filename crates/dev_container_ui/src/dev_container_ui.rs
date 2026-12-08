@@ -123,6 +123,7 @@ enum DevContainerState {
     TemplateQueryReturned(Result<Vec<TemplateEntry>, String>),
     QueryingFeatures(TemplateEntry),
     FeaturesQueryReturned(TemplateEntry),
+    FeatureQueryFailed(String),
     UserOptionsSpecifying(TemplateEntry),
     ConfirmingWriteDevContainer(TemplateEntry),
     TemplateWriteFailed(DevContainerError),
@@ -137,6 +138,7 @@ enum DevContainerMessage {
     TemplateOptionsSpecified(TemplateEntry),
     TemplateOptionsCompleted(TemplateEntry),
     FeaturesRetrieved(Vec<DevContainerFeature>),
+    ErrorRetrievingFeatures(String),
     FeaturesSelected(TemplateEntry),
     NeedConfirmWriteDevContainer(TemplateEntry),
     ConfirmWriteDevContainer(TemplateEntry),
@@ -1082,6 +1084,9 @@ impl StatefulModal for DevContainerModal {
             DevContainerState::TemplateQueryReturned(Err(e)) => {
                 self.render_error("Error Retrieving Templates".to_string(), e, window, cx)
             }
+            DevContainerState::FeatureQueryFailed(error) => {
+                self.render_error("Error Retrieving Features".to_string(), error, window, cx)
+            }
         }
     }
 
@@ -1246,10 +1251,10 @@ impl StatefulModal for DevContainerModal {
                     let Ok(client) = cx.update(|_, cx| cx.http_client()) else {
                         return;
                     };
-                    let Some(features) = get_ghcr_features(client).await.log_err() else {
-                        return;
+                    let message = match get_ghcr_features(client).await {
+                        Ok(features) => DevContainerMessage::FeaturesRetrieved(features.features),
+                        Err(error) => DevContainerMessage::ErrorRetrievingFeatures(error),
                     };
-                    let message = DevContainerMessage::FeaturesRetrieved(features.features);
                     this.update_in(cx, |this, window, cx| {
                         this.accept_message(message, window, cx);
                     })
@@ -1284,6 +1289,13 @@ impl StatefulModal for DevContainerModal {
                     let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded());
                     self.features_picker = Some(picker);
                     Some(DevContainerState::FeaturesQueryReturned(template_entry))
+                } else {
+                    None
+                }
+            }
+            DevContainerMessage::ErrorRetrievingFeatures(message) => {
+                if matches!(self.state, DevContainerState::QueryingFeatures(_)) {
+                    Some(DevContainerState::FeatureQueryFailed(message))
                 } else {
                     None
                 }
