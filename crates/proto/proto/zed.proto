@@ -527,26 +527,28 @@ message Envelope {
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
+    ResourceApprovalRequest resource_approval_request = 505;
+    ResourceApprovalResponse resource_approval_response = 506;
 
-    StartDevContainer start_dev_container = 505;
-    StartDevContainerResponse start_dev_container_response = 506;
+    StartDevContainer start_dev_container = 507;
+    StartDevContainerResponse start_dev_container_response = 508;
 
-    ListRunningContainers list_running_containers = 507;
-    ListRunningContainersResponse list_running_containers_response = 508;
-    GetContainerAttachTarget get_container_attach_target = 509;
-    GetContainerAttachTargetResponse get_container_attach_target_response = 510;
-    ListDevContainers list_dev_containers = 511;
-    ListDevContainersResponse list_dev_containers_response = 512;
-    StopContainer stop_container = 513;
-    RemoveContainer remove_container = 514;
-    ListContainerVolumes list_container_volumes = 515;
-    ListContainerVolumesResponse list_container_volumes_response = 516;
-    ExploreVolume explore_volume = 517;
-    ExploreVolumeResponse explore_volume_response = 518;
-    RemoveVolume remove_volume = 519;
-    CloneRepositoryForVolume clone_repository_for_volume = 520;
-    CloneRepositoryForVolumeResponse clone_repository_for_volume_response = 521;
-    CancelDevContainerCreation cancel_dev_container_creation = 522; // current max
+    ListRunningContainers list_running_containers = 509;
+    ListRunningContainersResponse list_running_containers_response = 510;
+    GetContainerAttachTarget get_container_attach_target = 511;
+    GetContainerAttachTargetResponse get_container_attach_target_response = 512;
+    ListDevContainers list_dev_containers = 513;
+    ListDevContainersResponse list_dev_containers_response = 514;
+    StopContainer stop_container = 515;
+    RemoveContainer remove_container = 516;
+    ListContainerVolumes list_container_volumes = 517;
+    ListContainerVolumesResponse list_container_volumes_response = 518;
+    ExploreVolume explore_volume = 519;
+    ExploreVolumeResponse explore_volume_response = 520;
+    RemoveVolume remove_volume = 521;
+    CloneRepositoryForVolume clone_repository_for_volume = 522;
+    CloneRepositoryForVolumeResponse clone_repository_for_volume_response = 523;
+    CancelDevContainerCreation cancel_dev_container_creation = 524; // current max
   }
 
   reserved 87 to 88;
@@ -643,4 +645,13 @@ message SpawnKernelResponse {
 message KillKernel {
   string kernel_id = 1;
   uint64 project_id = 2;
+}
+
+message ResourceApprovalRequest {
+  uint64 project_id = 1;
+  string request_json = 2;
+}
+
+message ResourceApprovalResponse {
+  bool allowed = 1;
 }
