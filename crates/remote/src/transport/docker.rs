@@ -34,7 +34,7 @@ use rpc::proto::Envelope;
 use crate::{
     DetectedPort, DevContainerOrigin, ForwardedCredentials, ForwardedPort, PortProtocol,
     RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform, SshConnectionOptions, WslConnectionOptions,
+    RemotePlatform, SshConnectionOptions, UnforwardedPort, WslConnectionOptions,
     command::RemoteCommand,
     remote_client::{CommandTemplate, Interactive},
     ssh_agent::{self, LocalAgent},
@@ -556,6 +556,10 @@ struct PortForwards {
     /// Kept until it is asked for, so that the ports detected before then
     /// are not lost.
     detected_ports_receiver: Option<UnboundedReceiver<DetectedPort>>,
+    unforwarded_ports_sender: Option<UnboundedSender<UnforwardedPort>>,
+    /// Kept until it is asked for, as the declared ports are forwarded
+    /// before anything can ask.
+    unforwarded_ports_receiver: Option<UnboundedReceiver<UnforwardedPort>>,
 }
 
 struct RelayedPort {
@@ -571,6 +575,16 @@ impl PortForwards {
         let (sender, receiver) = futures::channel::mpsc::unbounded();
         self.detected_ports_sender = Some(sender.clone());
         self.detected_ports_receiver = Some(receiver);
+        sender
+    }
+
+    fn unforwarded_ports_sender(&mut self) -> UnboundedSender<UnforwardedPort> {
+        if let Some(sender) = &self.unforwarded_ports_sender {
+            return sender.clone();
+        }
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        self.unforwarded_ports_sender = Some(sender.clone());
+        self.unforwarded_ports_receiver = Some(receiver);
         sender
     }
 }
@@ -1768,7 +1782,23 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
                     log::info!("Not forwarding port {port}, which is served locally: {error:#}");
                     self.port_forwards.lock().served_locally.insert(*port);
                 }
-                Err(error) => log::warn!("Not forwarding port {port}: {error:#}"),
+                Err(error) => {
+                    log::warn!("Not forwarding port {port}: {error:#}");
+                    let unforwarded_port = UnforwardedPort {
+                        port: *port,
+                        label: self
+                            .ports_attributes
+                            .describe(None, *port, *port, true, None)
+                            .label,
+                        reason: format!("{error:#}"),
+                    };
+                    // Nobody may be listening, which is fine.
+                    self.port_forwards
+                        .lock()
+                        .unforwarded_ports_sender()
+                        .unbounded_send(unforwarded_port)
+                        .ok();
+                }
             }
         }
     }
@@ -2188,6 +2218,12 @@ impl RemoteConnection for DockerExecConnection {
         port_forwards.detected_ports_receiver.take()
     }
 
+    fn unforwarded_ports(&self) -> Option<UnboundedReceiver<UnforwardedPort>> {
+        let mut port_forwards = self.port_forwards.lock();
+        port_forwards.unforwarded_ports_sender();
+        port_forwards.unforwarded_ports_receiver.take()
+    }
+
     fn forward_credentials(&self, unique_identifier: &str) -> Result<ForwardedCredentials> {
         let mut environment = Vec::new();
         let mut forwarding = Vec::new();
@@ -2570,7 +2606,12 @@ async fn relay_port(
         }
         listener => listener,
     }
-    .with_context(|| format!("listening on local port {port}"))?;
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            anyhow!("local port {port} is used by another program")
+        }
+        _ => anyhow!(error).context(format!("listening on local port {port}")),
+    })?;
     let local_port = listener.local_addr()?.port();
     let mut port_forwards = port_forwards.lock();
     port_forwards.served_locally.remove(&port);
@@ -5308,6 +5349,57 @@ esac"#,
         let taken_forward = forwarded(taken_port).context("the taken port is forwarded")?;
         assert!(taken_forward.relayed);
         assert_ne!(taken_forward.local_port, taken_port);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tells_which_declared_port_cannot_get_the_local_port_it_requires() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Stands for another program of this machine.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let taken_port = taken.local_addr()?.port();
+        let inspect = serde_json::json!({
+            "State": { "Running": true },
+            "Config": {
+                "Labels": {
+                    "devcontainer.metadata": serde_json::json!([{
+                        "forwardPorts": [taken_port],
+                        "portsAttributes": {
+                            taken_port.to_string(): { "label": "Vite", "requireLocalPort": true }
+                        }
+                    }])
+                    .to_string()
+                }
+            },
+            "NetworkSettings": { "Ports": {} }
+        });
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!("[ \"$1\" = inspect ] && echo '{inspect}'\nexit 0"),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let mut unforwarded_ports = connection
+            .unforwarded_ports()
+            .context("the ports that are not forwarded can be taken")?;
+
+        smol::block_on(async {
+            connection.resume_container().await?.await?;
+            connection.start_port_forwards().await;
+            anyhow::Ok(())
+        })?;
+
+        assert_eq!(connection.forwarded_ports(), []);
+        assert_eq!(
+            unforwarded_ports.try_recv().ok(),
+            Some(UnforwardedPort {
+                port: taken_port,
+                label: Some("Vite".to_string()),
+                reason: format!("local port {taken_port} is used by another program"),
+            })
+        );
         Ok(())
     }
 

@@ -31,6 +31,7 @@ pub(crate) fn init(cx: &mut App) {
             return;
         }
         announce_detected_ports(workspace, cx);
+        announce_unforwarded_ports(workspace, cx);
         workspace.register_action(|workspace, _: &ForwardPort, window, cx| {
             let Some(connection) = workspace
                 .project()
@@ -98,6 +99,43 @@ fn announce_detected_ports(workspace: &Workspace, cx: &mut Context<Workspace>) {
                                 .primary_on_click(move |_, cx| cx.open_url(&url))
                         })
                     },
+                );
+            })?;
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Tells the user about the ports that the configuration of the container
+/// asks to forward and that could not be, which would otherwise look like
+/// the service behind them not answering.
+fn announce_unforwarded_ports(workspace: &Workspace, cx: &mut Context<Workspace>) {
+    let Some(mut unforwarded_ports) = workspace
+        .project()
+        .read(cx)
+        .remote_client()
+        .and_then(|client| client.read(cx).remote_connection())
+        .and_then(|connection| connection.unforwarded_ports())
+    else {
+        return;
+    };
+    cx.spawn(async move |workspace, cx| {
+        while let Some(unforwarded) = unforwarded_ports.next().await {
+            let port = unforwarded.port;
+            let reason = unforwarded.reason;
+            let message = match &unforwarded.label {
+                Some(label) => {
+                    format!("{label} (container port {port}) could not be forwarded: {reason}.")
+                }
+                None => format!("Container port {port} could not be forwarded: {reason}."),
+            };
+            struct PortNotForwarded;
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_notification(
+                    NotificationId::composite::<PortNotForwarded>(usize::from(port)),
+                    cx,
+                    |cx| cx.new(|cx| MessageNotification::new(message, cx)),
                 );
             })?;
         }
