@@ -3830,8 +3830,9 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
         };
         let contents = self.fs.load(&dockerfile_path).await.map_err(|error| {
             DevContainerError::DevContainerValidationFailed(format!(
-                "The Dockerfile `{}` could not be read: {error}",
-                self.path_relative_to_project(&dockerfile_path).display()
+                "The Dockerfile `{}` could not be read: {}",
+                self.path_relative_to_project(&dockerfile_path).display(),
+                error.root_cause()
             ))
         })?;
         let mut parsed_lines: Vec<String> = Vec::new();
