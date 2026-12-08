@@ -62,6 +62,25 @@ pub(crate) struct WslRemoteConnection {
     connection_options: WslConnectionOptions,
 }
 
+/// How WSL starts the program it is given.
+#[derive(Clone, Copy)]
+enum WslLauncher {
+    /// The default shell of the distribution reads the command line, and so
+    /// expands the variables and substitutions left in it.
+    DefaultShell,
+    /// The program receives its arguments as they are.
+    Exec,
+}
+
+impl WslLauncher {
+    fn argument(self) -> &'static str {
+        match self {
+            WslLauncher::DefaultShell => "--",
+            WslLauncher::Exec => "--exec",
+        }
+    }
+}
+
 impl WslRemoteConnection {
     /// Builds the invocation of `wsl.exe` that runs a program, or a login
     /// shell without one, in the shell that `shell_builder` starts.
@@ -72,6 +91,7 @@ impl WslRemoteConnection {
         args: &[String],
         env: &HashMap<String, String>,
         working_dir: Option<String>,
+        launcher: WslLauncher,
     ) -> Result<CommandTemplate> {
         let shell_kind = self.shell_kind;
         let working_dir = working_dir
@@ -111,7 +131,7 @@ impl WslRemoteConnection {
                 user.clone(),
                 "--cd".to_string(),
                 working_dir,
-                "--".to_string(),
+                launcher.argument().to_string(),
                 command,
             ]
         } else {
@@ -120,7 +140,7 @@ impl WslRemoteConnection {
                 self.connection_options.distro_name.clone(),
                 "--cd".to_string(),
                 working_dir,
-                "--".to_string(),
+                launcher.argument().to_string(),
                 command,
             ]
         };
@@ -638,18 +658,22 @@ impl RemoteConnection for WslRemoteConnection {
             args,
             env,
             working_dir,
+            WslLauncher::DefaultShell,
         )
     }
 
     fn build_piped_command(&self, program: String, args: &[String]) -> Result<CommandTemplate> {
         // An interactive shell runs the startup files of the user, and what
-        // they print would come before the output of the program.
+        // they print would come before the output of the program. The default
+        // shell of the distribution would expand the arguments once more,
+        // and they hold scripts whose variables are those of a container.
         self.build_shell_command(
             ShellBuilder::new(&Shell::Program(self.shell.clone()), false).non_interactive(),
             Some(program),
             args,
             &HashMap::default(),
             None,
+            WslLauncher::Exec,
         )
     }
 
@@ -896,10 +920,60 @@ mod tests {
                 "me",
                 "--cd",
                 "~",
-                "--",
+                "--exec",
                 "/bin/bash",
                 "-c",
                 "exec env podman inspect --format '{{json .}}' abc123",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_build_piped_command_keeps_the_default_shell_from_expanding_arguments() -> Result<()> {
+        let connection = WslRemoteConnection {
+            remote_binary_path: None,
+            platform: RemotePlatform {
+                os: RemoteOs::Linux,
+                arch: RemoteArch::X86_64,
+            },
+            os_version: None,
+            shell: String::from("/bin/bash"),
+            shell_kind: ShellKind::Posix,
+            default_system_shell: String::from("/bin/sh"),
+            has_wsl_interop: false,
+            home_dir: None,
+            connection_options: WslConnectionOptions {
+                distro_name: String::from("Ubuntu"),
+                user: None,
+            },
+        };
+
+        let command = connection.build_piped_command(
+            String::from("podman"),
+            &[
+                String::from("exec"),
+                String::from("abc123"),
+                String::from("sh"),
+                String::from("-c"),
+                String::from(r#"mkdir -p "$HOME/.zed_server""#),
+            ],
+        )?;
+
+        // Without `--exec`, WSL hands the command line to the default shell
+        // of the distribution, which expands `$HOME` before the container
+        // sees it.
+        assert_eq!(
+            command.args,
+            [
+                "--distribution",
+                "Ubuntu",
+                "--cd",
+                "~",
+                "--exec",
+                "/bin/bash",
+                "-c",
+                r#"exec env podman exec abc123 sh -c 'mkdir -p "$HOME/.zed_server"'"#,
             ]
         );
         Ok(())
