@@ -489,6 +489,12 @@ where
 }
 
 impl TemplateOptions {
+    /// Whether the values of the option are only proposed, which leaves any
+    /// other value valid, as opposed to the ones of an `enum`.
+    pub fn accepts_other_values(&self) -> bool {
+        self.option_type == "string" && self.enum_values.is_none()
+    }
+
     pub fn possible_values(&self) -> Vec<String> {
         match self.option_type.as_str() {
             "string" => self

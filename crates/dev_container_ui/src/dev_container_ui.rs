@@ -20,8 +20,8 @@ use ui::{
     ActiveTheme, Button, Clickable, Color, CommonAnimationExt, FluentBuilder, Headline,
     HeadlineSize, Icon, IconName, InteractiveElement, IntoElement, KeyBinding, Label, LabelCommon,
     LabelSize, ListItem, ListSeparator, ModalHeader, Navigable, NavigableEntry, ParentElement,
-    Render, StatefulInteractiveElement, Styled, StyledExt, Switch, ToggleState, Toggleable,
-    Tooltip, div, h_flex, rems, rems_from_px, v_flex,
+    Render, Styled, StyledExt, Switch, ToggleState, Toggleable, div, h_flex, rems, rems_from_px,
+    v_flex,
 };
 use util::ResultExt;
 use util::rel_path::RelPath;
@@ -64,7 +64,27 @@ struct TemplateOptionSelection {
     option_name: String,
     description: String,
     default: String,
-    navigable_options: Vec<(String, NavigableEntry)>,
+    values: Vec<String>,
+    /// Whether the values are only suggestions, which leaves the user free to
+    /// type another one.
+    accepts_other_values: bool,
+}
+
+impl TemplateOptionSelection {
+    fn new(option_name: &str, option: &TemplateOptions) -> Self {
+        let accepts_other_values = option.accepts_other_values();
+        let mut values = option.possible_values();
+        if accepts_other_values && !values.contains(&option.default) {
+            values.insert(0, option.default.clone());
+        }
+        Self {
+            option_name: option_name.to_string(),
+            description: option.description.clone().unwrap_or_default(),
+            default: option.default.clone(),
+            values,
+            accepts_other_values,
+        }
+    }
 }
 
 impl Eq for TemplateEntry {}
@@ -128,6 +148,7 @@ struct DevContainerModal {
     workspace: WeakEntity<Workspace>,
     picker: Option<Entity<Picker<TemplatePickerDelegate>>>,
     features_picker: Option<Entity<Picker<FeaturePickerDelegate>>>,
+    option_picker: Option<Entity<Picker<OptionPickerDelegate>>>,
     focus_handle: FocusHandle,
     confirm_entry: NavigableEntry,
     back_entry: NavigableEntry,
@@ -313,6 +334,185 @@ impl PickerDelegate for TemplatePickerDelegate {
                             window.dispatch_action(menu::Confirm.boxed_clone(), cx)
                         }),
                 )
+                .into_any_element(),
+        )
+    }
+}
+
+struct OptionPickerDelegate {
+    selected_index: usize,
+    stateful_modal: WeakEntity<DevContainerModal>,
+    template_entry: TemplateEntry,
+    option: TemplateOptionSelection,
+    matching_values: Vec<String>,
+}
+
+impl OptionPickerDelegate {
+    fn new(
+        stateful_modal: WeakEntity<DevContainerModal>,
+        template_entry: TemplateEntry,
+        option: TemplateOptionSelection,
+    ) -> Self {
+        Self {
+            selected_index: 0,
+            stateful_modal,
+            template_entry,
+            matching_values: option.values.clone(),
+            option,
+        }
+    }
+}
+
+impl PickerDelegate for OptionPickerDelegate {
+    type ListItem = AnyElement;
+
+    fn name() -> &'static str {
+        "dev container template option picker"
+    }
+
+    fn match_count(&self) -> usize {
+        self.matching_values.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        if self.option.description.is_empty() {
+            format!("Template Option: {}", self.option.option_name).into()
+        } else {
+            self.option.description.clone().into()
+        }
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        let query = query.trim();
+        let lowercase_query = query.to_lowercase();
+        self.matching_values = self
+            .option
+            .values
+            .iter()
+            .filter(|value| value.to_lowercase().contains(&lowercase_query))
+            .cloned()
+            .collect();
+        // Listed after the suggestions, so that Enter on a partial query
+        // still chooses the suggestion it filters to.
+        if self.option.accepts_other_values
+            && !query.is_empty()
+            && !self.option.values.iter().any(|value| value == query)
+        {
+            self.matching_values.push(query.to_string());
+        }
+        self.selected_index = std::cmp::min(
+            self.selected_index,
+            self.matching_values.len().saturating_sub(1),
+        );
+        Task::ready(())
+    }
+
+    fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(value) = self.matching_values.get(self.selected_index) else {
+            return;
+        };
+        let mut template_entry = self.template_entry.clone();
+        template_entry
+            .options_selected
+            .insert(self.option.option_name.clone(), value.clone());
+        self.stateful_modal
+            .update(cx, |modal, cx| {
+                modal.accept_message(
+                    DevContainerMessage::TemplateOptionsSpecified(template_entry),
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+    }
+
+    fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.stateful_modal
+            .update(cx, |modal, cx| {
+                modal.dismiss(&menu::Cancel, window, cx);
+            })
+            .ok();
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let value = self.matching_values.get(ix)?;
+        let note = if *value == self.option.default {
+            Some("Default")
+        } else if !self.option.values.contains(value) {
+            Some("Custom Value")
+        } else {
+            None
+        };
+        Some(
+            ListItem::new(("li-template-option", ix))
+                .inset(true)
+                .spacing(ui::ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .child(Label::new(value.clone()))
+                .when_some(note, |item, note| {
+                    item.end_slot(Label::new(note).size(LabelSize::Small).color(Color::Muted))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_footer(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .w_full()
+                .p_1p5()
+                .gap_1()
+                .justify_start()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Button::new("run-action", "Continue")
+                        .key_binding(
+                            KeyBinding::for_action(&menu::Confirm, cx)
+                                .map(|kb| kb.size(rems_from_px(12_f32))),
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(menu::Confirm.boxed_clone(), cx)
+                        }),
+                )
+                .child(Button::new("go-back", "Go Back").on_click({
+                    let stateful_modal = self.stateful_modal.clone();
+                    move |_, window, cx| {
+                        stateful_modal
+                            .update(cx, |modal, cx| {
+                                modal.accept_message(DevContainerMessage::GoBack, window, cx);
+                            })
+                            .ok();
+                    }
+                }))
                 .into_any_element(),
         )
     }
@@ -531,6 +731,7 @@ impl DevContainerModal {
             workspace,
             picker: None,
             features_picker: None,
+            option_picker: None,
             state: DevContainerState::Initial,
             focus_handle: cx.focus_handle(),
             confirm_entry: NavigableEntry::focusable(cx),
@@ -623,120 +824,19 @@ impl DevContainerModal {
 
     fn render_user_options_specifying(
         &self,
-        template_entry: TemplateEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(next_option_entries) = &template_entry.current_option else {
-            return div().into_any_element();
-        };
-        let mut view = Navigable::new(
-            div()
-                .child(
-                    div()
-                        .id("title")
-                        .tooltip(Tooltip::text(next_option_entries.option_name.clone()))
-                        .track_focus(&self.focus_handle)
-                        .child(
-                            ModalHeader::new().child(
-                                Headline::new(if next_option_entries.description.is_empty() {
-                                    format!("Template Option: {}", next_option_entries.option_name)
-                                } else {
-                                    next_option_entries.description.clone()
-                                })
-                                .size(HeadlineSize::XSmall),
-                            ),
-                        ),
-                )
-                .child(ListSeparator)
-                .children(
-                    next_option_entries
-                        .navigable_options
-                        .iter()
-                        .map(|(option, entry)| {
-                            div()
-                                .id(format!("li-parent-{}", option))
-                                .track_focus(&entry.focus_handle)
-                                .on_action({
-                                    let mut template = template_entry.clone();
-                                    template.options_selected.insert(
-                                        next_option_entries.option_name.clone(),
-                                        option.clone(),
-                                    );
-                                    cx.listener(move |this, _: &menu::Confirm, window, cx| {
-                                        this.accept_message(
-                                            DevContainerMessage::TemplateOptionsSpecified(
-                                                template.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                })
-                                .child(
-                                    ListItem::new(format!("li-option-{}", option))
-                                        .inset(true)
-                                        .spacing(ui::ListItemSpacing::Sparse)
-                                        .toggle_state(
-                                            entry.focus_handle.contains_focused(window, cx),
-                                        )
-                                        .on_click({
-                                            let mut template = template_entry.clone();
-                                            template.options_selected.insert(
-                                                next_option_entries.option_name.clone(),
-                                                option.clone(),
-                                            );
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.accept_message(
-                                                    DevContainerMessage::TemplateOptionsSpecified(
-                                                        template.clone(),
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            })
-                                        })
-                                        .child(Label::new(option))
-                                        .when(*option == next_option_entries.default, |item| {
-                                            item.end_slot(
-                                                Label::new("Default")
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Muted),
-                                            )
-                                        }),
-                                )
-                        }),
-                )
-                .child(ListSeparator)
-                .child(
-                    div()
-                        .track_focus(&self.back_entry.focus_handle)
-                        .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                            this.accept_message(DevContainerMessage::GoBack, window, cx);
-                        }))
-                        .child(
-                            ListItem::new("li-goback")
-                                .inset(true)
-                                .spacing(ui::ListItemSpacing::Sparse)
-                                .start_slot(Icon::new(IconName::Return).color(Color::Muted))
-                                .toggle_state(
-                                    self.back_entry.focus_handle.contains_focused(window, cx),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.accept_message(DevContainerMessage::GoBack, window, cx);
-                                    cx.notify();
-                                }))
-                                .child(Label::new("Go Back")),
-                        ),
-                )
-                .into_any_element(),
-        );
-        for (_, entry) in &next_option_entries.navigable_options {
-            view = view.entry(entry.clone());
+        if let Some(picker) = &self.option_picker {
+            let picker_element = div()
+                .track_focus(&self.focus_handle(cx))
+                .child(picker.clone().into_any_element())
+                .into_any_element();
+            picker.focus_handle(cx).focus(window, cx);
+            picker_element
+        } else {
+            div().into_any_element()
         }
-        view = view.entry(self.back_entry.clone());
-        view.render(window, cx).into_any_element()
     }
 
     fn render_features_query_returned(
@@ -963,8 +1063,8 @@ impl StatefulModal for DevContainerModal {
             DevContainerState::TemplateQueryReturned(Ok(_)) => {
                 self.render_retrieved_templates(window, cx)
             }
-            DevContainerState::UserOptionsSpecifying(template_entry) => {
-                self.render_user_options_specifying(template_entry, window, cx)
+            DevContainerState::UserOptionsSpecifying(_) => {
+                self.render_user_options_specifying(window, cx)
             }
             DevContainerState::QueryingFeatures(_) => self.render_querying_features(window, cx),
             DevContainerState::FeaturesQueryReturned(_) => {
@@ -1097,22 +1197,13 @@ impl StatefulModal for DevContainerModal {
                     );
                 };
 
-                let next_option_entries = first_option
-                    .possible_values()
-                    .into_iter()
-                    .map(|option| (option, NavigableEntry::focusable(cx)))
-                    .collect();
-
+                let option = TemplateOptionSelection::new(first_option_name, first_option);
                 template_entry.current_option_index += 1;
-                template_entry.current_option = Some(TemplateOptionSelection {
-                    option_name: (*first_option_name).clone(),
-                    description: first_option
-                        .description
-                        .clone()
-                        .unwrap_or_else(|| "".to_string()),
-                    default: first_option.default.clone(),
-                    navigable_options: next_option_entries,
-                });
+                template_entry.current_option = Some(option.clone());
+                let delegate =
+                    OptionPickerDelegate::new(cx.weak_entity(), template_entry.clone(), option);
+                self.option_picker =
+                    Some(cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded()));
 
                 Some(DevContainerState::UserOptionsSpecifying(template_entry))
             }
@@ -1140,22 +1231,13 @@ impl StatefulModal for DevContainerModal {
                     );
                 };
 
-                let next_option_entries = next_option
-                    .possible_values()
-                    .into_iter()
-                    .map(|option| (option, NavigableEntry::focusable(cx)))
-                    .collect();
-
+                let option = TemplateOptionSelection::new(next_option_name, next_option);
                 template_entry.current_option_index += 1;
-                template_entry.current_option = Some(TemplateOptionSelection {
-                    option_name: (*next_option_name).clone(),
-                    description: next_option
-                        .description
-                        .clone()
-                        .unwrap_or_else(|| "".to_string()),
-                    default: next_option.default.clone(),
-                    navigable_options: next_option_entries,
-                });
+                template_entry.current_option = Some(option.clone());
+                let delegate =
+                    OptionPickerDelegate::new(cx.weak_entity(), template_entry.clone(), option);
+                self.option_picker =
+                    Some(cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded()));
 
                 Some(DevContainerState::UserOptionsSpecifying(template_entry))
             }
@@ -1247,11 +1329,6 @@ impl DevContainerModal {
     fn first_entry_of_step(&self) -> Option<FocusHandle> {
         match &self.state {
             DevContainerState::Initial => Some(self.confirm_entry.focus_handle.clone()),
-            DevContainerState::UserOptionsSpecifying(template_entry) => template_entry
-                .current_option
-                .as_ref()
-                .and_then(|option| option.navigable_options.first())
-                .map(|(_, entry)| entry.focus_handle.clone()),
             // Enter must not overwrite a configuration by default.
             DevContainerState::ConfirmingWriteDevContainer(_) => {
                 Some(self.back_entry.focus_handle.clone())
