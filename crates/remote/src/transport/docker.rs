@@ -158,6 +158,9 @@ pub(crate) struct DockerExecConnection {
     /// The ports of the container its engine serves on the same port of this
     /// machine.
     published_ports: BTreeSet<u16>,
+    /// Whether the ports of the container are the ports of this machine,
+    /// as they are with `--network=host` and an engine that runs here.
+    shares_local_network: bool,
     ports_attributes: PortsAttributes,
     dev_container_origin: Option<DevContainerOrigin>,
     port_forwards: Arc<parking_lot::Mutex<PortForwards>>,
@@ -622,6 +625,7 @@ impl DockerExecConnection {
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
             published_ports: BTreeSet::new(),
+            shares_local_network: false,
             ports_attributes: PortsAttributes::default(),
             dev_container_origin: None,
             port_forwards: Default::default(),
@@ -1288,6 +1292,8 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
             None | Some(DockerHost::Wsl(_)) => container.ports_published_as_themselves(),
             Some(DockerHost::Ssh(_)) => BTreeSet::new(),
         };
+        self.shares_local_network =
+            self.connection_options.host.is_none() && container.uses_host_network();
 
         let workspace_folder = labels.get("devcontainer.local_folder").and_then(|folder| {
             let mounts = container.mounts.as_deref().unwrap_or_default();
@@ -1604,6 +1610,11 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
     /// reachable on this machine, for as long as they are listened on. The
     /// remote server writes the ports each time they change.
     fn forward_detected_ports(&self) -> Result<()> {
+        // Relaying a port would listen on another port of this machine,
+        // which would be detected and relayed in turn, without end.
+        if self.shares_local_network {
+            return Ok(());
+        }
         let remote_server = self.remote_server_commands()?;
         let template = remote_server.command(vec!["listening-ports".to_string()])?;
         let mut command = util::command::new_command(template.program);
@@ -1740,6 +1751,10 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
 
     async fn start_port_forwards(&self) {
         for ForwardTarget { host, port } in &self.forward_ports {
+            if self.shares_local_network && host.is_none() {
+                self.port_forwards.lock().served_locally.insert(*port);
+                continue;
+            }
             // The local port of a port the engine publishes, here or for
             // another service of the Docker Compose project, is taken by the
             // engine itself; any other program leaves the port to another
@@ -2426,6 +2441,13 @@ struct ContainerInspect {
     config: ContainerConfig,
     mounts: Option<Vec<ContainerMount>>,
     network_settings: Option<ContainerNetworkSettings>,
+    host_config: Option<ContainerHostConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerHostConfig {
+    network_mode: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2445,6 +2467,13 @@ struct PortBinding {
 impl ContainerInspect {
     /// The ports of the container that are published on the same port of
     /// the machine that runs it.
+    fn uses_host_network(&self) -> bool {
+        self.host_config
+            .as_ref()
+            .and_then(|host_config| host_config.network_mode.as_deref())
+            == Some("host")
+    }
+
     fn ports_published_as_themselves(&self) -> BTreeSet<u16> {
         let Some(ports) = self
             .network_settings
@@ -5311,6 +5340,71 @@ esac"#,
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn leaves_the_ports_of_a_container_on_the_network_of_this_machine_alone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // Stands for a program of the container, whose ports are the ports
+        // of this machine.
+        let served = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let served_port = served.local_addr()?.port();
+        let inspect = serde_json::json!({
+            "State": { "Running": true },
+            "Config": {
+                "Labels": {
+                    "devcontainer.metadata": serde_json::json!([{
+                        "forwardPorts": [served_port],
+                        "portsAttributes": {
+                            served_port.to_string(): { "requireLocalPort": true }
+                        }
+                    }])
+                    .to_string()
+                }
+            },
+            "HostConfig": { "NetworkMode": "host" },
+            "NetworkSettings": { "Ports": {} }
+        });
+        // Relaying a port the remote server lists would listen on another
+        // port of this machine, which it would list in turn, without end.
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!(
+                "case \"$*\" in inspect*) echo '{inspect}' ;; *listening-ports*) echo '{served_port}'; cat > /dev/null ;; esac\nexit 0"
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+
+        smol::block_on(async {
+            connection.resume_container().await?.await?;
+            connection.start_port_forwards().await;
+            connection.forward_detected_ports()?;
+            anyhow::Ok(())
+        })?;
+        // Leaves the engine the time to record a call it should not get.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        assert_eq!(
+            connection.forwarded_ports(),
+            [ForwardedPort {
+                port: served_port,
+                local_port: served_port,
+                relayed: false,
+                label: None,
+                protocol: PortProtocol::Http,
+            }]
+        );
+        let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+            .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+            .collect::<Result<Vec<_>>>()?;
+        assert!(
+            !calls.iter().any(|call| call.contains("listening-ports")),
+            "{calls:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn describes_the_port_of_another_service_with_its_own_attributes() {
         let labels = HashMap::from_iter([(
@@ -5452,6 +5546,7 @@ esac"#,
             shutdown_action: ShutdownAction::None,
             forward_ports: Vec::new(),
             published_ports: BTreeSet::new(),
+            shares_local_network: false,
             ports_attributes: PortsAttributes::default(),
             dev_container_origin: None,
             port_forwards: Default::default(),
