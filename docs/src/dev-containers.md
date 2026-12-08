@@ -181,7 +181,7 @@ In a project opened on an SSH host or in a WSL distribution, or in the window of
 
 Run {#action projects::OpenDevContainerConfiguration} from the command palette to open the `devcontainer.json` of the project. In the window of a dev container, it opens the configuration the container was created from.
 
-Run {#action projects::ConfigureDevContainerFeatures} to choose the [Features](#features) of the configuration from the ones published at `ghcr.io/devcontainers/features`. The Features the configuration already has are selected: Zed adds the ones you select and removes the ones you deselect, then saves the file. The options of the Features that stay, and the Features that come from elsewhere, are left as they are.
+Run {#action projects::ConfigureDevContainerFeatures} to choose the [Features](#features) of the configuration from the ones published at `ghcr.io/devcontainers/features`. The Features the configuration already has are selected: Zed adds the ones you select and removes the ones you deselect, then saves the file. When a Feature you add has options, Zed asks whether to keep their defaults or to choose each of them, as it does for the Features you add to a new configuration. The options of the Features that stay, and the Features that come from elsewhere, are left as they are.
 
 A container only follows the changes made to `devcontainer.json` once it is rebuilt. When the configuration changes while the container is open, Zed offers to rebuild it. You can also run one of these commands from the command palette, in the window of the container or of the project itself:
 

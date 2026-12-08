@@ -22,7 +22,7 @@ use worktree::Snapshot;
 
 use crate::{
     ContainerAttachTarget, ContainerEngine, DevContainerBuildMode, DevContainerContext,
-    DevContainerFeature, DevContainerHost, DevContainerTemplate,
+    DevContainerFeature, DevContainerHost, DevContainerTemplate, FeatureOptionValues,
     devcontainer_json::DevContainer,
     devcontainer_manifest::{read_devcontainer_configuration, spawn_dev_container},
     devcontainer_templates_repository,
@@ -847,6 +847,7 @@ pub async fn apply_devcontainer_template(
     template: &DevContainerTemplate,
     template_options: &HashMap<String, String>,
     features_selected: &HashSet<DevContainerFeature>,
+    feature_options: &FeatureOptionValues,
     context: &DevContainerContext,
     cx: &mut AsyncWindowContext,
 ) -> Result<DevContainerApply, DevContainerError> {
@@ -934,7 +935,8 @@ pub async fn apply_devcontainer_template(
 
         let mut content = expand_template_options(content, template_options);
         if let Some("devcontainer.json") = &rel_path.file_name() {
-            content = insert_features_into_devcontainer_json(&content, features_selected)
+            content =
+                insert_features_into_devcontainer_json(&content, features_selected, feature_options)
         }
         worktree
             .update(cx, |worktree, cx| {
@@ -954,28 +956,31 @@ pub async fn apply_devcontainer_template(
 fn insert_features_into_devcontainer_json(
     content: &str,
     features: &HashSet<DevContainerFeature>,
+    options: &FeatureOptionValues,
 ) -> String {
     if features.is_empty() {
         return content.to_string();
     }
 
-    let mut feature_ids = features.iter().map(feature_reference).collect::<Vec<_>>();
-    feature_ids.sort();
+    let mut features = features
+        .iter()
+        .map(|feature| (feature_reference(feature), feature))
+        .collect::<Vec<_>>();
+    features.sort_by(|(reference, _), (other_reference, _)| reference.cmp(other_reference));
 
     let tab_size = infer_json_indent_size(content);
-    let no_options = serde_json::Value::Object(Default::default());
     let mut result = content.to_string();
-    for feature_id in feature_ids {
+    for (reference, feature) in features {
         // A template can come with Features of its own, which a selection
         // adds to: only the ones it already lists are left as they are.
-        if find_value_range_in_json_text(&result, &["features", feature_id.as_str()]).is_some() {
+        if find_value_range_in_json_text(&result, &["features", reference.as_str()]).is_some() {
             continue;
         }
         let (range, replacement) = replace_value_in_json_text(
             &result,
-            &["features", feature_id.as_str()],
+            &["features", reference.as_str()],
             tab_size,
-            Some(&no_options),
+            Some(&feature.options_value(options.get(feature))),
             None,
         );
         result.replace_range(range, &replacement);
@@ -1038,14 +1043,17 @@ pub fn configure_features(
     configuration: &str,
     index: &[DevContainerFeature],
     selection: &HashSet<DevContainerFeature>,
+    options: &FeatureOptionValues,
 ) -> String {
     let tab_size = infer_json_indent_size(configuration);
-    let no_options = serde_json::Value::Object(Default::default());
     let mut result = configuration.to_string();
     for feature in index {
         let configured = reference_in_configuration(&result, feature);
         let (reference, value) = match (configured, selection.contains(feature)) {
-            (None, true) => (feature_reference(feature), Some(&no_options)),
+            (None, true) => (
+                feature_reference(feature),
+                Some(feature.options_value(options.get(feature))),
+            ),
             (Some(reference), false) => (reference, None),
             _ => continue,
         };
@@ -1053,7 +1061,7 @@ pub fn configure_features(
             &result,
             &["features", reference.as_str()],
             tab_size,
-            value,
+            value.as_ref(),
             None,
         );
         result.replace_range(range, &replacement);
@@ -1079,13 +1087,16 @@ pub(crate) fn get_backup_project_name(remote_workspace_folder: &str, container_i
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, path::PathBuf};
+    use std::{
+        collections::{HashMap, HashSet},
+        path::PathBuf,
+    };
 
-    use crate::DevContainerFeature;
     use crate::devcontainer_api::{
         DevContainerConfig, configure_features, configured_features, find_configs_in_snapshot,
         find_repository_configurations, insert_features_into_devcontainer_json,
     };
+    use crate::{DevContainerFeature, DevContainerFeaturesResponse};
     use fs::FakeFs;
     use gpui::TestAppContext;
     use project::Project;
@@ -1121,9 +1132,11 @@ mod tests {
             version: "1.6.3".to_string(),
             name: "Node.js".to_string(),
             source_repository: Some("ghcr.io/devcontainers/features".to_string()),
+            options: Vec::new(),
         }]);
 
-        let written = insert_features_into_devcontainer_json(template, &selected);
+        let written =
+            insert_features_into_devcontainer_json(template, &selected, &HashMap::default());
 
         let configuration: serde_json::Value =
             serde_json_lenient::from_str(&written).expect("the result is still JSONC");
@@ -1146,6 +1159,7 @@ mod tests {
             version: version.to_string(),
             name: id.to_string(),
             source_repository: Some("ghcr.io/devcontainers/features".to_string()),
+            options: Vec::new(),
         }
     }
 
@@ -1180,7 +1194,7 @@ mod tests {
             feature_of_the_index("go", "1.3.2"),
             feature_of_the_index("node", "1.6.3"),
         ]);
-        let written = configure_features(configuration, &index, &selection);
+        let written = configure_features(configuration, &index, &selection, &HashMap::default());
 
         let written_configuration: serde_json::Value =
             serde_json_lenient::from_str(&written).expect("the result is still JSONC");
@@ -1193,6 +1207,66 @@ mod tests {
             })
         );
         assert!(written.contains("// The image the team agreed on."));
+    }
+
+    #[test]
+    fn test_configuring_features_writes_the_options_chosen_for_the_added_ones() {
+        let index: DevContainerFeaturesResponse = serde_json::from_value(json!({
+            "features": [
+                {
+                    "id": "node",
+                    "version": "2.1.2",
+                    "name": "Node.js (via nvm), yarn and pnpm.",
+                    "options": {
+                        "version": {
+                            "type": "string",
+                            "proposals": ["lts", "latest", "none", "22", "20"],
+                            "default": "lts",
+                            "description": "Select or enter a Node.js version to install"
+                        },
+                        "nodeGypDependencies": {
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Install dependencies to compile native node modules (node-gyp)?"
+                        }
+                    }
+                },
+                { "id": "git", "version": "1.3.4", "name": "Git (from source)" }
+            ]
+        }))
+        .expect("this is the format of the index of ghcr.io/devcontainers/features");
+        let index = index
+            .features
+            .into_iter()
+            .map(|mut feature| {
+                feature.source_repository = Some("ghcr.io/devcontainers/features".to_string());
+                feature
+            })
+            .collect::<Vec<_>>();
+        let [node, git] = index.as_slice() else {
+            panic!("the index has two Features");
+        };
+
+        let selection = HashSet::from_iter([node.clone(), git.clone()]);
+        let options = HashMap::from_iter([(
+            node.clone(),
+            HashMap::from_iter([
+                ("nodeGypDependencies".to_string(), "false".to_string()),
+                ("version".to_string(), "22".to_string()),
+            ]),
+        )]);
+        let written = configure_features("{}", &index, &selection, &options);
+
+        assert!(
+            written.contains(
+                r#""ghcr.io/devcontainers/features/node:2": {
+      "version": "22",
+      "nodeGypDependencies": false
+    }"#
+            ),
+            "the options are written in the order of the Feature, with their types: {written}"
+        );
+        assert!(written.contains(r#""ghcr.io/devcontainers/features/git:1": {}"#));
     }
 
     #[gpui::test]

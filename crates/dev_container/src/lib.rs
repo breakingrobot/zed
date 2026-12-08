@@ -455,7 +455,7 @@ fn devcontainer_features_repository() -> &'static str {
     "devcontainers/features"
 }
 
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateOptions {
     #[serde(rename = "type")]
@@ -466,8 +466,24 @@ pub struct TemplateOptions {
     pub enum_values: Option<Vec<String>>,
     // Different repositories surface "default: 'true'" or "default: true",
     // so we need to be flexible in deserializing
-    #[serde(deserialize_with = "deserialize_string_or_bool")]
+    #[serde(default, deserialize_with = "deserialize_string_or_bool")]
     pub default: String,
+}
+
+fn deserialize_options_in_order<'de, D>(
+    deserializer: D,
+) -> Result<Vec<(String, TemplateOptions)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let options = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+    options
+        .into_iter()
+        .map(|(name, option)| {
+            let option = serde_json::from_value(option).map_err(serde::de::Error::custom)?;
+            Ok((name, option))
+        })
+        .collect()
 }
 
 fn deserialize_string_or_bool<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -522,9 +538,34 @@ pub struct DevContainerFeature {
     pub version: String,
     pub name: String,
     pub source_repository: Option<String>,
+    /// The options of the Feature, in the order it declares them.
+    #[serde(default, deserialize_with = "deserialize_options_in_order")]
+    pub options: Vec<(String, TemplateOptions)>,
 }
 
+/// The values chosen for the options of Features, by the name of the option.
+pub type FeatureOptionValues = HashMap<DevContainerFeature, HashMap<String, String>>;
+
 impl DevContainerFeature {
+    /// What a configuration gives the Feature for these values of its options.
+    pub(crate) fn options_value(
+        &self,
+        values: Option<&HashMap<String, String>>,
+    ) -> serde_json::Value {
+        let mut object = serde_json::Map::new();
+        for (name, option) in &self.options {
+            let Some(value) = values.and_then(|values| values.get(name)) else {
+                continue;
+            };
+            let value = match option.option_type.as_str() {
+                "boolean" => serde_json::Value::Bool(value == "true"),
+                _ => serde_json::Value::String(value.clone()),
+            };
+            object.insert(name.clone(), value);
+        }
+        serde_json::Value::Object(object)
+    }
+
     pub fn major_version(&self) -> String {
         let Some(mv) = self.version.get(..1) else {
             return "".to_string();

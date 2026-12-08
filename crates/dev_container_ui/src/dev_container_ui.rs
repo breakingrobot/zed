@@ -8,8 +8,9 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use dev_container::{
     DevContainerContext, DevContainerError, DevContainerFeature, DevContainerTemplate,
-    TemplateOptions, apply_devcontainer_template, configure_features, configured_features,
-    get_ghcr_features, get_ghcr_templates, has_default_devcontainer_configuration,
+    FeatureOptionValues, TemplateOptions, apply_devcontainer_template, configure_features,
+    configured_features, get_ghcr_features, get_ghcr_templates,
+    has_default_devcontainer_configuration,
 };
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -80,6 +81,19 @@ struct TemplateEntry {
     current_option_index: usize,
     current_option: Option<TemplateOptionSelection>,
     features_selected: HashSet<DevContainerFeature>,
+    feature_options: FeatureOptionValues,
+}
+
+/// The choice of the options of the Features that a selection adds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FeatureOptionsEntry {
+    template_entry: Option<TemplateEntry>,
+    index: Vec<DevContainerFeature>,
+    selection: HashSet<DevContainerFeature>,
+    /// Each option of each added Feature, in the order they are asked.
+    steps: Vec<(DevContainerFeature, String, TemplateOptions)>,
+    current_step: usize,
+    values: FeatureOptionValues,
 }
 
 #[derive(Clone)]
@@ -153,6 +167,8 @@ enum DevContainerState {
     QueryingFeatures(Option<TemplateEntry>),
     FeaturesQueryReturned(Option<TemplateEntry>),
     FeatureQueryFailed(String),
+    ChoosingFeatureOptions(FeatureOptionsEntry),
+    FeatureOptionsSpecifying(FeatureOptionsEntry),
     UserOptionsSpecifying(TemplateEntry),
     ConfirmingWriteDevContainer(TemplateEntry),
     TemplateWriteFailed(DevContainerError),
@@ -169,9 +185,17 @@ enum DevContainerMessage {
     FeaturesRetrieved(Vec<DevContainerFeature>),
     ErrorRetrievingFeatures(String),
     FeaturesSelected(TemplateEntry),
+    FeaturesPicked {
+        template_entry: Option<TemplateEntry>,
+        index: Vec<DevContainerFeature>,
+        selection: HashSet<DevContainerFeature>,
+    },
+    FeatureOptionsRequested(FeatureOptionsEntry),
+    FeatureSelectionCompleted(FeatureOptionsEntry),
     FeaturesConfigured {
         index: Vec<DevContainerFeature>,
         selection: HashSet<DevContainerFeature>,
+        options: FeatureOptionValues,
     },
     NeedConfirmWriteDevContainer(TemplateEntry),
     ConfirmWriteDevContainer(TemplateEntry),
@@ -187,6 +211,7 @@ struct DevContainerModal {
     existing_configuration: Option<ExistingConfiguration>,
     focus_handle: FocusHandle,
     confirm_entry: NavigableEntry,
+    configure_entry: NavigableEntry,
     back_entry: NavigableEntry,
     state: DevContainerState,
 }
@@ -378,24 +403,98 @@ impl PickerDelegate for TemplatePickerDelegate {
 struct OptionPickerDelegate {
     selected_index: usize,
     stateful_modal: WeakEntity<DevContainerModal>,
-    template_entry: TemplateEntry,
+    placeholder_text: String,
     option: TemplateOptionSelection,
     matching_values: Vec<String>,
+    on_confirm: Box<
+        dyn FnMut(String, &mut DevContainerModal, &mut Window, &mut Context<DevContainerModal>),
+    >,
 }
 
 impl OptionPickerDelegate {
     fn new(
         stateful_modal: WeakEntity<DevContainerModal>,
+        placeholder_text: String,
+        option: TemplateOptionSelection,
+        on_confirm: Box<
+            dyn FnMut(String, &mut DevContainerModal, &mut Window, &mut Context<DevContainerModal>),
+        >,
+    ) -> Self {
+        Self {
+            // Confirming each step without choosing keeps the defaults.
+            selected_index: option
+                .values
+                .iter()
+                .position(|value| *value == option.default)
+                .unwrap_or(0),
+            stateful_modal,
+            placeholder_text,
+            matching_values: option.values.clone(),
+            option,
+            on_confirm,
+        }
+    }
+
+    fn for_template_option(
+        stateful_modal: WeakEntity<DevContainerModal>,
         template_entry: TemplateEntry,
         option: TemplateOptionSelection,
     ) -> Self {
-        Self {
-            selected_index: 0,
+        let placeholder_text = if option.description.is_empty() {
+            format!("Template Option: {}", option.option_name)
+        } else {
+            option.description.clone()
+        };
+        let option_name = option.option_name.clone();
+        Self::new(
             stateful_modal,
-            template_entry,
-            matching_values: option.values.clone(),
+            placeholder_text,
             option,
-        }
+            Box::new(move |value, modal, window, cx| {
+                let mut template_entry = template_entry.clone();
+                template_entry
+                    .options_selected
+                    .insert(option_name.clone(), value);
+                modal.accept_message(
+                    DevContainerMessage::TemplateOptionsSpecified(template_entry),
+                    window,
+                    cx,
+                );
+            }),
+        )
+    }
+
+    fn for_feature_option(
+        stateful_modal: WeakEntity<DevContainerModal>,
+        entry: FeatureOptionsEntry,
+        feature: DevContainerFeature,
+        option: TemplateOptionSelection,
+    ) -> Self {
+        let placeholder_text = if option.description.is_empty() {
+            format!("{}: {}", feature.name, option.option_name)
+        } else {
+            format!("{}: {}", feature.name, option.description)
+        };
+        let option_name = option.option_name.clone();
+        Self::new(
+            stateful_modal,
+            placeholder_text,
+            option,
+            Box::new(move |value, modal, window, cx| {
+                let mut entry = entry.clone();
+                entry
+                    .values
+                    .entry(feature.clone())
+                    .or_default()
+                    .insert(option_name.clone(), value);
+                entry.current_step += 1;
+                modal.accept_message(
+                    DevContainerMessage::FeatureOptionsRequested(entry),
+                    window,
+                    cx,
+                );
+            }),
+        )
     }
 }
 
@@ -424,11 +523,7 @@ impl PickerDelegate for OptionPickerDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        if self.option.description.is_empty() {
-            format!("Template Option: {}", self.option.option_name).into()
-        } else {
-            self.option.description.clone().into()
-        }
+        self.placeholder_text.clone().into()
     }
 
     fn update_matches(
@@ -462,21 +557,11 @@ impl PickerDelegate for OptionPickerDelegate {
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(value) = self.matching_values.get(self.selected_index) else {
+        let Some(value) = self.matching_values.get(self.selected_index).cloned() else {
             return;
         };
-        let mut template_entry = self.template_entry.clone();
-        template_entry
-            .options_selected
-            .insert(self.option.option_name.clone(), value.clone());
         self.stateful_modal
-            .update(cx, |modal, cx| {
-                modal.accept_message(
-                    DevContainerMessage::TemplateOptionsSpecified(template_entry),
-                    window,
-                    cx,
-                );
-            })
+            .update(cx, |modal, cx| (self.on_confirm)(value, modal, window, cx))
             .ok();
     }
 
@@ -765,6 +850,7 @@ impl DevContainerModal {
             state: DevContainerState::Initial,
             focus_handle: cx.focus_handle(),
             confirm_entry: NavigableEntry::focusable(cx),
+            configure_entry: NavigableEntry::focusable(cx),
             back_entry: NavigableEntry::focusable(cx),
         }
     }
@@ -967,6 +1053,108 @@ impl DevContainerModal {
         .into_any_element()
     }
 
+    fn render_choosing_feature_options(
+        &self,
+        entry: FeatureOptionsEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let keep_defaults = DevContainerMessage::FeatureSelectionCompleted(entry.clone());
+        let configure_options = DevContainerMessage::FeatureOptionsRequested(entry);
+        Navigable::new(
+            div()
+                .child(
+                    div()
+                        .track_focus(&self.focus_handle)
+                        .child(
+                            ModalHeader::new().child(
+                                Headline::new("Options of the Added Features")
+                                    .size(HeadlineSize::XSmall),
+                            ),
+                        ),
+                )
+                .child(ListSeparator)
+                .child(
+                    div()
+                        .track_focus(&self.confirm_entry.focus_handle)
+                        .on_action({
+                            let keep_defaults = keep_defaults.clone();
+                            cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                                this.accept_message(keep_defaults.clone(), window, cx);
+                            })
+                        })
+                        .child(
+                            ListItem::new("li-keep-defaults")
+                                .inset(true)
+                                .spacing(ui::ListItemSpacing::Sparse)
+                                .start_slot(Icon::new(IconName::Check).color(Color::Muted))
+                                .toggle_state(
+                                    self.confirm_entry.focus_handle.contains_focused(window, cx),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.accept_message(keep_defaults.clone(), window, cx);
+                                    cx.notify();
+                                }))
+                                .child(Label::new("Keep Defaults")),
+                        ),
+                )
+                .child(
+                    div()
+                        .track_focus(&self.configure_entry.focus_handle)
+                        .on_action({
+                            let configure_options = configure_options.clone();
+                            cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                                this.accept_message(configure_options.clone(), window, cx);
+                            })
+                        })
+                        .child(
+                            ListItem::new("li-configure-options")
+                                .inset(true)
+                                .spacing(ui::ListItemSpacing::Sparse)
+                                .start_slot(Icon::new(IconName::Settings).color(Color::Muted))
+                                .toggle_state(
+                                    self.configure_entry
+                                        .focus_handle
+                                        .contains_focused(window, cx),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.accept_message(configure_options.clone(), window, cx);
+                                    cx.notify();
+                                }))
+                                .child(Label::new("Configure Options")),
+                        ),
+                )
+                .child(ListSeparator)
+                .child(
+                    div()
+                        .track_focus(&self.back_entry.focus_handle)
+                        .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                            this.accept_message(DevContainerMessage::GoBack, window, cx);
+                        }))
+                        .child(
+                            ListItem::new("li-goback")
+                                .inset(true)
+                                .spacing(ui::ListItemSpacing::Sparse)
+                                .start_slot(Icon::new(IconName::Pencil).color(Color::Muted))
+                                .toggle_state(
+                                    self.back_entry.focus_handle.contains_focused(window, cx),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.accept_message(DevContainerMessage::GoBack, window, cx);
+                                    cx.notify();
+                                }))
+                                .child(Label::new("Go Back")),
+                        ),
+                )
+                .into_any_element(),
+        )
+        .entry(self.confirm_entry.clone())
+        .entry(self.configure_entry.clone())
+        .entry(self.back_entry.clone())
+        .render(window, cx)
+        .into_any_element()
+    }
+
     fn render_querying_templates(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         Navigable::new(
             div()
@@ -1094,8 +1282,12 @@ impl StatefulModal for DevContainerModal {
             DevContainerState::TemplateQueryReturned(Ok(_)) => {
                 self.render_retrieved_templates(window, cx)
             }
-            DevContainerState::UserOptionsSpecifying(_) => {
+            DevContainerState::UserOptionsSpecifying(_)
+            | DevContainerState::FeatureOptionsSpecifying(_) => {
                 self.render_user_options_specifying(window, cx)
+            }
+            DevContainerState::ChoosingFeatureOptions(entry) => {
+                self.render_choosing_feature_options(entry, window, cx)
             }
             DevContainerState::QueryingFeatures(_) => self.render_querying_features(window, cx),
             DevContainerState::FeaturesQueryReturned(_) => {
@@ -1155,6 +1347,36 @@ impl StatefulModal for DevContainerModal {
             DevContainerMessage::ErrorRetrievingTemplates(message) => {
                 Some(DevContainerState::TemplateQueryReturned(Err(message)))
             }
+            DevContainerMessage::GoBack
+                if matches!(self.state, DevContainerState::ChoosingFeatureOptions(_)) =>
+            {
+                match &self.state {
+                    // The picker of the Features still has what was selected.
+                    DevContainerState::ChoosingFeatureOptions(entry) => Some(
+                        DevContainerState::FeaturesQueryReturned(entry.template_entry.clone()),
+                    ),
+                    _ => None,
+                }
+            }
+            DevContainerMessage::GoBack
+                if matches!(self.state, DevContainerState::FeatureOptionsSpecifying(_)) =>
+            {
+                let DevContainerState::FeatureOptionsSpecifying(entry) = &self.state else {
+                    return;
+                };
+                let mut entry = entry.clone();
+                if entry.current_step == 0 {
+                    entry.values.clear();
+                    Some(DevContainerState::ChoosingFeatureOptions(entry))
+                } else {
+                    entry.current_step -= 1;
+                    return self.accept_message(
+                        DevContainerMessage::FeatureOptionsRequested(entry),
+                        window,
+                        cx,
+                    );
+                }
+            }
             DevContainerMessage::GoBack if self.existing_configuration.is_some() => {
                 cx.emit(DismissEvent);
                 None
@@ -1188,6 +1410,7 @@ impl StatefulModal for DevContainerModal {
                         current_option_index: 0,
                         current_option: None,
                         features_selected: HashSet::new(),
+                        feature_options: HashMap::new(),
                     })
                     .collect::<Vec<TemplateEntry>>();
                 if self.state == DevContainerState::QueryingTemplates {
@@ -1238,8 +1461,11 @@ impl StatefulModal for DevContainerModal {
                 let option = TemplateOptionSelection::new(first_option_name, first_option);
                 template_entry.current_option_index += 1;
                 template_entry.current_option = Some(option.clone());
-                let delegate =
-                    OptionPickerDelegate::new(cx.weak_entity(), template_entry.clone(), option);
+                let delegate = OptionPickerDelegate::for_template_option(
+                    cx.weak_entity(),
+                    template_entry.clone(),
+                    option,
+                );
                 self.option_picker =
                     Some(cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded()));
 
@@ -1272,8 +1498,11 @@ impl StatefulModal for DevContainerModal {
                 let option = TemplateOptionSelection::new(next_option_name, next_option);
                 template_entry.current_option_index += 1;
                 template_entry.current_option = Some(option.clone());
-                let delegate =
-                    OptionPickerDelegate::new(cx.weak_entity(), template_entry.clone(), option);
+                let delegate = OptionPickerDelegate::for_template_option(
+                    cx.weak_entity(),
+                    template_entry.clone(),
+                    option,
+                );
                 self.option_picker =
                     Some(cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded()));
 
@@ -1313,17 +1542,15 @@ impl StatefulModal for DevContainerModal {
                         Box::new({
                             let template_entry = template_entry.clone();
                             move |selection, this, window, cx| {
-                                let message = match template_entry.clone() {
-                                    Some(mut template_entry) => {
-                                        template_entry.features_selected = selection;
-                                        DevContainerMessage::FeaturesSelected(template_entry)
-                                    }
-                                    None => DevContainerMessage::FeaturesConfigured {
+                                this.accept_message(
+                                    DevContainerMessage::FeaturesPicked {
+                                        template_entry: template_entry.clone(),
                                         index: features.clone(),
                                         selection,
                                     },
-                                };
-                                this.accept_message(message, window, cx);
+                                    window,
+                                    cx,
+                                );
                             }
                         }),
                     );
@@ -1349,9 +1576,86 @@ impl StatefulModal for DevContainerModal {
 
                 None
             }
-            DevContainerMessage::FeaturesConfigured { index, selection } => {
+            DevContainerMessage::FeaturesPicked {
+                template_entry,
+                index,
+                selection,
+            } => {
+                let configured = self
+                    .existing_configuration
+                    .as_ref()
+                    .map(|existing| configured_features(&existing.content, &index))
+                    .unwrap_or_default();
+                let steps = index
+                    .iter()
+                    .filter(|feature| selection.contains(feature) && !configured.contains(feature))
+                    .flat_map(|feature| {
+                        feature
+                            .options
+                            .iter()
+                            .map(|(name, option)| (feature.clone(), name.clone(), option.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                let entry = FeatureOptionsEntry {
+                    template_entry,
+                    index,
+                    selection,
+                    steps,
+                    current_step: 0,
+                    values: HashMap::new(),
+                };
+                if entry.steps.is_empty() {
+                    return self.accept_message(
+                        DevContainerMessage::FeatureSelectionCompleted(entry),
+                        window,
+                        cx,
+                    );
+                }
+                Some(DevContainerState::ChoosingFeatureOptions(entry))
+            }
+            DevContainerMessage::FeatureOptionsRequested(entry) => {
+                let Some((feature, option_name, option)) =
+                    entry.steps.get(entry.current_step).cloned()
+                else {
+                    return self.accept_message(
+                        DevContainerMessage::FeatureSelectionCompleted(entry),
+                        window,
+                        cx,
+                    );
+                };
+                let delegate = OptionPickerDelegate::for_feature_option(
+                    cx.weak_entity(),
+                    entry.clone(),
+                    feature,
+                    TemplateOptionSelection::new(&option_name, &option),
+                );
+                self.option_picker =
+                    Some(cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded()));
+                Some(DevContainerState::FeatureOptionsSpecifying(entry))
+            }
+            DevContainerMessage::FeatureSelectionCompleted(entry) => {
+                let message = match entry.template_entry {
+                    Some(mut template_entry) => {
+                        template_entry.features_selected = entry.selection;
+                        template_entry.feature_options = entry.values;
+                        DevContainerMessage::FeaturesSelected(template_entry)
+                    }
+                    None => DevContainerMessage::FeaturesConfigured {
+                        index: entry.index,
+                        selection: entry.selection,
+                        options: entry.values,
+                    },
+                };
+                return self.accept_message(message, window, cx);
+            }
+            DevContainerMessage::FeaturesConfigured {
+                index,
+                selection,
+                options,
+            } => {
                 if let Some(existing) = &self.existing_configuration {
-                    let content = configure_features(&existing.content, &index, &selection);
+                    let content =
+                        configure_features(&existing.content, &index, &selection, &options);
                     if content != existing.content {
                         (existing.on_configured)(content, window, cx);
                     }
@@ -1415,7 +1719,9 @@ impl DevContainerModal {
     /// steps that are made of entries.
     fn first_entry_of_step(&self) -> Option<FocusHandle> {
         match &self.state {
-            DevContainerState::Initial => Some(self.confirm_entry.focus_handle.clone()),
+            DevContainerState::Initial | DevContainerState::ChoosingFeatureOptions(_) => {
+                Some(self.confirm_entry.focus_handle.clone())
+            }
             // Enter must not overwrite a configuration by default.
             DevContainerState::ConfirmingWriteDevContainer(_) => {
                 Some(self.back_entry.focus_handle.clone())
@@ -1525,6 +1831,7 @@ fn dispatch_apply_templates(
                 &template_entry.template,
                 &template_entry.options_selected,
                 &template_entry.features_selected,
+                &template_entry.feature_options,
                 &context,
                 cx,
             )
