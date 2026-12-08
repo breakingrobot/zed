@@ -377,6 +377,7 @@ fn fold_legacy_build_properties(json: &mut serde_json_lenient::Value) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, DevContainerError> {
     deserialize_devcontainer_json_to_value(json).and_then(deserialize_devcontainer_json_from_value)
 }
