@@ -5,7 +5,14 @@ use futures::{
 use smol::net::TcpStream;
 #[cfg(unix)]
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
-use std::{future::Future, io, io::Write as _, net::SocketAddr, process::Stdio, time::Duration};
+use std::{
+    future::Future,
+    io,
+    io::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    process::Stdio,
+    time::Duration,
+};
 use util::{ResultExt as _, process::Child};
 
 #[expect(
@@ -42,8 +49,10 @@ where
 
             let connect = async {
                 loop {
-                    if let Ok(stream) = connect(address).await {
-                        return stream;
+                    for address in loopback_addresses(address) {
+                        if let Ok(stream) = connect(address).await {
+                            return stream;
+                        }
                     }
                     smol::Timer::after(Duration::from_millis(100)).await;
                 }
@@ -115,6 +124,15 @@ where
         child.status().await.context("Waiting for debug adapter")?;
     }
     result
+}
+
+/// The addresses to try for `address`. A program that listens on `localhost`
+/// may only listen on its IPv6 address, as Node.js programs do where the name
+/// resolves to that address first, so the IPv4 loopback falls back to it.
+fn loopback_addresses(address: SocketAddr) -> impl Iterator<Item = SocketAddr> {
+    let ipv6_loopback = (address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .then(|| SocketAddr::from((Ipv6Addr::LOCALHOST, address.port())));
+    std::iter::once(address).chain(ipv6_loopback)
 }
 
 pub(crate) async fn stdin_closed() -> io::Result<()> {
@@ -243,6 +261,50 @@ mod tests {
                 _ = futures::FutureExt::fuse(smol::Timer::after(Duration::from_secs(5))) => bail!("DAP messages were not forwarded"),
             }
             assert_eq!(output, response);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reaches_a_program_that_listens_on_the_ipv6_loopback_only() -> Result<()> {
+        smol::block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let listening = listener.local_addr()?;
+            let requested: SocketAddr = "127.0.0.1:5173".parse()?;
+            let ipv6_loopback: SocketAddr = "[::1]:5173".parse()?;
+            let mut output = Vec::new();
+            let server = async {
+                let (mut stream, _) = listener.accept().await?;
+                stream.write_all(b"served").await?;
+                anyhow::Ok(())
+            };
+            let exchange = future::try_join(
+                server,
+                proxy(
+                    requested,
+                    Duration::from_secs(2),
+                    &[],
+                    // This machine may have no IPv6, so the listener stands
+                    // in for a program that only the IPv6 loopback reaches.
+                    |address| async move {
+                        if address == ipv6_loopback {
+                            TcpStream::connect(listening).await
+                        } else {
+                            Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                        }
+                    },
+                    futures::stream::pending::<io::Result<&[u8]>>()
+                        .boxed()
+                        .into_async_read(),
+                    &mut output,
+                    future::pending(),
+                ),
+            );
+            select_biased! {
+                result = exchange.fuse() => { result?; }
+                _ = futures::FutureExt::fuse(smol::Timer::after(Duration::from_secs(5))) => bail!("The program was not reached"),
+            }
+            assert_eq!(output, b"served");
             Ok(())
         })
     }
