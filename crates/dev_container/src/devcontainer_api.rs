@@ -959,17 +959,7 @@ fn insert_features_into_devcontainer_json(
         return content.to_string();
     }
 
-    let mut feature_ids = features
-        .iter()
-        .map(|feature| {
-            format!(
-                "{}/{}:{}",
-                feature.source_repository.as_deref().unwrap_or(""),
-                feature.id,
-                feature.major_version()
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut feature_ids = features.iter().map(feature_reference).collect::<Vec<_>>();
     feature_ids.sort();
 
     let tab_size = infer_json_indent_size(content);
@@ -986,6 +976,84 @@ fn insert_features_into_devcontainer_json(
             &["features", feature_id.as_str()],
             tab_size,
             Some(&no_options),
+            None,
+        );
+        result.replace_range(range, &replacement);
+    }
+    result
+}
+
+fn feature_reference(feature: &DevContainerFeature) -> String {
+    format!(
+        "{}/{}:{}",
+        feature.source_repository.as_deref().unwrap_or(""),
+        feature.id,
+        feature.major_version()
+    )
+}
+
+/// The reference a configuration uses for a Feature of the index, whichever
+/// version it asks for.
+fn reference_in_configuration(
+    configuration: &str,
+    feature: &DevContainerFeature,
+) -> Option<String> {
+    let configuration: serde_json::Value = serde_json_lenient::from_str(configuration).ok()?;
+    let name = format!(
+        "{}/{}",
+        feature.source_repository.as_deref().unwrap_or(""),
+        feature.id
+    );
+    configuration
+        .get("features")?
+        .as_object()?
+        .keys()
+        .find(|reference| {
+            let without_digest = reference.split('@').next().unwrap_or(reference);
+            let without_version = match without_digest.rsplit_once(':') {
+                Some((name, version)) if !version.contains('/') => name,
+                _ => without_digest,
+            };
+            without_version.eq_ignore_ascii_case(&name)
+        })
+        .cloned()
+}
+
+/// The Features of the index that a configuration already has.
+pub fn configured_features(
+    configuration: &str,
+    index: &[DevContainerFeature],
+) -> HashSet<DevContainerFeature> {
+    index
+        .iter()
+        .filter(|feature| reference_in_configuration(configuration, feature).is_some())
+        .cloned()
+        .collect()
+}
+
+/// Makes the Features of a configuration follow a selection among the ones of
+/// the index: the Features it does not list are kept, and so are the options
+/// of the ones that stay.
+pub fn configure_features(
+    configuration: &str,
+    index: &[DevContainerFeature],
+    selection: &HashSet<DevContainerFeature>,
+) -> String {
+    let tab_size = infer_json_indent_size(configuration);
+    let no_options = serde_json::Value::Object(Default::default());
+    let mut result = configuration.to_string();
+    for feature in index {
+        let configured = reference_in_configuration(&result, feature);
+        let (reference, value) = match (configured, selection.contains(feature)) {
+            (None, true) => (feature_reference(feature), Some(&no_options)),
+            (Some(reference), false) => (reference, None),
+            _ => continue,
+        };
+        let (range, replacement) = replace_value_in_json_text(
+            &result,
+            &["features", reference.as_str()],
+            tab_size,
+            value,
             None,
         );
         result.replace_range(range, &replacement);
@@ -1015,8 +1083,8 @@ mod tests {
 
     use crate::DevContainerFeature;
     use crate::devcontainer_api::{
-        DevContainerConfig, find_configs_in_snapshot, find_repository_configurations,
-        insert_features_into_devcontainer_json,
+        DevContainerConfig, configure_features, configured_features, find_configs_in_snapshot,
+        find_repository_configurations, insert_features_into_devcontainer_json,
     };
     use fs::FakeFs;
     use gpui::TestAppContext;
@@ -1070,6 +1138,61 @@ mod tests {
             })
         );
         assert!(written.contains("// Or use a Dockerfile or Docker Compose file."));
+    }
+
+    fn feature_of_the_index(id: &str, version: &str) -> DevContainerFeature {
+        DevContainerFeature {
+            id: id.to_string(),
+            version: version.to_string(),
+            name: id.to_string(),
+            source_repository: Some("ghcr.io/devcontainers/features".to_string()),
+        }
+    }
+
+    #[test]
+    fn test_configuring_features_follows_the_selection() {
+        let configuration = r#"{
+  // The image the team agreed on.
+  "image": "mcr.microsoft.com/devcontainers/base:bullseye",
+  "features": {
+    "ghcr.io/devcontainers/features/go": { "version": "1.22" },
+    "ghcr.io/devcontainers/features/rust:1.3.0": {},
+    "./local-feature": {}
+  }
+}
+"#;
+        let index = [
+            feature_of_the_index("go", "1.3.2"),
+            feature_of_the_index("node", "1.6.3"),
+            feature_of_the_index("rust", "1.5.0"),
+        ];
+
+        let configured = configured_features(configuration, &index);
+        assert_eq!(
+            configured,
+            HashSet::from_iter([
+                feature_of_the_index("go", "1.3.2"),
+                feature_of_the_index("rust", "1.5.0"),
+            ])
+        );
+
+        let selection = HashSet::from_iter([
+            feature_of_the_index("go", "1.3.2"),
+            feature_of_the_index("node", "1.6.3"),
+        ]);
+        let written = configure_features(configuration, &index, &selection);
+
+        let written_configuration: serde_json::Value =
+            serde_json_lenient::from_str(&written).expect("the result is still JSONC");
+        assert_eq!(
+            written_configuration["features"],
+            json!({
+                "ghcr.io/devcontainers/features/go": { "version": "1.22" },
+                "ghcr.io/devcontainers/features/node:1": {},
+                "./local-feature": {}
+            })
+        );
+        assert!(written.contains("// The image the team agreed on."));
     }
 
     #[gpui::test]

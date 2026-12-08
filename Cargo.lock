@@ -15087,6 +15087,7 @@ dependencies = [
  "chrono",
  "db",
  "dev_container",
+ "dev_container_ui",
  "editor",
  "extension",
  "extension_host",

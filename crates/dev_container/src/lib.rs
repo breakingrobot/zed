@@ -34,10 +34,11 @@ pub use attached_container::{
 };
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,
-    attach_to_container, clone_repository_for_volume, container_volumes, dev_containers,
-    explore_volume, find_configs_in_snapshot, find_devcontainer_configs,
-    find_repository_configurations, has_default_devcontainer_configuration, remove_container,
-    remove_volume, running_containers, start_dev_container_with_config, stop_container,
+    attach_to_container, clone_repository_for_volume, configure_features, configured_features,
+    container_volumes, dev_containers, explore_volume, find_configs_in_snapshot,
+    find_devcontainer_configs, find_repository_configurations,
+    has_default_devcontainer_configuration, remove_container, remove_volume, running_containers,
+    start_dev_container_with_config, stop_container,
 };
 pub use docker::{DevContainerSummary, RunningContainer};
 
