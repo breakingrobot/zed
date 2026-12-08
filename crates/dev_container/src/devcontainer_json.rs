@@ -381,6 +381,25 @@ pub(crate) fn deserialize_devcontainer_json(json: &str) -> Result<DevContainer, 
     deserialize_devcontainer_json_to_value(json).and_then(deserialize_devcontainer_json_from_value)
 }
 
+/// Reads the configuration of a file, and tells what is wrong with the file
+/// when it is not one, since its author is the one who reads the failure.
+pub(crate) fn deserialize_devcontainer_file(
+    path: &Path,
+    json: &str,
+) -> Result<DevContainer, DevContainerError> {
+    let not_valid = |reason: serde_json_lenient::Error| {
+        log::error!("Unable to deserialize {}: {reason}", path.display());
+        DevContainerError::DevContainerValidationFailed(format!(
+            "`{}` is not a valid dev container configuration: {reason}",
+            path.display()
+        ))
+    };
+    let mut value: serde_json_lenient::Value =
+        serde_json_lenient::from_str(json).map_err(not_valid)?;
+    fold_legacy_build_properties(&mut value);
+    serde_json_lenient::from_value(value).map_err(not_valid)
+}
+
 impl DevContainer {
     /// How to start the shell whose environment lifecycle commands run with.
     /// `inherited` is the choice of the image metadata, if any.
