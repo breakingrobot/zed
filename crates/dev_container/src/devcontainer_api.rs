@@ -88,7 +88,6 @@ pub enum DevContainerError {
     /// name or path.
     EngineNotAvailable(String),
     ContainerNotValid(String),
-    DevContainerTemplateApplyFailed(String),
     DevContainerScriptsFailed,
     DevContainerNotFound,
     DevContainerParseFailed,
@@ -122,9 +121,6 @@ impl Display for DevContainerError {
                 DevContainerError::DevContainerScriptsFailed =>
                     "A lifecycle command of the dev container failed. The log has its output."
                         .to_string(),
-                DevContainerError::DevContainerTemplateApplyFailed(_) => {
-                    "DevContainer template apply failed".to_string()
-                }
                 DevContainerError::DevContainerNotFound =>
                     "No valid dev container definition found in project".to_string(),
                 DevContainerError::DevContainerParseFailed =>

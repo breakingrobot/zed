@@ -1841,9 +1841,7 @@ fn dispatch_apply_templates(
                 Err(e) => {
                     this.update_in(cx, |this, window, cx| {
                         this.accept_message(
-                            DevContainerMessage::FailedToWriteTemplate(
-                                DevContainerError::DevContainerTemplateApplyFailed(e.to_string()),
-                            ),
+                            DevContainerMessage::FailedToWriteTemplate(e),
                             window,
                             cx,
                         );
