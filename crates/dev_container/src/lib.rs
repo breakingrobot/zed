@@ -29,8 +29,8 @@ use crate::oci::get_latest_oci_manifest;
 use crate::oci::get_oci_token;
 
 pub use attached_container::{
-    AttachedContainer, AttachedContainerConfigurationKind, ContainerAttachTarget,
-    attached_container, attached_container_configuration_path,
+    AttachedContainer, AttachedContainerConfigurationKind, AttachedForwardPort,
+    ContainerAttachTarget, attached_container, attached_container_configuration_path,
 };
 pub use devcontainer_api::{
     DevContainerApply, DevContainerConfig, DevContainerError, apply_devcontainer_template,

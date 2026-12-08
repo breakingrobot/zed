@@ -1381,6 +1381,16 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
             .iter()
             .find(|target| target.port == port)
             .and_then(|target| target.host.as_deref());
+        self.service_port_forward_command(service, port)
+    }
+
+    /// The local command whose standard input and output are a connection to
+    /// `port` of `service`, or of the container itself without one.
+    fn service_port_forward_command(
+        &self,
+        service: Option<&str>,
+        port: u16,
+    ) -> Result<CommandTemplate> {
         let address = match service {
             Some(service) => format!("{service}:{port}"),
             None => SocketAddr::from(([127, 0, 0, 1], port)).to_string(),
@@ -2220,6 +2230,28 @@ impl RemoteConnection for DockerExecConnection {
                 .map(|command| command.as_str());
             !self.ports_attributes.requires_local_port(port, command)
         };
+        let port_forwards = self.port_forwards.clone();
+        let executor = self.executor.clone();
+        async move {
+            relay_port(
+                port,
+                may_use_another_local_port,
+                proxy_command?,
+                &port_forwards,
+                &executor,
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn forward_service_port(
+        &self,
+        service: &str,
+        port: u16,
+    ) -> futures::future::BoxFuture<'static, Result<u16>> {
+        let proxy_command = self.service_port_forward_command(Some(service), port);
+        let may_use_another_local_port = !self.ports_attributes.requires_local_port(port, None);
         let port_forwards = self.port_forwards.clone();
         let executor = self.executor.clone();
         async move {
@@ -5564,6 +5596,48 @@ esac"#,
                 reason: format!("local port {taken_port} is used by another program"),
             })
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwards_a_port_of_another_service_on_demand() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(directory.path(), "cat > /dev/null\nexit 0")?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli.clone());
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+
+        let local_port = smol::block_on(connection.forward_service_port("db", 5432))?;
+
+        assert_eq!(
+            connection.forwarded_ports(),
+            [ForwardedPort {
+                port: 5432,
+                local_port,
+                relayed: true,
+                label: None,
+                protocol: PortProtocol::Http,
+            }]
+        );
+        let _client = std::net::TcpStream::connect(("127.0.0.1", local_port))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            dispatcher.run_until_parked();
+            let calls = std::fs::read_dir(format!("{docker_cli}.calls"))?
+                .map(|entry| Ok(std::fs::read_to_string(entry?.path())?.replace('\n', " ")))
+                .collect::<Result<Vec<_>>>()?;
+            if calls.iter().any(|call| call.contains(" tcp db:5432 ")) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the service is connected to: {calls:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         Ok(())
     }
 
