@@ -1643,6 +1643,7 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
         let ports_attributes = self.ports_attributes.clone();
         let port_forwards = self.port_forwards.clone();
         let detected_ports = self.port_forwards.lock().detected_ports_sender();
+        let unforwarded_ports = self.port_forwards.lock().unforwarded_ports_sender();
         let executor = self.executor.clone();
         let detection = self.executor.spawn(async move {
             // The remote server stops when its input is closed, which
@@ -1726,7 +1727,18 @@ printf '\n%s\n\n%s' "$HOME" "$failures")"#
                                 detected_ports.unbounded_send(detected_port).ok();
                             }
                         }
-                        Err(error) => log::info!("Not forwarding port {port}: {error:#}"),
+                        Err(error) => {
+                            log::info!("Not forwarding port {port}: {error:#}");
+                            let unforwarded_port = UnforwardedPort {
+                                port,
+                                label: ports_attributes
+                                    .describe(None, port, port, true, command)
+                                    .label,
+                                reason: format!("{error:#}"),
+                            };
+                            // Nobody may be listening, which is fine.
+                            unforwarded_ports.unbounded_send(unforwarded_port).ok();
+                        }
                     }
                 }
             }
@@ -5157,6 +5169,64 @@ esac"#,
         }
         opened_in_browser.retain(|port| *port == once);
         assert_eq!(opened_in_browser, [once]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tells_which_detected_port_cannot_get_the_local_port_it_requires() -> Result<()> {
+        // Stands for another program of this machine.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let taken_port = taken.local_addr()?.port();
+        let directory = tempfile::tempdir()?;
+        let docker_cli = fake_docker_cli(
+            directory.path(),
+            &format!(
+                "case \"$*\" in *listening-ports*) echo '{taken_port}'; cat > /dev/null ;; esac\nexit 0"
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+        connection.remote_binary_relpath = Some(RelPath::from_unix_str("remote-server")?.into());
+        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
+        connection.executor = BackgroundExecutor::new(dispatcher.clone());
+        connection.ports_attributes = PortsAttributes::from_labels(&HashMap::from_iter([(
+            "devcontainer.metadata".to_string(),
+            serde_json::json!([{
+                "portsAttributes": {
+                    taken_port.to_string(): { "label": "Back", "requireLocalPort": true }
+                }
+            }])
+            .to_string(),
+        )]));
+        let mut unforwarded_ports = connection
+            .unforwarded_ports()
+            .context("the ports that are not forwarded can be taken")?;
+
+        connection.forward_detected_ports()?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let unforwarded = loop {
+            dispatcher.run_until_parked();
+            match unforwarded_ports.try_recv() {
+                Ok(unforwarded) => break unforwarded,
+                Err(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the port that is not forwarded is told"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        };
+        assert_eq!(
+            unforwarded,
+            UnforwardedPort {
+                port: taken_port,
+                label: Some("Back".to_string()),
+                reason: format!("local port {taken_port} is used by another program"),
+            }
+        );
         Ok(())
     }
 
