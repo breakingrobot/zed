@@ -772,12 +772,17 @@ impl DevContainerManifest {
             download_feature_tarball(feature_ref, feature_dir, &self.http_client, &self.fs).await?;
         } else {
             let oci_ref = parse_oci_feature_ref(feature_ref).ok_or_else(|| {
-                log::error!(
-                    "Feature '{}' is not a supported OCI feature reference",
-                    feature_ref
-                );
-                DevContainerError::DevContainerParseFailed
+                DevContainerError::DevContainerValidationFailed(format!(
+                    "`{feature_ref}` in the `features` of `{}` is not a Feature reference such \
+                     as `ghcr.io/devcontainers/features/node:1`",
+                    self.config_file_relative_to_project().display()
+                ))
             })?;
+            let download_failed = |reason: String| {
+                DevContainerError::DevContainerValidationFailed(format!(
+                    "The Feature `{feature_ref}` could not be downloaded: {reason}"
+                ))
+            };
             let credentials = self.registry_credentials(&oci_ref.registry).await;
             let TokenResponse { token } = get_oci_token_with_credentials(
                 &oci_ref.registry,
@@ -786,10 +791,7 @@ impl DevContainerManifest {
                 &self.http_client,
             )
             .await
-            .map_err(|e| {
-                log::error!("Failed to get OCI token for feature '{}': {e}", feature_ref);
-                DevContainerError::ResourceFetchFailed
-            })?;
+            .map_err(|error| download_failed(format!("{error:#}")))?;
             let locked_digest = self.locked_feature_digest(feature_ref).await;
             let manifest = get_oci_manifest(
                 &oci_ref.registry,
@@ -800,23 +802,11 @@ impl DevContainerManifest {
                 None,
             )
             .await
-            .map_err(|e| {
-                log::error!(
-                    "Failed to fetch OCI manifest for feature '{}': {e}",
-                    feature_ref
-                );
-                DevContainerError::ResourceFetchFailed
-            })?;
+            .map_err(|error| download_failed(format!("{error:#}")))?;
             let digest = &manifest
                 .layers
                 .first()
-                .ok_or_else(|| {
-                    log::error!(
-                        "OCI manifest for feature '{}' contains no layers",
-                        feature_ref
-                    );
-                    DevContainerError::ResourceFetchFailed
-                })?
+                .ok_or_else(|| download_failed("its manifest has no layers".to_string()))?
                 .digest;
             download_oci_tarball(
                 &token,
@@ -829,7 +819,8 @@ impl DevContainerManifest {
                 &self.fs,
                 None,
             )
-            .await?;
+            .await
+            .map_err(|error| download_failed(error.to_string()))?;
         }
 
         let feature_json_path = &feature_dir.join("devcontainer-feature.json");
@@ -2694,6 +2685,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     fn local_workspace_folder(&self) -> String {
         self.local_project_directory.display().to_string()
     }
+    fn config_file_relative_to_project(&self) -> PathBuf {
+        let config_file = self.config_directory.join(&self.file_name);
+        match config_file.strip_prefix(&self.local_project_directory) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => config_file,
+        }
+    }
+
     fn local_workspace_base_name(&self) -> Result<String, DevContainerError> {
         self.local_project_directory
             .file_name()
@@ -4960,6 +4959,49 @@ mod test {
         assert!(
             message.contains(".devcontainer/devcontainer.json") && message.contains("line 3"),
             "{message}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_feature_that_cannot_be_downloaded_is_named(cx: &mut TestAppContext) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+                "image": "test_image:latest",
+                "features": { "ghcr.io/devcontainers/features/nod:1": {} }
+            }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let failure = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        let message = failure.to_string();
+        assert!(
+            message.starts_with(
+                "The Feature `ghcr.io/devcontainers/features/nod:1` could not be downloaded"
+            ),
+            "{message}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_feature_reference_that_is_not_one_is_named(cx: &mut TestAppContext) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "image": "test_image:latest", "features": { "node": {} } }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let failure = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        assert_eq!(
+            failure.to_string(),
+            "`node` in the `features` of `.devcontainer/devcontainer.json` is not a Feature \
+             reference such as `ghcr.io/devcontainers/features/node:1`"
         );
     }
 
