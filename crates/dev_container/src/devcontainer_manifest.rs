@@ -23,7 +23,7 @@ use crate::{
     devcontainer_api::{DevContainerError, DevContainerUp, get_backup_project_name},
     devcontainer_json::{
         ContainerBuild, DevContainer, DevContainerBuildType, FeatureOptions, LifecycleHook,
-        LifecycleScript, MountDefinition, deserialize_devcontainer_json,
+        LifecycleScript, MountDefinition, deserialize_devcontainer_file,
         deserialize_devcontainer_json_from_value, deserialize_devcontainer_json_to_value,
     },
     docker::{
@@ -245,7 +245,8 @@ impl DevContainerManifest {
             DevContainerError::DevContainerParseFailed
         })?;
 
-        let devcontainer = deserialize_devcontainer_json(&devcontainer_contents)?;
+        let devcontainer =
+            deserialize_devcontainer_file(&local_config.config_path, &devcontainer_contents)?;
 
         let mut workspace_mount_directory = local_project_path.to_path_buf();
         // Docker Compose files and volumes say themselves what they mount.
@@ -4940,6 +4941,26 @@ mod test {
         _http_client: Arc<dyn HttpClient>,
         docker: Arc<FakeDocker>,
         command_runner: Arc<TestCommandRunner>,
+    }
+
+    #[gpui::test]
+    async fn test_a_configuration_that_does_not_parse_says_where_and_why(cx: &mut TestAppContext) {
+        let failure = init_default_devcontainer_manifest(
+            cx,
+            r#"{
+  "image": "ubuntu",
+  "remoteUser" "vscode"
+}"#,
+        )
+        .await
+        .map(|_| ())
+        .expect_err("the third line has no colon");
+
+        let message = failure.to_string();
+        assert!(
+            message.contains(".devcontainer/devcontainer.json") && message.contains("line 3"),
+            "{message}"
+        );
     }
 
     async fn init_default_devcontainer_manifest(
