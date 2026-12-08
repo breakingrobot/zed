@@ -114,7 +114,7 @@ impl Display for DevContainerError {
                      another one with the `dev_container_engine` setting."
                 ),
                 DevContainerError::ContainerNotValid(id) => format!(
-                    "docker image {id} did not have expected configuration for a dev container"
+                    "The image {id} did not have the expected configuration for a dev container"
                 ),
                 DevContainerError::DevContainerScriptsFailed =>
                     "A lifecycle command of the dev container failed. The log has its output."
@@ -138,8 +138,8 @@ impl Display for DevContainerError {
                 DevContainerError::EngineFailed(message) => message.to_string(),
                 DevContainerError::MultipleMatchingContainers(ids) => format!(
                     "Multiple containers match this project's dev container labels ({}). \
-                     Zed can't decide which to connect to. Stop and remove the stale one(s) with \
-                     `docker stop <id>` and `docker rm <id>`, then try again.",
+                     Zed can't decide which to connect to. Remove the stale one(s) with the \
+                     `projects: show dev containers` command, then try again.",
                     ids.join(", ")
                 ),
                 DevContainerError::RemoteHostFailed(message) => message.clone(),
