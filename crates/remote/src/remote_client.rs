@@ -143,6 +143,16 @@ pub struct DetectedPort {
     pub open_in_browser: bool,
 }
 
+/// A port of the remote that could not be made reachable on this machine,
+/// which the user is to be told about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnforwardedPort {
+    pub port: u16,
+    /// What the project calls the service behind the port.
+    pub label: Option<String>,
+    pub reason: String,
+}
+
 /// Credentials of this machine, such as its SSH agent, that programs of the
 /// remote can use while this is held.
 pub struct ForwardedCredentials {
@@ -1669,6 +1679,13 @@ pub trait RemoteConnection: Send + Sync {
     /// The ports that get forwarded because a program of the remote started
     /// listening on them, as this happens. They can be taken once.
     fn detected_ports(&self) -> Option<futures::channel::mpsc::UnboundedReceiver<DetectedPort>> {
+        None
+    }
+    /// The ports that could not be forwarded, as this happens. They can be
+    /// taken once.
+    fn unforwarded_ports(
+        &self,
+    ) -> Option<futures::channel::mpsc::UnboundedReceiver<UnforwardedPort>> {
         None
     }
     /// Makes the credentials of this machine available to programs that are

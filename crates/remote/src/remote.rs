@@ -13,7 +13,7 @@ pub use remote_client::{
     CommandTemplate, ConnectionIdentifier, ConnectionState, DetectedPort, DevContainerOrigin,
     ForwardedCredentials, ForwardedPort, Interactive, PortProtocol, RemoteArch, RemoteClient,
     RemoteClientDelegate, RemoteClientEvent, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform, connect, has_active_connection,
+    RemotePlatform, UnforwardedPort, connect, has_active_connection,
 };
 pub use remote_identity::RemoteConnectionIdentity;
 pub use transport::docker::{DockerConnectionOptions, DockerHost};
