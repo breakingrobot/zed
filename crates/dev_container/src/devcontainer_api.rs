@@ -1153,6 +1153,26 @@ mod tests {
         assert!(written.contains("// Or use a Dockerfile or Docker Compose file."));
     }
 
+    #[test]
+    fn test_a_selected_feature_is_referenced_by_its_whole_major_version() {
+        let selected = HashSet::from_iter([DevContainerFeature {
+            id: "node".to_string(),
+            version: "12.0.4".to_string(),
+            name: "Node.js".to_string(),
+            source_repository: Some("ghcr.io/devcontainers/features".to_string()),
+            options: Vec::new(),
+        }]);
+
+        let written = insert_features_into_devcontainer_json("{}", &selected, &HashMap::default());
+
+        let configuration: serde_json::Value =
+            serde_json_lenient::from_str(&written).expect("the result is still JSONC");
+        assert_eq!(
+            configuration["features"],
+            json!({ "ghcr.io/devcontainers/features/node:12": {} })
+        );
+    }
+
     fn feature_of_the_index(id: &str, version: &str) -> DevContainerFeature {
         DevContainerFeature {
             id: id.to_string(),
