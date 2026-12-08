@@ -60,9 +60,9 @@ use workspace::{
 };
 
 use zed_actions::{
-    ForwardPort, OpenAttachedContainerConfiguration, OpenDevContainerConfiguration, OpenRemote,
-    RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
-    SwitchDevContainer,
+    ConfigureDevContainerFeatures, ForwardPort, OpenAttachedContainerConfiguration,
+    OpenDevContainerConfiguration, OpenRemote, RebuildDevContainer,
+    RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog, SwitchDevContainer,
 };
 
 pub use onboarding_banner::restore_banner;
@@ -1753,6 +1753,10 @@ fn dev_container_menu(
                 menu.action(
                     "Open Dev Container Configuration",
                     OpenDevContainerConfiguration.boxed_clone(),
+                )
+                .action(
+                    "Configure Dev Container Features…",
+                    ConfigureDevContainerFeatures.boxed_clone(),
                 )
                 .action("Show Dev Container Log", ShowDevContainerLog.boxed_clone())
             } else {

@@ -52,8 +52,9 @@ use util::{
     paths::{PathExt, PathStyle},
 };
 use workspace::{
-    HistoryManager, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible, RecentWorkspace,
-    RemovalIntent, SerializedWorkspaceLocation, Workspace, WorkspaceDb, WorkspaceId,
+    HistoryManager, Item as _, ModalView, MultiWorkspace, OpenMode, OpenOptions, OpenVisible,
+    RecentWorkspace, RemovalIntent, SerializedWorkspaceLocation, Workspace, WorkspaceDb,
+    WorkspaceId,
     notifications::{
         DetachAndPromptErr, NotificationId, simple_message_notification::MessageNotification,
     },
@@ -62,11 +63,11 @@ use workspace::{
 };
 use zed_actions::{
     AttachToRunningContainer, CloneRepositoryInContainerVolume,
-    CloneRepositoryInNamedContainerVolume, ExploreVolumeInDevContainer,
-    OpenAttachedContainerConfiguration, OpenDevContainer, OpenDevContainerConfiguration,
-    OpenFolderInDevContainer, OpenRecent, OpenRemote, RebuildDevContainer,
-    RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog, ShowDevContainers,
-    SwitchDevContainer,
+    CloneRepositoryInNamedContainerVolume, ConfigureDevContainerFeatures,
+    ExploreVolumeInDevContainer, OpenAttachedContainerConfiguration, OpenDevContainer,
+    OpenDevContainerConfiguration, OpenFolderInDevContainer, OpenRecent, OpenRemote,
+    RebuildDevContainer, RebuildDevContainerWithoutCache, ReopenFolderLocally, ShowDevContainerLog,
+    ShowDevContainers, SwitchDevContainer,
 };
 
 actions!(
@@ -528,51 +529,58 @@ fn switch_dev_container(workspace: &Workspace, window: &mut Window, cx: &mut Con
     );
 }
 
+/// The `devcontainer.json` of the project of a workspace, and whether it is on
+/// this machine while the project is in a container.
+fn dev_container_configuration_file(
+    workspace: &Workspace,
+    cx: &mut Context<Workspace>,
+) -> Task<Option<(PathBuf, bool)>> {
+    let project = workspace.project().read(cx);
+    let container_is_on_this_machine = matches!(
+        project.remote_connection_options(cx),
+        Some(RemoteConnectionOptions::Docker(container)) if container.host.is_none()
+    );
+    let origin = project
+        .remote_client()
+        .and_then(|client| client.read(cx).remote_connection())
+        .and_then(|connection| connection.dev_container_origin());
+    match origin {
+        Some(origin) => {
+            // The project is mounted in its container, configuration included.
+            let file_in_container = origin
+                .workspace_folder
+                .as_ref()
+                .zip(origin.relative_config_file())
+                .map(|(workspace_folder, config_file)| {
+                    PathBuf::from(format!(
+                        "{}/{config_file}",
+                        workspace_folder.trim_end_matches('/')
+                    ))
+                });
+            Task::ready(match file_in_container {
+                Some(file_in_container) => Some((file_in_container, false)),
+                // A configuration kept outside of the project, for its
+                // repository, is not in the container.
+                None if container_is_on_this_machine => origin
+                    .config_file
+                    .map(|config_file| (PathBuf::from(config_file), true)),
+                None => None,
+            })
+        }
+        None => {
+            let directory = project.active_project_directory(cx);
+            let configs = remote_servers::dev_container_configs(workspace.project(), cx);
+            cx.background_spawn(async move {
+                let config = configs.await.into_iter().next()?;
+                Some((directory?.join(config.config_path), false))
+            })
+        }
+    }
+}
+
 fn open_dev_container_configuration(cx: &mut App) {
     with_active_or_new_workspace(cx, |workspace, window, cx| {
-        let project = workspace.project().read(cx);
-        let container_is_on_this_machine = matches!(
-            project.remote_connection_options(cx),
-            Some(RemoteConnectionOptions::Docker(container)) if container.host.is_none()
-        );
-        let origin = project
-            .remote_client()
-            .and_then(|client| client.read(cx).remote_connection())
-            .and_then(|connection| connection.dev_container_origin());
-        // Whether the file is opened in a window of this machine, rather than
-        // in the window of the container.
-        let config_file: Task<Option<(PathBuf, bool)>> = match origin {
-            Some(origin) => {
-                // The project is mounted in its container, configuration included.
-                let file_in_container = origin
-                    .workspace_folder
-                    .as_ref()
-                    .zip(origin.relative_config_file())
-                    .map(|(workspace_folder, config_file)| {
-                        PathBuf::from(format!(
-                            "{}/{config_file}",
-                            workspace_folder.trim_end_matches('/')
-                        ))
-                    });
-                Task::ready(match file_in_container {
-                    Some(file_in_container) => Some((file_in_container, false)),
-                    // A configuration kept outside of the project, for its
-                    // repository, is not in the container.
-                    None if container_is_on_this_machine => origin
-                        .config_file
-                        .map(|config_file| (PathBuf::from(config_file), true)),
-                    None => None,
-                })
-            }
-            None => {
-                let directory = project.active_project_directory(cx);
-                let configs = remote_servers::dev_container_configs(workspace.project(), cx);
-                cx.background_spawn(async move {
-                    let config = configs.await.into_iter().next()?;
-                    Some((directory?.join(config.config_path), false))
-                })
-            }
-        };
+        let config_file = dev_container_configuration_file(workspace, cx);
         let app_state = workspace.app_state().clone();
         cx.spawn_in(window, async move |workspace, cx| {
             let Some((config_file, opens_on_this_machine)) = config_file.await else {
@@ -606,6 +614,96 @@ fn open_dev_container_configuration(cx: &mut App) {
         })
         .detach_and_prompt_err(
             "Failed to open the dev container configuration",
+            window,
+            cx,
+            |error, _, _| Some(format!("{error:#}")),
+        );
+    });
+}
+
+fn configure_dev_container_features(cx: &mut App) {
+    with_active_or_new_workspace(cx, |workspace, window, cx| {
+        let config_file = dev_container_configuration_file(workspace, cx);
+        let fs = workspace.app_state().fs.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let Some((config_file, is_outside_of_the_project)) = config_file.await else {
+                return offer_to_create_dev_container_configuration(cx).await;
+            };
+            if is_outside_of_the_project {
+                let configuration = fs.load(&config_file).await?;
+                workspace.update_in(cx, |workspace, window, cx| {
+                    dev_container_ui::configure_features_of_configuration(
+                        workspace,
+                        configuration,
+                        move |configuration, window, cx| {
+                            let fs = fs.clone();
+                            let config_file = config_file.clone();
+                            window
+                                .spawn(cx, async move |_| {
+                                    fs.atomic_write(config_file, configuration).await
+                                })
+                                .detach_and_prompt_err(
+                                    "Failed to write the dev container configuration",
+                                    window,
+                                    cx,
+                                    |error, _, _| Some(format!("{error:#}")),
+                                );
+                        },
+                        window,
+                        cx,
+                    );
+                })?;
+                return anyhow::Ok(());
+            }
+
+            let editor = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_abs_path(
+                        config_file,
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..OpenOptions::default()
+                        },
+                        window,
+                        cx,
+                    )
+                })?
+                .await?
+                .downcast::<editor::Editor>()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("the dev container configuration did not open in an editor")
+                })?;
+            workspace.update_in(cx, |workspace, window, cx| {
+                let configuration = editor.read(cx).text(cx);
+                let project = workspace.project().clone();
+                dev_container_ui::configure_features_of_configuration(
+                    workspace,
+                    configuration,
+                    move |configuration, window, cx| {
+                        let save = editor.update(cx, |editor, cx| {
+                            editor.set_text(configuration, window, cx);
+                            editor.save(
+                                workspace::item::SaveOptions::default(),
+                                project.clone(),
+                                window,
+                                cx,
+                            )
+                        });
+                        save.detach_and_prompt_err(
+                            "Failed to save the dev container configuration",
+                            window,
+                            cx,
+                            |error, _, _| Some(format!("{error:#}")),
+                        );
+                    },
+                    window,
+                    cx,
+                );
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            "Failed to configure the dev container Features",
             window,
             cx,
             |error, _, _| Some(format!("{error:#}")),
@@ -1041,6 +1139,7 @@ pub fn init(cx: &mut App) {
     cx.observe_new(register_container_actions).detach();
 
     cx.on_action(|_: &OpenDevContainerConfiguration, cx| open_dev_container_configuration(cx));
+    cx.on_action(|_: &ConfigureDevContainerFeatures, cx| configure_dev_container_features(cx));
     cx.on_action(|_: &OpenDevContainer, cx| {
         open_dev_container_modal(DevContainerBuildMode::Reuse, cx)
     });

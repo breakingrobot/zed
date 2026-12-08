@@ -801,6 +801,13 @@ pub struct ReopenFolderLocally;
 #[serde(deny_unknown_fields)]
 pub struct OpenDevContainerConfiguration;
 
+/// Adds Features to the `devcontainer.json` of this project, or removes some
+/// of its Features.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = projects)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigureDevContainerFeatures;
+
 /// Reopens the project using a different dev container configuration.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

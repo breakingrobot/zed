@@ -2,13 +2,14 @@ mod forwarded_ports;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::anyhow;
 use dev_container::{
     DevContainerContext, DevContainerError, DevContainerFeature, DevContainerTemplate,
-    TemplateOptions, apply_devcontainer_template, get_ghcr_features, get_ghcr_templates,
-    has_default_devcontainer_configuration,
+    TemplateOptions, apply_devcontainer_template, configure_features, configured_features,
+    get_ghcr_features, get_ghcr_templates, has_default_devcontainer_configuration,
 };
 use gpui::{
     Action, AnyElement, App, AppContext as _, Context, DismissEvent, Entity, EventEmitter,
@@ -42,6 +43,34 @@ pub fn init(cx: &mut App) {
             });
         });
     });
+}
+
+/// Lets the user choose the Features of an existing dev container
+/// configuration, and hands its changed content to `on_configured`.
+pub fn configure_features_of_configuration(
+    workspace: &mut Workspace,
+    configuration: String,
+    on_configured: impl Fn(String, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let weak_entity = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        let mut modal = DevContainerModal::new(weak_entity, window, cx);
+        modal.existing_configuration = Some(ExistingConfiguration {
+            content: configuration,
+            on_configured: Rc::new(on_configured),
+        });
+        modal.state = modal.query_features(None, window, cx);
+        modal
+    });
+}
+
+/// A configuration whose Features are being chosen, rather than the ones of a
+/// configuration the wizard is about to create.
+struct ExistingConfiguration {
+    content: String,
+    on_configured: Rc<dyn Fn(String, &mut Window, &mut App)>,
 }
 
 #[derive(Clone)]
@@ -121,8 +150,8 @@ enum DevContainerState {
     Initial,
     QueryingTemplates,
     TemplateQueryReturned(Result<Vec<TemplateEntry>, String>),
-    QueryingFeatures(TemplateEntry),
-    FeaturesQueryReturned(TemplateEntry),
+    QueryingFeatures(Option<TemplateEntry>),
+    FeaturesQueryReturned(Option<TemplateEntry>),
     FeatureQueryFailed(String),
     UserOptionsSpecifying(TemplateEntry),
     ConfirmingWriteDevContainer(TemplateEntry),
@@ -140,6 +169,10 @@ enum DevContainerMessage {
     FeaturesRetrieved(Vec<DevContainerFeature>),
     ErrorRetrievingFeatures(String),
     FeaturesSelected(TemplateEntry),
+    FeaturesConfigured {
+        index: Vec<DevContainerFeature>,
+        selection: HashSet<DevContainerFeature>,
+    },
     NeedConfirmWriteDevContainer(TemplateEntry),
     ConfirmWriteDevContainer(TemplateEntry),
     FailedToWriteTemplate(DevContainerError),
@@ -151,6 +184,7 @@ struct DevContainerModal {
     picker: Option<Entity<Picker<TemplatePickerDelegate>>>,
     features_picker: Option<Entity<Picker<FeaturePickerDelegate>>>,
     option_picker: Option<Entity<Picker<OptionPickerDelegate>>>,
+    existing_configuration: Option<ExistingConfiguration>,
     focus_handle: FocusHandle,
     confirm_entry: NavigableEntry,
     back_entry: NavigableEntry,
@@ -525,11 +559,10 @@ struct FeaturePickerDelegate {
     placeholder_text: String,
     stateful_modal: WeakEntity<DevContainerModal>,
     candidate_features: Vec<FeatureEntry>,
-    template_entry: TemplateEntry,
     matching_indices: Vec<usize>,
     on_confirm: Box<
         dyn FnMut(
-            TemplateEntry,
+            HashSet<DevContainerFeature>,
             &mut DevContainerModal,
             &mut Window,
             &mut Context<DevContainerModal>,
@@ -542,10 +575,9 @@ impl FeaturePickerDelegate {
         placeholder_text: String,
         stateful_modal: WeakEntity<DevContainerModal>,
         candidate_features: Vec<FeatureEntry>,
-        template_entry: TemplateEntry,
         on_confirm: Box<
             dyn FnMut(
-                TemplateEntry,
+                HashSet<DevContainerFeature>,
                 &mut DevContainerModal,
                 &mut Window,
                 &mut Context<DevContainerModal>,
@@ -557,7 +589,6 @@ impl FeaturePickerDelegate {
             placeholder_text,
             stateful_modal,
             candidate_features,
-            template_entry,
             matching_indices: Vec::new(),
             on_confirm,
         }
@@ -625,9 +656,15 @@ impl PickerDelegate for FeaturePickerDelegate {
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         if secondary {
+            let selection = self
+                .candidate_features
+                .iter()
+                .filter(|entry| entry.toggle_state == ToggleState::Selected)
+                .map(|entry| entry.feature.clone())
+                .collect();
             self.stateful_modal
                 .update(cx, |modal, cx| {
-                    (self.on_confirm)(self.template_entry.clone(), modal, window, cx)
+                    (self.on_confirm)(selection, modal, window, cx)
                 })
                 .ok();
         } else {
@@ -643,18 +680,8 @@ impl PickerDelegate for FeaturePickerDelegate {
                 return;
             };
             current.toggle_state = match current.toggle_state {
-                ToggleState::Selected => {
-                    self.template_entry
-                        .features_selected
-                        .remove(&current.feature);
-                    ToggleState::Unselected
-                }
-                _ => {
-                    self.template_entry
-                        .features_selected
-                        .insert(current.feature.clone());
-                    ToggleState::Selected
-                }
+                ToggleState::Selected => ToggleState::Unselected,
+                _ => ToggleState::Selected,
             };
         }
     }
@@ -734,6 +761,7 @@ impl DevContainerModal {
             picker: None,
             features_picker: None,
             option_picker: None,
+            existing_configuration: None,
             state: DevContainerState::Initial,
             focus_handle: cx.focus_handle(),
             confirm_entry: NavigableEntry::focusable(cx),
@@ -992,15 +1020,16 @@ impl DevContainerModal {
         .into_any_element()
     }
     fn render_querying_features(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (headline, back_label) = if self.existing_configuration.is_some() {
+            ("Configure Dev Container Features", "Cancel")
+        } else {
+            ("Create Dev Container", "Go Back")
+        };
         Navigable::new(
             div()
-                .child(
-                    div().track_focus(&self.focus_handle).child(
-                        ModalHeader::new().child(
-                            Headline::new("Create Dev Container").size(HeadlineSize::XSmall),
-                        ),
-                    ),
-                )
+                .child(div().track_focus(&self.focus_handle).child(
+                    ModalHeader::new().child(Headline::new(headline).size(HeadlineSize::XSmall)),
+                ))
                 .child(ListSeparator)
                 .child(
                     div().child(
@@ -1034,7 +1063,7 @@ impl DevContainerModal {
                                     this.accept_message(DevContainerMessage::GoBack, window, cx);
                                     cx.notify();
                                 }))
-                                .child(Label::new("Go Back")),
+                                .child(Label::new(back_label)),
                         ),
                 )
                 .into_any_element(),
@@ -1125,6 +1154,10 @@ impl StatefulModal for DevContainerModal {
             }
             DevContainerMessage::ErrorRetrievingTemplates(message) => {
                 Some(DevContainerState::TemplateQueryReturned(Err(message)))
+            }
+            DevContainerMessage::GoBack if self.existing_configuration.is_some() => {
+                cx.emit(DismissEvent);
+                None
             }
             DevContainerMessage::GoBack => match &self.state {
                 DevContainerState::Initial => Some(DevContainerState::Initial),
@@ -1247,42 +1280,51 @@ impl StatefulModal for DevContainerModal {
                 Some(DevContainerState::UserOptionsSpecifying(template_entry))
             }
             DevContainerMessage::TemplateOptionsCompleted(template_entry) => {
-                cx.spawn_in(window, async move |this, cx| {
-                    let Ok(client) = cx.update(|_, cx| cx.http_client()) else {
-                        return;
-                    };
-                    let message = match get_ghcr_features(client).await {
-                        Ok(features) => DevContainerMessage::FeaturesRetrieved(features.features),
-                        Err(error) => DevContainerMessage::ErrorRetrievingFeatures(error),
-                    };
-                    this.update_in(cx, |this, window, cx| {
-                        this.accept_message(message, window, cx);
-                    })
-                    .ok();
-                })
-                .detach();
-                Some(DevContainerState::QueryingFeatures(template_entry))
+                Some(self.query_features(Some(template_entry), window, cx))
             }
             DevContainerMessage::FeaturesRetrieved(features) => {
                 if let DevContainerState::QueryingFeatures(template_entry) = self.state.clone() {
-                    let features = features
+                    let configured = self
+                        .existing_configuration
+                        .as_ref()
+                        .map(|existing| configured_features(&existing.content, &features))
+                        .unwrap_or_default();
+                    let mut entries = features
                         .iter()
                         .map(|feature| FeatureEntry {
                             feature: feature.clone(),
-                            toggle_state: ToggleState::Unselected,
+                            toggle_state: if configured.contains(feature) {
+                                ToggleState::Selected
+                            } else {
+                                ToggleState::Unselected
+                            },
                         })
                         .collect::<Vec<FeatureEntry>>();
+                    entries.sort_by_key(|entry| entry.toggle_state != ToggleState::Selected);
+                    let placeholder_text = if template_entry.is_some() {
+                        "Select features to add"
+                    } else {
+                        "Select the features of this dev container"
+                    };
                     let delegate = FeaturePickerDelegate::new(
-                        "Select features to add".to_string(),
+                        placeholder_text.to_string(),
                         cx.weak_entity(),
-                        features,
-                        template_entry.clone(),
-                        Box::new(|entry, this, window, cx| {
-                            this.accept_message(
-                                DevContainerMessage::FeaturesSelected(entry),
-                                window,
-                                cx,
-                            );
+                        entries,
+                        Box::new({
+                            let template_entry = template_entry.clone();
+                            move |selection, this, window, cx| {
+                                let message = match template_entry.clone() {
+                                    Some(mut template_entry) => {
+                                        template_entry.features_selected = selection;
+                                        DevContainerMessage::FeaturesSelected(template_entry)
+                                    }
+                                    None => DevContainerMessage::FeaturesConfigured {
+                                        index: features.clone(),
+                                        selection,
+                                    },
+                                };
+                                this.accept_message(message, window, cx);
+                            }
                         }),
                     );
 
@@ -1305,6 +1347,16 @@ impl StatefulModal for DevContainerModal {
                     dispatch_apply_templates(template_entry, workspace, window, true, cx);
                 }
 
+                None
+            }
+            DevContainerMessage::FeaturesConfigured { index, selection } => {
+                if let Some(existing) = &self.existing_configuration {
+                    let content = configure_features(&existing.content, &index, &selection);
+                    if content != existing.content {
+                        (existing.on_configured)(content, window, cx);
+                    }
+                }
+                cx.emit(DismissEvent);
                 None
             }
             DevContainerMessage::NeedConfirmWriteDevContainer(template_entry) => Some(
@@ -1336,6 +1388,29 @@ impl Focusable for DevContainerModal {
 impl ModalView for DevContainerModal {}
 
 impl DevContainerModal {
+    fn query_features(
+        &mut self,
+        template_entry: Option<TemplateEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DevContainerState {
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(client) = cx.update(|_, cx| cx.http_client()) else {
+                return;
+            };
+            let message = match get_ghcr_features(client).await {
+                Ok(features) => DevContainerMessage::FeaturesRetrieved(features.features),
+                Err(error) => DevContainerMessage::ErrorRetrievingFeatures(error),
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.accept_message(message, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+        DevContainerState::QueryingFeatures(template_entry)
+    }
+
     /// The entry that the keyboard acts on when a step is shown, for the
     /// steps that are made of entries.
     fn first_entry_of_step(&self) -> Option<FocusHandle> {
