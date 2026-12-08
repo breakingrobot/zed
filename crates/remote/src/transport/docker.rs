@@ -140,6 +140,9 @@ fn new_docker_command(
 /// Where the dev containers Zed creates have a volume for its server, which
 /// can hold it when nothing else in the container can.
 const SERVER_VOLUME_DIRECTORY: &str = "/zed-server";
+/// Where the server goes when neither the home directory, the volume nor the
+/// temporary directory of the user can hold it.
+const SERVER_FALLBACK_DIRECTORIES: &[&str] = &["/var/tmp", "/dev/shm"];
 
 /// Where the server is installed in a container.
 #[derive(Debug, PartialEq, Eq)]
@@ -674,7 +677,7 @@ impl DockerExecConnection {
         log::info!("Remote shell discovered: {}", this.shell);
 
         let install_directory = this
-            .server_install_directory(SERVER_VOLUME_DIRECTORY)
+            .server_install_directory(SERVER_VOLUME_DIRECTORY, SERVER_FALLBACK_DIRECTORIES)
             .await?;
         this.remote_dir_for_server = install_directory.directory;
         this.server_environment = install_directory.environment;
@@ -933,10 +936,20 @@ impl DockerExecConnection {
     async fn server_install_directory(
         &self,
         volume_directory: &str,
+        fallback_directories: &[&str],
     ) -> Result<ServerInstallDirectory> {
         let quoted_volume_directory = ShellKind::Posix
             .try_quote(volume_directory)
             .context("shell quoting")?;
+        let mut quoted_fallback_directories = String::new();
+        for fallback_directory in fallback_directories {
+            quoted_fallback_directories.push(' ');
+            quoted_fallback_directories.push_str(
+                &ShellKind::Posix
+                    .try_quote(fallback_directory)
+                    .context("shell quoting")?,
+            );
+        }
         // Temporary directories are often mounted so that nothing in them can
         // be run, hence running a file and not only writing one. The volume
         // is shared by the users of every dev container, hence a directory
@@ -944,30 +957,44 @@ impl DockerExecConnection {
         let script = format!(
             r#"(volume={quoted_volume_directory}
 user_volume=
-[ -d "$volume" ] && user_volume="$volume/$(id -u)"
-for directory in "$HOME" "$user_volume" "$XDG_CACHE_HOME" "${{TMPDIR:-/tmp}}" /var/tmp /dev/shm; do
+failures=
+if [ -d "$volume" ]; then
+  user_volume="$volume/$(id -u)"
+else
+  failures="no volume is mounted at \`$volume\`"
+fi
+for directory in "$HOME" "$user_volume" "$XDG_CACHE_HOME" "${{TMPDIR:-/tmp}}"{quoted_fallback_directories}; do
   [ -n "$directory" ] || continue
   probe="$directory/.zed_server/.probe-$$"
-  if mkdir -p "$directory/.zed_server" 2>/dev/null && printf '#!/bin/sh\n' > "$probe" 2>/dev/null && chmod +x "$probe" 2>/dev/null && "$probe" 2>/dev/null; then
+  if ! mkdir -p "$directory/.zed_server" 2>/dev/null || ! printf '#!/bin/sh\n' > "$probe" 2>/dev/null; then
+    failure="\`$directory\` cannot be written to"
+  elif chmod +x "$probe" 2>/dev/null && "$probe" 2>/dev/null; then
     rm -f "$probe"
     printf '%s\n%s\n%s' "$directory" "$HOME" "${{HOSTNAME:-$(cat /etc/hostname 2>/dev/null)}}"
     exit 0
+  else
+    failure="\`$directory\` cannot run programs"
   fi
   rm -f "$probe" 2>/dev/null
+  if [ "$directory" = "$HOME" ]; then
+    failures="$failure${{failures:+, $failures}}"
+  else
+    failures="${{failures:+$failures, }}$failure"
+  fi
 done
-printf '\n%s\n' "$HOME")"#
+printf '\n%s\n\n%s' "$HOME" "$failures")"#
         );
         let output = self.run_docker_exec_delimited(&script).await?;
         let mut lines = output.lines().map(str::trim);
         let directory = lines.next().unwrap_or_default();
         let home_directory = lines.next().unwrap_or_default();
         let host_name = lines.next().unwrap_or_default();
+        let failures = lines.next().unwrap_or_default();
         anyhow::ensure!(
             !directory.is_empty(),
-            "Zed found no directory in the container to install its server in: neither the home \
-             directory of the user ({home_directory}) nor a temporary directory can be written to \
-             and run programs. Rebuild the dev container, which mounts a volume for the server, \
-             or connect as a user whose home directory can be written to."
+            "Zed found no directory in the container to install its server in: {failures}. \
+             Rebuild the dev container, which mounts a volume for the server, or connect as a \
+             user whose home directory can be written to."
         );
         let mut state_directory = format!("{}/.zed_server", directory.trim_end_matches('/'));
         // The state of a server is the one of a container, while the volume
@@ -3397,14 +3424,63 @@ mod tests {
             let mut connection = connection(&[]);
             connection.connection_options.engine = Some(docker_cli);
             assert_eq!(
-                smol::block_on(connection.server_install_directory(&volume.to_string_lossy()))
-                    .map_err(|error| format!("{error:#}")),
+                smol::block_on(connection.server_install_directory(
+                    &volume.to_string_lossy(),
+                    SERVER_FALLBACK_DIRECTORIES
+                ))
+                .map_err(|error| format!("{error:#}")),
                 Ok(ServerInstallDirectory {
                     directory: expected_directory.to_string_lossy().into_owned(),
                     environment: expected_environment,
                 }),
             );
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tells_why_each_directory_cannot_hold_the_server() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        // A directory cannot be made under a file, whoever runs the test.
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, "")?;
+        let home = blocked.join("home");
+        let temporary = blocked.join("temporary");
+        let volume = blocked.join("volume");
+        let fallback = blocked.join("fallback");
+        let docker_cli = fake_docker_cli(
+            &directory.path().join("engine"),
+            &format!(
+                "shift\nshift 3\nexport HOME='{}' TMPDIR='{}'\nunset XDG_CACHE_HOME\nexec \"$@\"\n",
+                home.display(),
+                temporary.display()
+            ),
+        )?;
+        let mut connection = connection(&[]);
+        connection.connection_options.engine = Some(docker_cli);
+
+        let failure =
+            smol::block_on(connection.server_install_directory(
+                &volume.to_string_lossy(),
+                &[&fallback.to_string_lossy()],
+            ))
+            .map(|_| ())
+            .expect_err("no directory can be written to");
+
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Zed found no directory in the container to install its server in: `{}` cannot \
+                 be written to, no volume is mounted at `{}`, `{}` cannot be written to, `{}` \
+                 cannot be written to. Rebuild the dev container, which mounts a volume for the \
+                 server, or connect as a user whose home directory can be written to.",
+                home.display(),
+                volume.display(),
+                temporary.display(),
+                fallback.display()
+            )
+        );
         Ok(())
     }
 
