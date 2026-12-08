@@ -2694,6 +2694,14 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
     fn local_workspace_folder(&self) -> String {
         self.local_project_directory.display().to_string()
     }
+    fn config_file_relative_to_project(&self) -> PathBuf {
+        let config_file = self.config_directory.join(&self.file_name);
+        match config_file.strip_prefix(&self.local_project_directory) {
+            Ok(relative) => relative.to_path_buf(),
+            Err(_) => config_file,
+        }
+    }
+
     fn local_workspace_base_name(&self) -> Result<String, DevContainerError> {
         self.local_project_directory
             .file_name()
@@ -4023,7 +4031,10 @@ fn find_primary_service(
 
     match docker_compose.config.services.get(service_name) {
         Some(service) => Ok((service_name.clone(), service.clone())),
-        None => Err(DevContainerError::DevContainerParseFailed),
+        None => Err(DevContainerError::DevContainerValidationFailed(format!(
+            "The service `{service_name}` named in `{}` is not defined in the Docker Compose files",
+            devcontainer.config_file_relative_to_project().display()
+        ))),
     }
 }
 
@@ -4960,6 +4971,25 @@ mod test {
         assert!(
             message.contains(".devcontainer/devcontainer.json") && message.contains("line 3"),
             "{message}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_service_missing_from_the_compose_files_is_named(cx: &mut TestAppContext) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "dockerComposeFile": "docker-compose.yml", "service": "web" }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let failure = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        assert_eq!(
+            failure.to_string(),
+            "The service `web` named in `.devcontainer/devcontainer.json` is not defined in the \
+             Docker Compose files"
         );
     }
 
