@@ -569,6 +569,34 @@ impl DevContainerManifest {
         }
     }
 
+    async fn base_image_of_dockerfile(
+        &self,
+        target: &Option<String>,
+    ) -> Result<String, DevContainerError> {
+        let dockerfile_contents = self.expanded_dockerfile_content().await?;
+        if let Some(image) = image_from_dockerfile(dockerfile_contents, target) {
+            return Ok(image);
+        }
+        let dockerfile = self
+            .dockerfile_location()
+            .await
+            .ok_or(DevContainerError::DevContainerParseFailed)?;
+        let dockerfile = self.path_relative_to_project(&dockerfile).display();
+        Err(DevContainerError::DevContainerValidationFailed(
+            match target {
+                Some(target) => {
+                    format!("The Dockerfile `{dockerfile}` has no build stage named `{target}`")
+                }
+                None => format!("The Dockerfile `{dockerfile}` has no `FROM` instruction"),
+            },
+        ))
+    }
+
+    fn path_relative_to_project<'a>(&self, path: &'a Path) -> &'a Path {
+        path.strip_prefix(&self.local_project_directory)
+            .unwrap_or(path)
+    }
+
     fn generate_features_image_tag(&self, dockerfile_build_path: String) -> String {
         let mut hasher = DefaultHasher::new();
         let prefix = match &self.dev_container().name {
@@ -596,13 +624,7 @@ impl DevContainerManifest {
                 return Ok(image);
             }
             DevContainerBuildType::Dockerfile(build) => {
-                let dockerfile_contents = self.expanded_dockerfile_content().await?;
-                return image_from_dockerfile(dockerfile_contents, &build.target).ok_or_else(
-                    || {
-                        log::error!("Unable to find base image in Dockerfile");
-                        DevContainerError::DevContainerParseFailed
-                    },
-                );
+                return self.base_image_of_dockerfile(&build.target).await;
             }
             DevContainerBuildType::DockerCompose => {
                 let docker_compose_manifest = self.docker_compose_manifest().await?;
@@ -613,15 +635,11 @@ impl DevContainerManifest {
                     .as_ref()
                     .and_then(|b| b.dockerfile.as_ref())
                 {
-                    let dockerfile_contents = self.expanded_dockerfile_content().await?;
-                    return image_from_dockerfile(
-                        dockerfile_contents,
-                        &main_service.build.as_ref().and_then(|b| b.target.clone()),
-                    )
-                    .ok_or_else(|| {
-                        log::error!("Unable to find base image in Dockerfile");
-                        DevContainerError::DevContainerParseFailed
-                    });
+                    return self
+                        .base_image_of_dockerfile(
+                            &main_service.build.as_ref().and_then(|b| b.target.clone()),
+                        )
+                        .await;
                 }
                 if let Some(image) = &main_service.image {
                     return Ok(image.to_string());
@@ -3810,9 +3828,11 @@ config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
                 .and_then(|b| b.args.clone())
                 .unwrap_or_default(),
         };
-        let contents = self.fs.load(&dockerfile_path).await.map_err(|e| {
-            log::error!("Failed to load Dockerfile: {e}");
-            DevContainerError::FilesystemError
+        let contents = self.fs.load(&dockerfile_path).await.map_err(|error| {
+            DevContainerError::DevContainerValidationFailed(format!(
+                "The Dockerfile `{}` could not be read: {error}",
+                self.path_relative_to_project(&dockerfile_path).display()
+            ))
         })?;
         let mut parsed_lines: Vec<String> = Vec::new();
         let mut inline_args: Vec<(String, String)> = Vec::new();
@@ -4960,6 +4980,61 @@ mod test {
         assert!(
             message.contains(".devcontainer/devcontainer.json") && message.contains("line 3"),
             "{message}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_dockerfile_that_does_not_exist_is_named(cx: &mut TestAppContext) {
+        let (_, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "build": { "dockerfile": "docker/Dockerfile.dev" } }"#,
+        )
+        .await
+        .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let failure = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        let dockerfile = Path::new(".devcontainer")
+            .join("docker")
+            .join("Dockerfile.dev");
+        let message = failure.to_string();
+        assert!(
+            message.starts_with(&format!(
+                "The Dockerfile `{}` could not be read",
+                dockerfile.display()
+            )),
+            "{message}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_build_target_missing_from_the_dockerfile_is_named(cx: &mut TestAppContext) {
+        let (test_dependencies, mut devcontainer_manifest) = init_default_devcontainer_manifest(
+            cx,
+            r#"{ "build": { "dockerfile": "Dockerfile", "target": "development" } }"#,
+        )
+        .await
+        .unwrap();
+        test_dependencies
+            .fs
+            .atomic_write(
+                PathBuf::from(TEST_PROJECT_PATH).join(".devcontainer/Dockerfile"),
+                "FROM debian:bookworm AS production".to_string(),
+            )
+            .await
+            .unwrap();
+        devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+        let failure = devcontainer_manifest.build_and_run().await.unwrap_err();
+
+        let dockerfile = Path::new(".devcontainer").join("Dockerfile");
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "The Dockerfile `{}` has no build stage named `development`",
+                dockerfile.display()
+            )
         );
     }
 
