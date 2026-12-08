@@ -18,10 +18,10 @@ use picker::{Picker, PickerDelegate};
 use serde::Deserialize;
 use ui::{
     ActiveTheme, Button, Clickable, Color, CommonAnimationExt, FluentBuilder, Headline,
-    HeadlineSize, Icon, IconName, InteractiveElement, IntoElement, KeyBinding, Label, ListItem,
-    ListSeparator, ModalHeader, Navigable, NavigableEntry, ParentElement, Render,
-    StatefulInteractiveElement, Styled, StyledExt, Switch, ToggleState, Toggleable, Tooltip, div,
-    h_flex, rems, rems_from_px, v_flex,
+    HeadlineSize, Icon, IconName, InteractiveElement, IntoElement, KeyBinding, Label, LabelCommon,
+    LabelSize, ListItem, ListSeparator, ModalHeader, Navigable, NavigableEntry, ParentElement,
+    Render, StatefulInteractiveElement, Styled, StyledExt, Switch, ToggleState, Toggleable,
+    Tooltip, div, h_flex, rems, rems_from_px, v_flex,
 };
 use util::ResultExt;
 use util::rel_path::RelPath;
@@ -63,6 +63,7 @@ struct FeatureEntry {
 struct TemplateOptionSelection {
     option_name: String,
     description: String,
+    default: String,
     navigable_options: Vec<(String, NavigableEntry)>,
 }
 
@@ -634,17 +635,17 @@ impl DevContainerModal {
                 .child(
                     div()
                         .id("title")
-                        .tooltip(Tooltip::text(next_option_entries.description.clone()))
+                        .tooltip(Tooltip::text(next_option_entries.option_name.clone()))
                         .track_focus(&self.focus_handle)
                         .child(
-                            ModalHeader::new()
-                                .child(
-                                    Headline::new("Template Option: ").size(HeadlineSize::XSmall),
-                                )
-                                .child(
-                                    Headline::new(&next_option_entries.option_name)
-                                        .size(HeadlineSize::XSmall),
-                                ),
+                            ModalHeader::new().child(
+                                Headline::new(if next_option_entries.description.is_empty() {
+                                    format!("Template Option: {}", next_option_entries.option_name)
+                                } else {
+                                    next_option_entries.description.clone()
+                                })
+                                .size(HeadlineSize::XSmall),
+                            ),
                         ),
                 )
                 .child(ListSeparator)
@@ -696,7 +697,14 @@ impl DevContainerModal {
                                                 cx.notify();
                                             })
                                         })
-                                        .child(Label::new(option)),
+                                        .child(Label::new(option))
+                                        .when(*option == next_option_entries.default, |item| {
+                                            item.end_slot(
+                                                Label::new("Default")
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            )
+                                        }),
                                 )
                         }),
                 )
@@ -1102,6 +1110,7 @@ impl StatefulModal for DevContainerModal {
                         .description
                         .clone()
                         .unwrap_or_else(|| "".to_string()),
+                    default: first_option.default.clone(),
                     navigable_options: next_option_entries,
                 });
 
@@ -1144,6 +1153,7 @@ impl StatefulModal for DevContainerModal {
                         .description
                         .clone()
                         .unwrap_or_else(|| "".to_string()),
+                    default: next_option.default.clone(),
                     navigable_options: next_option_entries,
                 });
 
