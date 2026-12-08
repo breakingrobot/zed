@@ -1675,6 +1675,15 @@ pub trait RemoteConnection: Send + Sync {
         )))
         .boxed()
     }
+    /// Makes `port` of `service`, a machine the remote knows by that name
+    /// such as another service of its Docker Compose project, reachable on
+    /// this machine, and returns the port of this machine it is reachable on.
+    fn forward_service_port(&self, _service: &str, _port: u16) -> BoxFuture<'static, Result<u16>> {
+        futures::future::ready(Err(anyhow!(
+            "this kind of connection cannot forward ports on demand"
+        )))
+        .boxed()
+    }
     fn stop_forwarding_port(&self, _port: u16) {}
     /// The ports that get forwarded because a program of the remote started
     /// listening on them, as this happens. They can be taken once.

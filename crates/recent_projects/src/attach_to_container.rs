@@ -1,8 +1,8 @@
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use dev_container::{
-    AttachedContainer, AttachedContainerConfigurationKind, ContainerEngine, DevContainerHost,
-    RunningContainer, attach_to_container, attached_container,
+    AttachedContainer, AttachedContainerConfigurationKind, AttachedForwardPort, ContainerEngine,
+    DevContainerHost, RunningContainer, attach_to_container, attached_container,
     attached_container_configuration_path, running_containers,
 };
 use extension_host::ExtensionStore;
@@ -484,8 +484,12 @@ pub(crate) async fn open_attached_container(
     if !forward_ports.is_empty() || !post_attach_commands.is_empty() {
         // The project just opened, so this is its connection.
         let remote_connection = connect_in_background(connection_options, cx).await?;
-        for port in forward_ports {
-            if let Err(error) = remote_connection.forward_port(port).await {
+        for AttachedForwardPort { service, port } in forward_ports {
+            let forwarded = match &service {
+                Some(service) => remote_connection.forward_service_port(service, port).await,
+                None => remote_connection.forward_port(port).await,
+            };
+            if let Err(error) = forwarded {
                 log::error!("Failed to forward port {port} of the attached container: {error:#}");
                 cx.update(|_, cx| {
                     notify_of_attach_failure(

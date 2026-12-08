@@ -69,12 +69,20 @@ pub struct ContainerAttachTarget {
     pub container_environment: HashMap<String, String>,
 }
 
+/// A port to make available locally once attached: one of the container, or
+/// one of another service of its Docker Compose project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachedForwardPort {
+    pub service: Option<String>,
+    pub port: u16,
+}
+
 /// A container to attach to, once its configuration is applied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AttachedContainer {
     pub connection: DevContainerConnection,
     pub workspace_folder: Option<String>,
-    pub forward_ports: Vec<u16>,
+    pub forward_ports: Vec<AttachedForwardPort>,
     /// The program and arguments of each command to run once attached.
     pub post_attach_commands: Vec<Vec<String>>,
 }
@@ -138,8 +146,20 @@ pub async fn attached_container(
         .unwrap_or_default()
         .into_iter()
         .filter_map(|port| match port {
-            ForwardPort::Number(port) => Some(port),
-            ForwardPort::String(port) => port.parse().ok(),
+            ForwardPort::Number(port) => Some(AttachedForwardPort {
+                service: None,
+                port,
+            }),
+            ForwardPort::String(target) => match target.rsplit_once(':') {
+                Some((service, port)) => Some(AttachedForwardPort {
+                    service: (service != "localhost").then(|| service.to_string()),
+                    port: port.parse().ok()?,
+                }),
+                None => Some(AttachedForwardPort {
+                    service: None,
+                    port: target.parse().ok()?,
+                }),
+            },
         })
         .collect();
     let post_attach_commands = configuration
@@ -193,8 +213,9 @@ mod tests {
     use settings::DevContainerConnection;
 
     use crate::{
-        AttachedContainer, AttachedContainerConfigurationKind, ContainerAttachTarget,
-        RunningContainer, attached_container, attached_container_configuration_path,
+        AttachedContainer, AttachedContainerConfigurationKind, AttachedForwardPort,
+        ContainerAttachTarget, RunningContainer, attached_container,
+        attached_container_configuration_path,
     };
 
     fn container() -> RunningContainer {
@@ -273,13 +294,64 @@ mod tests {
                     ..attached_connection()
                 },
                 workspace_folder: Some("/srv/api".to_string()),
-                forward_ports: vec![8080, 9229],
+                forward_ports: vec![
+                    AttachedForwardPort {
+                        service: None,
+                        port: 8080
+                    },
+                    AttachedForwardPort {
+                        service: None,
+                        port: 9229
+                    },
+                ],
                 post_attach_commands: vec![vec![
                     "/bin/sh".to_string(),
                     "-c".to_string(),
                     "make watch".to_string()
                 ]],
             }
+        );
+    }
+
+    #[gpui::test]
+    async fn test_attaching_forwards_the_ports_of_other_services(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let path = attached_container_configuration_path(
+            &container(),
+            AttachedContainerConfigurationKind::Image,
+        );
+        fs.create_dir(path.parent().unwrap()).await.unwrap();
+        fs.insert_file(
+            &path,
+            r#"{ "forwardPorts": [8080, "localhost:9229", "db:5432", "db"] }"#.into(),
+        )
+        .await;
+
+        let attached = attached_container(
+            fs.as_ref(),
+            &container(),
+            attach_target(),
+            &HashMap::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            attached.forward_ports,
+            [
+                AttachedForwardPort {
+                    service: None,
+                    port: 8080
+                },
+                AttachedForwardPort {
+                    service: None,
+                    port: 9229
+                },
+                AttachedForwardPort {
+                    service: Some("db".to_string()),
+                    port: 5432
+                },
+            ]
         );
     }
 
